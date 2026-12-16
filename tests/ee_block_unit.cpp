@@ -182,7 +182,8 @@ int main(int argc, char** argv) {
                     std::printf("case %ld block %d (%u instrs) from %08x/%08x: %s\n", c, k, n, pcBefore, npcBefore, why.c_str());
                     if (fails <= 4) for (uint32_t q = 0; q < n + 2 && q < 12; ++q) {
                         uint32_t o; std::memcpy(&o, a.bus.ram.data() + ((pcBefore + 4 * q) & 0x01FFFFFF), 4);
-                        std::printf("   %08x: %08x\n", pcBefore + 4 * q, o);
+                        uint32_t o2; std::memcpy(&o2, b.bus.ram.data() + ((pcBefore + 4 * q) & 0x01FFFFFF), 4);
+                        std::printf("   %08x: %08x %08x\n", pcBefore + 4 * q, o, o2);
                     }
                 }
                 copyState(a.cpu, b.cpu);
@@ -200,6 +201,43 @@ int main(int argc, char** argv) {
     std::printf("%ld cases, %ld blocks, %ld instructions, %ld mismatches; compiled %llu, invalidated %llu, step blocks %llu\n",
                 cases, blocks, instrs, fails, (unsigned long long)b.cpu.blockStats.compiled,
                 (unsigned long long)b.cpu.blockStats.invalidated, (unsigned long long)b.cpu.blockStats.stepRuns);
+
+    // Whole run() calls (block linking, budget handling): the block engine runs a budget,
+    // the interpreter then runs exactly as many cycles.
+    {
+        long runFails = 0;
+        for (long c = 0; c < cases / 10; ++c) {
+            randomState(a.cpu, textLo, textHi);
+            a.cpu.pc = textLo + static_cast<uint32_t>(r64() % ((textHi - textLo) / 4)) * 4;
+            a.cpu.nextPc = a.cpu.pc + 4;
+            a.cpu.cycleRate8 = b.cpu.cycleRate8 = 8;
+            copyState(a.cpu, b.cpu);
+            for (int k = 0; k < 4; ++k) {
+                a.cpu.requestStop(StopReason::None); b.cpu.requestStop(StopReason::None);
+                a.cpu.errorMessage.clear(); b.cpu.errorMessage.clear();
+                const uint64_t before = b.cpu.instructionCount;
+                b.cpu.run(50 + r64() % 3000);
+                uint64_t left = b.cpu.instructionCount - before;
+                // The interpreter stops at errors; resume it the same way the engine does.
+                while (left) {
+                    a.cpu.requestStop(StopReason::None); a.cpu.errorMessage.clear();
+                    const uint64_t s0 = a.cpu.instructionCount;
+                    a.cpu.run(1);
+                    left -= std::min<uint64_t>(left, a.cpu.instructionCount - s0 ? a.cpu.instructionCount - s0 : 1);
+                    if (b.cpu.errorMessage.size() && a.cpu.errorMessage == b.cpu.errorMessage) break;
+                }
+                std::string why;
+                if (!same(a.cpu, b.cpu, why)) {
+                    if (++runFails <= 5) std::printf("run case %ld/%d: %s\n", c, k, why.c_str());
+                    copyState(a.cpu, b.cpu);
+                    break;
+                }
+                if (b.cpu.errorMessage.size()) break;
+            }
+        }
+        std::printf("run() checks: %ld cases, %ld mismatches\n", cases / 10, runFails);
+        fails += runFails;
+    }
 
     // Counting loops (fast-forwarded by the block engine): many shapes, both engines.
     {

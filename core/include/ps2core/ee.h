@@ -134,12 +134,11 @@ private:
 
     // ---- block engine (ee_block section of ee.cpp)
     friend struct BlockOps;
-    struct BlockRec;
-    using BlockFn = void (*)(EE&, const BlockRec&);
-    struct BlockRec { BlockFn fn; uint32_t op, pc; uint8_t rs, rt, rd, sa; int32_t imm; };
+    struct BlockRec { uint16_t h; uint16_t pad; uint32_t op; };   // handler number + instruction word
     struct Block;
     Block* lookupBlock(uint32_t pc);
     Block* compileBlock(uint32_t pc);
+    Block* nextBlock(Block* prev);
     uint32_t execBlock(Block* b);
     void invalidatePage(uint32_t page);
     void account(uint32_t n);

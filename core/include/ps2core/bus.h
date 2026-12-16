@@ -99,7 +99,10 @@ private:
     template <typename T> void writeFast(uint32_t addr, T v) {
         const uint32_t off = watchHi ? ~0u : ramOffset(addr, sizeof(T));
         if (off != ~0u) {
-            if (__builtin_expect(codePage[off >> kCodePageShift], 0)) { ++codeWritesCpu; codeWritten(off >> kCodePageShift); }
+            // (an unaligned store can reach into the next page)
+            if (__builtin_expect(codePage[off >> kCodePageShift] | codePage[(off + sizeof(T) - 1) >> kCodePageShift], 0)) {
+                ++codeWritesCpu; noteRamWrite(off, sizeof(T));
+            }
             std::memcpy(ram.data() + off, &v, sizeof(T)); return;
         }
         writeT<T>(addr, v);

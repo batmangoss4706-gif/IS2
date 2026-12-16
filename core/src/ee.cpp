@@ -457,13 +457,14 @@ StopReason EE::run(uint64_t maxInstructions) {
     stop_ = StopReason::None;
     if (blockEngine && !diagnosticsOn()) {
         const uint64_t start = instructionCount;
+        Block* prev = nullptr;
         while (instructionCount - start < maxInstructions && stop_ == StopReason::None) {
-            if (nextPc != pc + 4) { step(); account(1); continue; }   // a delay slot left by the interpreter
-            Block* b = lookupBlock(pc);
-            if (!b) b = compileBlock(pc);
-            if (!b) { step(); account(1); continue; }
+            if (nextPc != pc + 4) { step(); account(1); prev = nullptr; continue; }   // a delay slot left by the interpreter
+            Block* b = nextBlock(prev);
+            if (!b) { step(); account(1); prev = nullptr; continue; }
             budgetLeft_ = maxInstructions - (instructionCount - start);
             execBlock(b);
+            prev = b;                       // a dropped block is only freed after run(), and its links are stale
         }
         freeDead();
         return stop_ == StopReason::None ? StopReason::Budget : stop_;
@@ -640,23 +641,45 @@ void EE::execCop1(uint32_t op) {
 // A block is straight-line code decoded once: up to the first branch/jump (plus
 // its delay slot), an instruction that must run through the interpreter (SYSCALL,
 // COP0, traps, native hooks, unusual branches), or the end of a 4 KB page. Each
-// instruction becomes a record holding a handler and its pre-extracted fields.
-// Everything is cycle-for-cycle and result-for-result the same as step(): the
-// cycle count is added in one go per block (the same total), and instructions that
-// read it (MFC0 Count, SYSCALL...) run through the interpreter after it is added.
-// Writes to a RAM page that blocks were made from drop those blocks.
+// instruction becomes an 8-byte record: a handler number and the instruction word
+// (small, so decoded code stays in the CPU caches). Everything is cycle-for-cycle and
+// result-for-result the same as step(): the cycle count is added in one go per block
+// (the same total), and instructions that read it (MFC0 Count, SYSCALL...) run
+// through the interpreter after it is added. Writes to a RAM page that blocks were
+// made from drop those blocks. Blocks remember the block that followed them.
 // ============================================================================
+
+namespace {
+enum H : uint16_t {
+    hGeneric, hNop, hAddiu, hDaddiu, hSlti, hSltiu, hAndi, hOri, hXori, hLui,
+    hSll, hSrl, hSra, hSllv, hSrlv, hSrav, hAddu, hSubu, hAnd, hOr, hXor, hNor, hSlt, hSltu,
+    hDaddu, hDsubu, hDsll, hDsrl, hDsra, hDsll32, hDsrl32, hDsra32, hMovz, hMovn, hMfhi, hMflo,
+    hLb, hLbu, hLh, hLhu, hLw, hLwu, hLd, hLq, hSb, hSh, hSw, hSd, hSq, hLwc1, hSwc1, hCount
+};
+inline bool isStoreH(uint16_t h) { return (h >= hSb && h <= hSq) || h == hSwc1; }
+inline uint32_t loadSize(uint16_t h) {
+    switch (h) {
+    case hLb: case hLbu: return 1; case hLh: case hLhu: return 2;
+    case hLw: case hLwu: case hLwc1: return 4; case hLd: return 8; case hLq: return 16;
+    default: return 0;
+    }
+}
+} // namespace
 
 struct EE::Block {
     uint32_t pc = 0, endPc = 0;          // first instruction; first one after the straight part
     enum Kind : uint8_t { End, Branch, Step } kind = End;
-    // Branch: condition kind, likely, link
-    enum Br : uint8_t { BEQ, BNE, BLEZ, BGTZ, BLTZ, BGEZ, J, JAL, JR, JALR } br = BEQ;
+    enum Br : uint8_t { BEQ, BNE, BLEZ, BGTZ, BLTZ, BGEZ, J, JAL, JR, JALR, BC1F, BC1T } br = BEQ;
     bool likely = false, link = false, hasGeneric = false, dead = false;
     uint8_t rs = 0, rt = 0, rd = 0;
+    uint16_t n = 0;                      // straight-line records; recs[n] is the delay slot
     uint32_t branchPc = 0, target = 0;
-    BlockRec delay{};
     std::vector<BlockRec> recs;
+    uint32_t page = ~0u;
+    // The blocks that followed this one last time (taken / not taken).
+    Block* next[2] = {nullptr, nullptr};
+    uint32_t nextPc[2] = {~0u, ~0u};
+    uint32_t nextGen = 0;
     // Loops that branch back to their own start:
     //  - counting loops (only NOPs and `addiu r,r,imm`, exiting on a counter test) are
     //    advanced many iterations at once, with exactly the interpreter's results;
@@ -666,27 +689,31 @@ struct EE::Block {
     uint8_t fixFails = 0;
     struct Counter { uint8_t reg; int32_t pre, post; };   // increments before/after the branch test
     std::vector<Counter> counters;
-    uint32_t pages[2] = {~0u, ~0u};
-    Block* linkTaken = nullptr; Block* linkFall = nullptr; uint32_t linkGen = 0;
 };
 
 struct BlockOps {
-    using R = EE::BlockRec;
-    static void generic(EE& e, const R& r) { e.curPc_ = r.pc; e.pc = r.pc + 4; e.nextPc = r.pc + 8; e.execOp(r.op); }
-    // ALU, immediate
-    static void addiu(EE& e, const R& r) { e.gpr[r.rt].lo = sext32(static_cast<uint32_t>(e.gpr[r.rs].lo) + static_cast<uint32_t>(r.imm)); }
-    static void daddiu(EE& e, const R& r) { e.gpr[r.rt].lo = e.gpr[r.rs].lo + static_cast<uint64_t>(static_cast<int64_t>(r.imm)); }
-    static void slti(EE& e, const R& r) { e.gpr[r.rt].lo = static_cast<int64_t>(e.gpr[r.rs].lo) < static_cast<int64_t>(r.imm); }
-    static void sltiu(EE& e, const R& r) { e.gpr[r.rt].lo = e.gpr[r.rs].lo < static_cast<uint64_t>(static_cast<int64_t>(r.imm)); }
-    static void andi(EE& e, const R& r) { e.gpr[r.rt].lo = e.gpr[r.rs].lo & static_cast<uint32_t>(r.imm & 0xFFFF); }
-    static void ori(EE& e, const R& r) { e.gpr[r.rt].lo = e.gpr[r.rs].lo | static_cast<uint32_t>(r.imm & 0xFFFF); }
-    static void xori(EE& e, const R& r) { e.gpr[r.rt].lo = e.gpr[r.rs].lo ^ static_cast<uint32_t>(r.imm & 0xFFFF); }
-    static void lui(EE& e, const R& r) { e.gpr[r.rt].lo = sext32(static_cast<uint32_t>(r.imm) << 16); }
-    // ALU, registers (SPECIAL)
-#define PS2_RR(name, expr) static void name(EE& e, const R& r) { const uint64_t s = e.gpr[r.rs].lo, t = e.gpr[r.rt].lo; (void)s; (void)t; e.gpr[r.rd].lo = (expr); }
-    PS2_RR(sll,  sext32(static_cast<uint32_t>(t) << r.sa))
-    PS2_RR(srl,  sext32(static_cast<uint32_t>(t) >> r.sa))
-    PS2_RR(sra,  sext32(static_cast<uint32_t>(static_cast<int32_t>(static_cast<uint32_t>(t)) >> r.sa)))
+    using F = void (*)(EE&, uint32_t);
+    static uint32_t rsOf(uint32_t op) { return (op >> 21) & 31; }
+    static uint32_t rtOf(uint32_t op) { return (op >> 16) & 31; }
+    static uint32_t rdOf(uint32_t op) { return (op >> 11) & 31; }
+    static uint32_t saOf(uint32_t op) { return (op >> 6) & 31; }
+    static int32_t immOf(uint32_t op) { return static_cast<int16_t>(op & 0xFFFF); }
+    // curPc_ holds the instruction's address when a generic record runs.
+    static void generic(EE& e, uint32_t op) { e.pc = e.curPc_ + 4; e.nextPc = e.curPc_ + 8; e.execOp(op); }
+    static void nop(EE&, uint32_t) {}
+    static void addiu(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = sext32(static_cast<uint32_t>(e.gpr[rsOf(op)].lo) + static_cast<uint32_t>(immOf(op))); }
+    static void daddiu(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = e.gpr[rsOf(op)].lo + static_cast<uint64_t>(static_cast<int64_t>(immOf(op))); }
+    static void slti(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = static_cast<int64_t>(e.gpr[rsOf(op)].lo) < static_cast<int64_t>(immOf(op)); }
+    static void sltiu(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = e.gpr[rsOf(op)].lo < static_cast<uint64_t>(static_cast<int64_t>(immOf(op))); }
+    static void andi(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = e.gpr[rsOf(op)].lo & (op & 0xFFFF); }
+    static void ori(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = e.gpr[rsOf(op)].lo | (op & 0xFFFF); }
+    static void xori(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = e.gpr[rsOf(op)].lo ^ (op & 0xFFFF); }
+    static void lui(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = sext32((op & 0xFFFF) << 16); }
+#define PS2_RR(name, expr) static void name(EE& e, uint32_t op) { const uint64_t s = e.gpr[rsOf(op)].lo, t = e.gpr[rtOf(op)].lo; \
+        const uint32_t sa = saOf(op); (void)s; (void)t; (void)sa; e.gpr[rdOf(op)].lo = (expr); }
+    PS2_RR(sll,  sext32(static_cast<uint32_t>(t) << sa))
+    PS2_RR(srl,  sext32(static_cast<uint32_t>(t) >> sa))
+    PS2_RR(sra,  sext32(static_cast<uint32_t>(static_cast<int32_t>(static_cast<uint32_t>(t)) >> sa)))
     PS2_RR(sllv, sext32(static_cast<uint32_t>(t) << (s & 31)))
     PS2_RR(srlv, sext32(static_cast<uint32_t>(t) >> (s & 31)))
     PS2_RR(srav, sext32(static_cast<uint32_t>(static_cast<int32_t>(static_cast<uint32_t>(t)) >> (s & 31))))
@@ -700,36 +727,40 @@ struct BlockOps {
     PS2_RR(sltu, static_cast<uint64_t>(s < t))
     PS2_RR(daddu, s + t)
     PS2_RR(dsubu, s - t)
-    PS2_RR(dsll, t << r.sa)
-    PS2_RR(dsrl, t >> r.sa)
-    PS2_RR(dsra, static_cast<uint64_t>(static_cast<int64_t>(t) >> r.sa))
-    PS2_RR(dsll32, t << (r.sa + 32))
-    PS2_RR(dsrl32, t >> (r.sa + 32))
-    PS2_RR(dsra32, static_cast<uint64_t>(static_cast<int64_t>(t) >> (r.sa + 32)))
+    PS2_RR(dsll, t << sa)
+    PS2_RR(dsrl, t >> sa)
+    PS2_RR(dsra, static_cast<uint64_t>(static_cast<int64_t>(t) >> sa))
+    PS2_RR(dsll32, t << (sa + 32))
+    PS2_RR(dsrl32, t >> (sa + 32))
+    PS2_RR(dsra32, static_cast<uint64_t>(static_cast<int64_t>(t) >> (sa + 32)))
 #undef PS2_RR
-    static void movz(EE& e, const R& r) { if (e.gpr[r.rt].lo == 0) e.gpr[r.rd].lo = e.gpr[r.rs].lo; }
-    static void movn(EE& e, const R& r) { if (e.gpr[r.rt].lo != 0) e.gpr[r.rd].lo = e.gpr[r.rs].lo; }
-    static void mfhi(EE& e, const R& r) { e.gpr[r.rd].lo = e.hi.lo; }
-    static void mflo(EE& e, const R& r) { e.gpr[r.rd].lo = e.lo.lo; }
-    // Loads and stores
-    static uint32_t ea(EE& e, const R& r) { return static_cast<uint32_t>(e.gpr[r.rs].lo) + static_cast<uint32_t>(r.imm); }
-    static void lb(EE& e, const R& r)  { e.gpr[r.rt].lo = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(e.bus.read8(ea(e, r))))); }
-    static void lbu(EE& e, const R& r) { e.gpr[r.rt].lo = e.bus.read8(ea(e, r)); }
-    static void lh(EE& e, const R& r)  { e.gpr[r.rt].lo = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(e.bus.read16(ea(e, r))))); }
-    static void lhu(EE& e, const R& r) { e.gpr[r.rt].lo = e.bus.read16(ea(e, r)); }
-    static void lw(EE& e, const R& r)  { e.gpr[r.rt].lo = sext32(e.bus.read32(ea(e, r))); }
-    static void lwu(EE& e, const R& r) { e.gpr[r.rt].lo = e.bus.read32(ea(e, r)); }
-    static void ld(EE& e, const R& r)  { e.gpr[r.rt].lo = e.bus.read64(ea(e, r)); }
-    static void lq(EE& e, const R& r)  { const uint32_t a = ea(e, r) & ~15u; e.gpr[r.rt].lo = e.bus.read64(a); e.gpr[r.rt].hi = e.bus.read64(a + 8); }
-    static void sb(EE& e, const R& r)  { e.bus.write8(ea(e, r), static_cast<uint8_t>(e.gpr[r.rt].lo)); }
-    static void sh(EE& e, const R& r)  { e.bus.write16(ea(e, r), static_cast<uint16_t>(e.gpr[r.rt].lo)); }
-    static void sw(EE& e, const R& r)  { e.bus.write32(ea(e, r), static_cast<uint32_t>(e.gpr[r.rt].lo)); }
-    static void sd(EE& e, const R& r)  { e.bus.write64(ea(e, r), e.gpr[r.rt].lo); }
-    static void sq(EE& e, const R& r)  { const uint32_t a = ea(e, r) & ~15u; e.bus.write64(a, e.gpr[r.rt].lo); e.bus.write64(a + 8, e.gpr[r.rt].hi); }
-    static void lwc1(EE& e, const R& r) { e.fpr[r.rt] = bitsf(e.bus.read32(ea(e, r))); }
-    static void swc1(EE& e, const R& r) { e.bus.write32(ea(e, r), fbits(e.fpr[r.rt])); }
-    static void nop(EE&, const R&) {}
-    static EE::BlockFn fastHandler(uint32_t op);
+    static void movz(EE& e, uint32_t op) { if (e.gpr[rtOf(op)].lo == 0) e.gpr[rdOf(op)].lo = e.gpr[rsOf(op)].lo; }
+    static void movn(EE& e, uint32_t op) { if (e.gpr[rtOf(op)].lo != 0) e.gpr[rdOf(op)].lo = e.gpr[rsOf(op)].lo; }
+    static void mfhi(EE& e, uint32_t op) { e.gpr[rdOf(op)].lo = e.hi.lo; }
+    static void mflo(EE& e, uint32_t op) { e.gpr[rdOf(op)].lo = e.lo.lo; }
+    static uint32_t ea(EE& e, uint32_t op) { return static_cast<uint32_t>(e.gpr[rsOf(op)].lo) + static_cast<uint32_t>(immOf(op)); }
+    static void lb(EE& e, uint32_t op)  { e.gpr[rtOf(op)].lo = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(e.bus.read8(ea(e, op))))); }
+    static void lbu(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = e.bus.read8(ea(e, op)); }
+    static void lh(EE& e, uint32_t op)  { e.gpr[rtOf(op)].lo = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(e.bus.read16(ea(e, op))))); }
+    static void lhu(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = e.bus.read16(ea(e, op)); }
+    static void lw(EE& e, uint32_t op)  { e.gpr[rtOf(op)].lo = sext32(e.bus.read32(ea(e, op))); }
+    static void lwu(EE& e, uint32_t op) { e.gpr[rtOf(op)].lo = e.bus.read32(ea(e, op)); }
+    static void ld(EE& e, uint32_t op)  { e.gpr[rtOf(op)].lo = e.bus.read64(ea(e, op)); }
+    static void lq(EE& e, uint32_t op)  { const uint32_t a = ea(e, op) & ~15u; e.gpr[rtOf(op)].lo = e.bus.read64(a); e.gpr[rtOf(op)].hi = e.bus.read64(a + 8); }
+    static void sb(EE& e, uint32_t op)  { e.bus.write8(ea(e, op), static_cast<uint8_t>(e.gpr[rtOf(op)].lo)); }
+    static void sh(EE& e, uint32_t op)  { e.bus.write16(ea(e, op), static_cast<uint16_t>(e.gpr[rtOf(op)].lo)); }
+    static void sw(EE& e, uint32_t op)  { e.bus.write32(ea(e, op), static_cast<uint32_t>(e.gpr[rtOf(op)].lo)); }
+    static void sd(EE& e, uint32_t op)  { e.bus.write64(ea(e, op), e.gpr[rtOf(op)].lo); }
+    static void sq(EE& e, uint32_t op)  { const uint32_t a = ea(e, op) & ~15u; e.bus.write64(a, e.gpr[rtOf(op)].lo); e.bus.write64(a + 8, e.gpr[rtOf(op)].hi); }
+    static void lwc1(EE& e, uint32_t op) { e.fpr[rtOf(op)] = bitsf(e.bus.read32(ea(e, op))); }
+    static void swc1(EE& e, uint32_t op) { e.bus.write32(ea(e, op), fbits(e.fpr[rtOf(op)])); }
+
+    static constexpr F table[hCount] = {
+        generic, nop, addiu, daddiu, slti, sltiu, andi, ori, xori, lui,
+        sll, srl, sra, sllv, srlv, srav, addu, subu, and_, or_, xor_, nor_, slt, sltu,
+        daddu, dsubu, dsll, dsrl, dsra, dsll32, dsrl32, dsra32, movz, movn, mfhi, mflo,
+        lb, lbu, lh, lhu, lw, lwu, ld, lq, sb, sh, sw, sd, sq, lwc1, swc1};
+    static uint16_t handlerFor(uint32_t op);
 };
 
 namespace {
@@ -754,45 +785,43 @@ bool straightLine(uint32_t op) {
     default: return false;                                                       // COP0, J/JAL/branches, HLE hooks, unknown
     }
 }
-
 } // namespace
 
-// The handler for a straight-line instruction (or nullptr: use the generic one).
-EE::BlockFn BlockOps::fastHandler(uint32_t op) {
-    using O = BlockOps;
+// The handler for a straight-line instruction (hGeneric: the interpreter's code).
+uint16_t BlockOps::handlerFor(uint32_t op) {
     const uint32_t rt = RT(op), rd = RD(op);
     switch (op >> 26) {
     case 0x00:
-        if (op == 0) return O::nop;
-        if (rd == 0) return nullptr;
+        if (op == 0) return hNop;
+        if (rd == 0) return hGeneric;
         switch (op & 0x3F) {
-        case 0x00: return O::sll;   case 0x02: return O::srl;   case 0x03: return O::sra;
-        case 0x04: return O::sllv;  case 0x06: return O::srlv;  case 0x07: return O::srav;
-        case 0x0A: return O::movz;  case 0x0B: return O::movn;
-        case 0x10: return O::mfhi;  case 0x12: return O::mflo;
-        case 0x20: case 0x21: return O::addu;  case 0x22: case 0x23: return O::subu;
-        case 0x24: return O::and_;  case 0x25: return O::or_;   case 0x26: return O::xor_;  case 0x27: return O::nor_;
-        case 0x2A: return O::slt;   case 0x2B: return O::sltu;
-        case 0x2C: case 0x2D: return O::daddu; case 0x2E: case 0x2F: return O::dsubu;
-        case 0x38: return O::dsll;  case 0x3A: return O::dsrl;  case 0x3B: return O::dsra;
-        case 0x3C: return O::dsll32; case 0x3E: return O::dsrl32; case 0x3F: return O::dsra32;
-        default: return nullptr;
+        case 0x00: return hSll;   case 0x02: return hSrl;   case 0x03: return hSra;
+        case 0x04: return hSllv;  case 0x06: return hSrlv;  case 0x07: return hSrav;
+        case 0x0A: return hMovz;  case 0x0B: return hMovn;
+        case 0x10: return hMfhi;  case 0x12: return hMflo;
+        case 0x20: case 0x21: return hAddu;  case 0x22: case 0x23: return hSubu;
+        case 0x24: return hAnd;   case 0x25: return hOr;    case 0x26: return hXor;   case 0x27: return hNor;
+        case 0x2A: return hSlt;   case 0x2B: return hSltu;
+        case 0x2C: case 0x2D: return hDaddu; case 0x2E: case 0x2F: return hDsubu;
+        case 0x38: return hDsll;  case 0x3A: return hDsrl;  case 0x3B: return hDsra;
+        case 0x3C: return hDsll32; case 0x3E: return hDsrl32; case 0x3F: return hDsra32;
+        default: return hGeneric;
         }
-    case 0x2B: return O::sw;  case 0x29: return O::sh;  case 0x28: return O::sb;
-    case 0x3F: return O::sd;  case 0x1F: return O::sq;  case 0x39: return O::swc1;
-    case 0x31: return O::lwc1;
-    case 0x2F: case 0x33: return O::nop;                                         // CACHE, PREF
+    case 0x2B: return hSw;  case 0x29: return hSh;  case 0x28: return hSb;
+    case 0x3F: return hSd;  case 0x1F: return hSq;  case 0x39: return hSwc1;
+    case 0x31: return hLwc1;
+    case 0x2F: case 0x33: return hNop;                                           // CACHE, PREF
     default: break;
     }
-    if (rt == 0) return nullptr;                                                 // writes r0: the generic path keeps it zero
+    if (rt == 0) return hGeneric;                                                // writes r0: the generic path keeps it zero
     switch (op >> 26) {
-    case 0x08: case 0x09: return O::addiu;  case 0x18: case 0x19: return O::daddiu;
-    case 0x0A: return O::slti;  case 0x0B: return O::sltiu;
-    case 0x0C: return O::andi;  case 0x0D: return O::ori;   case 0x0E: return O::xori;  case 0x0F: return O::lui;
-    case 0x20: return O::lb;    case 0x21: return O::lh;    case 0x23: return O::lw;
-    case 0x24: return O::lbu;   case 0x25: return O::lhu;   case 0x27: return O::lwu;
-    case 0x37: return O::ld;    case 0x1E: return O::lq;
-    default: return nullptr;
+    case 0x08: case 0x09: return hAddiu;  case 0x18: case 0x19: return hDaddiu;
+    case 0x0A: return hSlti;  case 0x0B: return hSltiu;
+    case 0x0C: return hAndi;  case 0x0D: return hOri;   case 0x0E: return hXori;  case 0x0F: return hLui;
+    case 0x20: return hLb;    case 0x21: return hLh;    case 0x23: return hLw;
+    case 0x24: return hLbu;   case 0x25: return hLhu;   case 0x27: return hLwu;
+    case 0x37: return hLd;    case 0x1E: return hLq;
+    default: return hGeneric;
     }
 }
 
@@ -803,6 +832,9 @@ int segmentOf(uint32_t pc) {
     if ((pc & 0xFE000000u) == 0xA0000000u) return 2;                             // KSEG1
     return -1;
 }
+inline uint32_t ctz32(uint32_t v) { return v ? static_cast<uint32_t>(__builtin_ctz(v)) : 32; }
+// Inverse of an odd number modulo 2^32.
+inline uint32_t inverseOdd(uint32_t a) { uint32_t x = a; for (int i = 0; i < 5; ++i) x *= 2 - a * x; return x; }
 } // namespace
 
 EE::~EE() { flushBlocks(); }
@@ -832,7 +864,7 @@ void EE::invalidatePage(uint32_t page) {
         dead_.push_back(b);                                    // freed between blocks, never mid-block
         ++blockStats.invalidated;
     }
-    ++linkGen_;
+    ++linkGen_;                                                // every remembered "next block" is now suspect
 }
 
 EE::Block* EE::lookupBlock(uint32_t pc) {
@@ -849,15 +881,11 @@ EE::Block* EE::compileBlock(uint32_t pc) {
     const uint32_t page = phys >> Bus::kCodePageShift;
     auto* b = new Block;
     b->pc = pc;
-    auto rec = [&](uint32_t at, uint32_t op) {
+    auto rec = [&](uint32_t op) {
         BlockRec r{};
-        r.op = op; r.pc = at;
-        r.rs = static_cast<uint8_t>(RS(op)); r.rt = static_cast<uint8_t>(RT(op)); r.rd = static_cast<uint8_t>(RD(op));
-        r.sa = static_cast<uint8_t>(SA(op)); r.imm = IMM(op);
-        r.fn = BlockOps::fastHandler(op);
-        if (!r.fn) { r.fn = BlockOps::generic; b->hasGeneric = true; }
-        if (r.fn == BlockOps::sb || r.fn == BlockOps::sh || r.fn == BlockOps::sw || r.fn == BlockOps::sd ||
-            r.fn == BlockOps::sq || r.fn == BlockOps::swc1) b->hasGeneric = true;   // stores: may rewrite this block
+        r.op = op;
+        r.h = BlockOps::handlerFor(op);
+        if (r.h == hGeneric || isStoreH(r.h)) b->hasGeneric = true;   // generic ops and stores need the checked loop
         return r;
     };
     auto readOp = [&](uint32_t at) { uint32_t v; std::memcpy(&v, bus.ram.data() + (at & (Bus::kRamSize - 1)), 4); return v; };
@@ -865,7 +893,7 @@ EE::Block* EE::compileBlock(uint32_t pc) {
     const uint32_t pageEnd = (pc & ~0xFFFu) + 0x1000;
     while (at < pageEnd && b->recs.size() < 128) {
         const uint32_t op = readOp(at);
-        if (straightLine(op)) { b->recs.push_back(rec(at, op)); at += 4; continue; }
+        if (straightLine(op)) { b->recs.push_back(rec(op)); at += 4; continue; }
         // A branch/jump this engine handles, with a straight-line delay slot in the same page.
         bool ok = at + 4 < pageEnd && straightLine(readOp(at + 4));
         const uint32_t prim = op >> 26;
@@ -897,6 +925,15 @@ EE::Block* EE::compileBlock(uint32_t pc) {
             else if ((op & 0x3F) == 0x09) br = Block::JALR;
             else ok = false;
             break;
+        case 0x11:                                                    // BC1F/BC1T/BC1FL/BC1TL
+            if (RS(op) == 0x08 && RT(op) < 4) {
+                br = (RT(op) & 1) ? Block::BC1T : Block::BC1F;
+                likely = (RT(op) & 2) != 0;
+                target = btarget;
+            } else {
+                ok = false;
+            }
+            break;
         default: ok = false; break;
         }
         if (ok) {
@@ -904,116 +941,105 @@ EE::Block* EE::compileBlock(uint32_t pc) {
             b->br = br; b->likely = likely; b->link = link;
             b->rs = static_cast<uint8_t>(RS(op)); b->rt = static_cast<uint8_t>(RT(op)); b->rd = static_cast<uint8_t>(RD(op));
             b->branchPc = at; b->target = target;
-            b->delay = rec(at + 4, readOp(at + 4));
         } else if (b->recs.empty()) {
             b->kind = Block::Step;                                  // run this one through the interpreter
         }
         break;
     }
-    b->endPc = pc + 4 * static_cast<uint32_t>(b->recs.size());
+    b->n = static_cast<uint16_t>(b->recs.size());
+    b->endPc = pc + 4 * static_cast<uint32_t>(b->n);
+    if (b->kind == Block::Branch) b->recs.push_back(rec(readOp(b->branchPc + 4)));   // delay slot = recs[n]
+    if (b->kind == Block::End && b->n == 0) b->kind = Block::Step;
     if (b->kind == Block::Branch && b->target == pc && !b->link &&
         b->br != Block::JR && b->br != Block::JALR && b->br != Block::JAL) {
         b->selfLoop = true;
-        auto isStoreOrGeneric = [](const BlockRec& r) {
-            return r.fn == BlockOps::generic || r.fn == BlockOps::sb || r.fn == BlockOps::sh || r.fn == BlockOps::sw ||
-                   r.fn == BlockOps::sd || r.fn == BlockOps::sq || r.fn == BlockOps::swc1;
-        };
-        b->pure = !isStoreOrGeneric(b->delay);
-        for (const auto& r : b->recs) if (isStoreOrGeneric(r)) b->pure = false;
+        b->pure = true;
+        for (const auto& r : b->recs) if (r.h == hGeneric || isStoreH(r.h)) b->pure = false;
         // Counting loop?
-        bool lin = !b->likely || true;
+        bool lin = true;
         auto addCounter = [&](const BlockRec& r, bool post) {
-            if (r.fn == BlockOps::nop) return true;
-            if (r.fn != BlockOps::addiu || r.rs != r.rt || (r.op >> 26) != 0x09) return false;
-            for (auto& c : b->counters) if (c.reg == r.rt) { (post ? c.post : c.pre) += r.imm; return true; }
-            b->counters.push_back({r.rt, post ? 0 : r.imm, post ? r.imm : 0});
+            if (r.h == hNop) return true;
+            const uint32_t rs = BlockOps::rsOf(r.op), rt = BlockOps::rtOf(r.op);
+            if (r.h != hAddiu || rs != rt || (r.op >> 26) != 0x09) return false;
+            const int32_t imm = BlockOps::immOf(r.op);
+            for (auto& c : b->counters) if (c.reg == rt) { (post ? c.post : c.pre) += imm; return true; }
+            b->counters.push_back({static_cast<uint8_t>(rt), post ? 0 : imm, post ? imm : 0});
             return true;
         };
-        for (const auto& r : b->recs) lin = lin && addCounter(r, false);
-        lin = lin && addCounter(b->delay, true);
-        if (lin && !b->counters.empty() && b->br != Block::J) {
+        for (uint32_t i = 0; i < b->n; ++i) lin = lin && addCounter(b->recs[i], false);
+        lin = lin && addCounter(b->recs[b->n], true);
+        if (lin && !b->counters.empty() && b->br != Block::J && b->br != Block::BC1F && b->br != Block::BC1T) {
             bool xIsCounter = false, yIsCounter = false;
             for (auto& c : b->counters) { xIsCounter |= c.reg == b->rs; yIsCounter |= c.reg == b->rt; }
             const bool twoReg = b->br == Block::BEQ || b->br == Block::BNE;
             b->linear = xIsCounter && b->rs != 0 && (!twoReg || !yIsCounter);
         }
     }
-    if (b->kind == Block::End && b->recs.empty()) b->kind = Block::Step;
-    // Register it: lookup table + the page(s) it was made from.
+    // Register it: lookup table + the page it was made from.
     auto*& t = table_[seg][page];
     if (!t) t = new std::vector<Block*>(1024, nullptr);
     (*t)[(pc & 0xFFF) >> 2] = b;
     pageBlocks_[page].push_back(b);
-    b->pages[0] = page;
+    b->page = page;
     bus.codePage[page] = 1;
     ++blockStats.compiled;
     return b;
 }
 
-namespace {
-inline uint32_t ctz32(uint32_t v) { return v ? static_cast<uint32_t>(__builtin_ctz(v)) : 32; }
-// Inverse of an odd number modulo 2^32.
-inline uint32_t inverseOdd(uint32_t a) { uint32_t x = a; for (int i = 0; i < 5; ++i) x *= 2 - a * x; return x; }
-}
-
 // Called on entry to a self-loop block at its start. Advances whole iterations that are
-// certain to loop again, as long as the budget allows. Returns true if it advanced.
+// certain to loop again, as long as the budget allows. Returns instructions advanced.
 uint32_t EE::fastForward(Block* b) {
-    const uint32_t len = static_cast<uint32_t>(b->recs.size()) + 2;   // body + branch + delay slot
+    const uint32_t len = static_cast<uint32_t>(b->n) + 2;   // body + branch + delay slot
     const uint64_t affordable = (budgetLeft_ * 8) / cycleRate8 / len;
     if (affordable < 4) return 0;
-    if (b->linear) {
-        // Counter x is tested after its "pre" increments; iteration i (0-based) tests
-        // x0 + pre + i*(pre+post). Find how many iterations still loop.
-        int32_t pre = 0, step = 0;
-        for (auto& c : b->counters) if (c.reg == b->rs) { pre = c.pre; step = c.pre + c.post; }
-        const uint64_t x0 = gpr[b->rs].lo;
-        const uint32_t first = static_cast<uint32_t>(x0) + static_cast<uint32_t>(pre);
-        uint64_t loops = 0;            // iterations (from now) whose test says "loop again"
-        if (step == 0) return 0;
-        // Counter values from the second addiu on are sign-extended 32-bit values; the
-        // first test may see x0 itself if pre == 0, so require x0 to be in that form.
-        if (pre == 0 && x0 != sext32(static_cast<uint32_t>(x0))) return 0;
-        switch (b->br) {
-        case Block::BNE: {
-            const uint64_t y = gpr[b->rt].lo;
-            if (y != sext32(static_cast<uint32_t>(y))) return 0;      // never equal: leave it to the normal path
-            const uint32_t rhs = static_cast<uint32_t>(y) - first;
-            const uint32_t s = static_cast<uint32_t>(step);
-            const uint32_t tz = ctz32(s);
-            if (tz && (rhs & ((1u << tz) - 1))) return 0;              // never reaches y
-            const uint32_t i = tz >= 32 ? 0 : ((rhs >> tz) * inverseOdd(s >> tz)) & (tz ? (0xFFFFFFFFu >> tz) : 0xFFFFFFFFu);
-            loops = i;                                                    // iteration i exits
-            break; }
-        case Block::BGTZ: case Block::BGEZ: case Block::BLTZ: case Block::BLEZ: {
-            const int64_t v = static_cast<int32_t>(first);
-            const int64_t d = step;
-            auto loopsWhile = [&](auto cond) -> uint64_t {
-                if (!cond(v)) return 0;
-                // Monotone towards the exit without wrapping (int32 range) only.
-                int64_t lo = 0, hi = static_cast<int64_t>(affordable) + 1;
-                while (lo < hi) { const int64_t mid = (lo + hi + 1) / 2; const int64_t xv = v + mid * d;
-                                  if (xv < INT32_MIN || xv > INT32_MAX) { hi = mid - 1; continue; }
-                                  if (cond(xv)) lo = mid; else hi = mid - 1; }
-                return static_cast<uint64_t>(lo) + 1;   // iterations 0..lo all loop
-            };
-            if (b->br == Block::BGTZ) loops = loopsWhile([](int64_t x) { return x > 0; });
-            else if (b->br == Block::BGEZ) loops = loopsWhile([](int64_t x) { return x >= 0; });
-            else if (b->br == Block::BLTZ) loops = loopsWhile([](int64_t x) { return x < 0; });
-            else loops = loopsWhile([](int64_t x) { return x <= 0; });
-            break; }
-        default: return 0;
-        }
-        const uint64_t k = std::min<uint64_t>(loops, affordable);
-        if (k < 2) return 0;
-        for (auto& c : b->counters)
-            gpr[c.reg].lo = sext32(static_cast<uint32_t>(gpr[c.reg].lo) + static_cast<uint32_t>(k) * static_cast<uint32_t>(c.pre + c.post));
-        account(static_cast<uint32_t>(k * len));
-        budgetLeft_ -= std::min<uint64_t>(budgetLeft_, (k * len * cycleRate8) / 8);
-        ++blockStats.loopsSkipped; blockStats.itersSkipped += k;
-        return static_cast<uint32_t>(k * len);
+    // Counter x is tested after its "pre" increments; iteration i (0-based) tests
+    // x0 + pre + i*(pre+post). Find how many iterations still loop.
+    int32_t pre = 0, step = 0;
+    for (auto& c : b->counters) if (c.reg == b->rs) { pre = c.pre; step = c.pre + c.post; }
+    const uint64_t x0 = gpr[b->rs].lo;
+    const uint32_t first = static_cast<uint32_t>(x0) + static_cast<uint32_t>(pre);
+    uint64_t loops = 0;            // iterations (from now) whose test says "loop again"
+    if (step == 0) return 0;
+    // Counter values after an addiu are sign-extended 32-bit values; the first test may
+    // see x0 itself if pre == 0, so require x0 to be in that form.
+    if (pre == 0 && x0 != sext32(static_cast<uint32_t>(x0))) return 0;
+    switch (b->br) {
+    case Block::BNE: {
+        const uint64_t y = gpr[b->rt].lo;
+        if (y != sext32(static_cast<uint32_t>(y))) return 0;          // never equal: leave it to the normal path
+        const uint32_t rhs = static_cast<uint32_t>(y) - first;
+        const uint32_t s = static_cast<uint32_t>(step);
+        const uint32_t tz = ctz32(s);
+        if (tz && (rhs & ((1u << tz) - 1))) return 0;                  // never reaches y
+        loops = tz >= 32 ? 0 : ((rhs >> tz) * inverseOdd(s >> tz)) & (tz ? (0xFFFFFFFFu >> tz) : 0xFFFFFFFFu);
+        break; }
+    case Block::BGTZ: case Block::BGEZ: case Block::BLTZ: case Block::BLEZ: {
+        const int64_t v = static_cast<int32_t>(first);
+        const int64_t d = step;
+        auto loopsWhile = [&](auto cond) -> uint64_t {
+            if (!cond(v)) return 0;
+            // Monotone towards the exit without wrapping (int32 range) only.
+            int64_t lo = 0, hi = static_cast<int64_t>(affordable) + 1;
+            while (lo < hi) { const int64_t mid = (lo + hi + 1) / 2; const int64_t xv = v + mid * d;
+                              if (xv < INT32_MIN || xv > INT32_MAX) { hi = mid - 1; continue; }
+                              if (cond(xv)) lo = mid; else hi = mid - 1; }
+            return static_cast<uint64_t>(lo) + 1;   // iterations 0..lo all loop
+        };
+        if (b->br == Block::BGTZ) loops = loopsWhile([](int64_t x) { return x > 0; });
+        else if (b->br == Block::BGEZ) loops = loopsWhile([](int64_t x) { return x >= 0; });
+        else if (b->br == Block::BLTZ) loops = loopsWhile([](int64_t x) { return x < 0; });
+        else loops = loopsWhile([](int64_t x) { return x <= 0; });
+        break; }
+    default: return 0;
     }
-    return 0;
+    const uint64_t k = std::min<uint64_t>(loops, affordable);
+    if (k < 2) return 0;
+    for (auto& c : b->counters)
+        gpr[c.reg].lo = sext32(static_cast<uint32_t>(gpr[c.reg].lo) + static_cast<uint32_t>(k) * static_cast<uint32_t>(c.pre + c.post));
+    account(static_cast<uint32_t>(k * len));
+    budgetLeft_ -= std::min<uint64_t>(budgetLeft_, (k * len * cycleRate8) / 8);
+    ++blockStats.loopsSkipped; blockStats.itersSkipped += k;
+    return static_cast<uint32_t>(k * len);
 }
 
 void EE::account(uint32_t n) {
@@ -1034,7 +1060,7 @@ uint32_t EE::execBlock(Block* b) {
         return 1;
     }
     ++blockStats.blockRuns;
-    blockStats.instrInBlocks += b->recs.size() + (b->kind == Block::Branch ? 2 : 0);
+    blockStats.instrInBlocks += b->n + (b->kind == Block::Branch ? 2 : 0);
     // Self loops: counting loops jump ahead; a pure loop that comes back unchanged is
     // only waiting, so the rest of the budget is spent at once (whole iterations).
     bool checkFix = false;
@@ -1047,24 +1073,25 @@ uint32_t EE::execBlock(Block* b) {
             std::memcpy(saveGpr, gpr, sizeof gpr); std::memcpy(saveFpr, fpr, sizeof fpr); saveHi = hi; saveLo = lo;
         }
     }
-    const uint32_t n = static_cast<uint32_t>(b->recs.size());
+    const uint32_t n = b->n;
     const BlockRec* r = b->recs.data();
     if (b->hasGeneric) {
         // Stores and generic ops: stop right after one that stopped the CPU or rewrote
         // this block's own page (the interpreter would fetch the new code next).
-        curPage_ = b->pages[0]; selfHit_ = false;
+        curPage_ = b->page; selfHit_ = false;
         for (uint32_t i = 0; i < n; ++i) {
-            r[i].fn(*this, r[i]);
+            curPc_ = b->pc + 4 * i;
+            BlockOps::table[r[i].h](*this, r[i].op);
             if (__builtin_expect(stop_ != StopReason::None || selfHit_, 0)) {
                 curPage_ = ~0u;
-                pc = r[i].pc + 4; nextPc = pc + 4;
+                pc = curPc_ + 4; nextPc = pc + 4;
                 account(i + 1);
                 return ff + i + 1;
             }
         }
         curPage_ = ~0u;
     } else {
-        for (uint32_t i = 0; i < n; ++i) r[i].fn(*this, r[i]);
+        for (uint32_t i = 0; i < n; ++i) BlockOps::table[r[i].h](*this, r[i].op);
     }
     if (b->kind == Block::End) {
         pc = b->endPc; nextPc = pc + 4;
@@ -1082,6 +1109,8 @@ uint32_t EE::execBlock(Block* b) {
     case Block::BGTZ: taken = static_cast<int64_t>(s) > 0; break;
     case Block::BLTZ: taken = static_cast<int64_t>(s) < 0; break;
     case Block::BGEZ: taken = static_cast<int64_t>(s) >= 0; break;
+    case Block::BC1F: taken = (fcr31 & kFcrCond) == 0; break;
+    case Block::BC1T: taken = (fcr31 & kFcrCond) != 0; break;
     case Block::J: break;
     case Block::JAL: gpr[31].lo = sext32(b->branchPc + 8); break;
     case Block::JR: target = static_cast<uint32_t>(s); break;
@@ -1091,7 +1120,8 @@ uint32_t EE::execBlock(Block* b) {
     gpr[0] = {};
     uint32_t count = n + 1;
     if (taken || !b->likely) {
-        b->delay.fn(*this, b->delay);
+        curPc_ = b->branchPc + 4;
+        BlockOps::table[r[n].h](*this, r[n].op);
         ++count;
     }
     pc = taken ? target : b->branchPc + 8;
@@ -1101,19 +1131,14 @@ uint32_t EE::execBlock(Block* b) {
         bool fixed = taken && !std::memcmp(saveGpr, gpr, sizeof gpr) && !std::memcmp(saveFpr, fpr, sizeof fpr) &&
                      saveHi.lo == hi.lo && saveHi.hi == hi.hi && saveLo.lo == lo.lo && saveLo.hi == lo.hi;
         // Only plain memory may be read (reading hardware registers can have side effects).
-        auto loadOk = [&](const BlockRec& r) {
-            uint32_t size = 0;
-            if (r.fn == BlockOps::lb || r.fn == BlockOps::lbu) size = 1;
-            else if (r.fn == BlockOps::lh || r.fn == BlockOps::lhu) size = 2;
-            else if (r.fn == BlockOps::lw || r.fn == BlockOps::lwu || r.fn == BlockOps::lwc1) size = 4;
-            else if (r.fn == BlockOps::ld) size = 8;
-            else if (r.fn == BlockOps::lq) size = 16;
+        auto loadOk = [&](const BlockRec& rr) {
+            const uint32_t size = loadSize(rr.h);
             if (!size) return true;
-            uint32_t a = static_cast<uint32_t>(gpr[r.rs].lo) + static_cast<uint32_t>(r.imm);
+            uint32_t a = static_cast<uint32_t>(gpr[BlockOps::rsOf(rr.op)].lo) + static_cast<uint32_t>(BlockOps::immOf(rr.op));
             if (size == 16) a &= ~15u;
             return Bus::plainMemory(a, size);
         };
-        if (fixed) { for (uint32_t i = 0; i < n && fixed; ++i) fixed = loadOk(r[i]); fixed = fixed && loadOk(b->delay); }
+        for (uint32_t i = 0; i <= n && fixed; ++i) fixed = loadOk(r[i]);
         if (fixed) {
             budgetLeft_ -= std::min<uint64_t>(budgetLeft_, (static_cast<uint64_t>(count) * cycleRate8) / 8);
             const uint64_t k = (budgetLeft_ * 8) / cycleRate8 / count;
@@ -1128,6 +1153,22 @@ uint32_t EE::execBlock(Block* b) {
         }
     }
     return ff + count;
+}
+
+// The block to run at pc, using what followed `prev` last time when still valid.
+inline EE::Block* EE::nextBlock(Block* prev) {
+    if (prev && prev->nextGen == linkGen_) {
+        if (prev->nextPc[0] == pc) return prev->next[0];
+        if (prev->nextPc[1] == pc) return prev->next[1];
+    }
+    Block* b = lookupBlock(pc);
+    if (!b) b = compileBlock(pc);
+    if (b && prev && !prev->dead) {
+        if (prev->nextGen != linkGen_) { prev->nextGen = linkGen_; prev->nextPc[0] = prev->nextPc[1] = ~0u; }
+        const int slot = prev->nextPc[0] == ~0u ? 0 : 1;
+        prev->nextPc[slot] = pc; prev->next[slot] = b;
+    }
+    return b;
 }
 
 uint32_t EE::runOneBlock() {
