@@ -146,3 +146,17 @@ EE block engine (core/src/ee.cpp, "Block engine" section; tests/ee_block_unit.cp
 - Pure wait loops that return to the same registers skip to the end of the slice.
 - Toggle: PS2_EE_BLOCKS=0, System::setEeBlocks, app button "Blocks/Interp".
 - Still to measure: full game (needs the Windows tester build or the phone).
+
+## Where work stopped (2026-12-16)
+
+- Repo moved to github.com/batmangoss4706-gif/IS2 (public). Pushes build only the Windows
+  tester (free); iPhone and Metal builds run by hand (Actions -> Run workflow).
+- First full MC3 PC test (4760 frames): block engine 104.3 s vs interpreter 101.7 s
+  (EE 49.1 s vs 44.8 s) - no gain. Stats: 1.13 G block runs, ~6.9 instr/block,
+  76 M interpreter steps (COP1 branches, SYSCALL/JR group, COP0, HLE hooks), 75 k blocks dropped.
+- Since then: 8-byte records (was 24), BC1 branches inside blocks, next-block links,
+  fix for unaligned stores reaching into a code page. All lockstep tests: 0 mismatches.
+- Next: run blocks-only-hidden.vbs in the Windows tester folder (ps2run.exe there is the
+  new build, e9deffc), read log_blocks.txt ("EE blocks:" lines, "EE interpreter" time),
+  compare with 44.8 s interpreter. If still no gain: profile on the PC (per-block
+  overhead vs memory ops), then move on to VU1 (stage 2).
