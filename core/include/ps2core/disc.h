@@ -1,0 +1,94 @@
+// Game disc access: a sector reader for disc images, and an ISO9660 file system on top.
+//
+// The image is streamed from storage a sector at a time, so a 4 GB DVD image
+// never has to fit in the iPhone's memory.
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace ps2 {
+
+class Disc {
+public:
+    static constexpr uint32_t kSectorSize = 2048;   // user data per sector
+
+    Disc() = default;
+    ~Disc();
+    Disc(const Disc&) = delete;
+    Disc& operator=(const Disc&) = delete;
+
+    // Opens a .iso (2048-byte sectors) or a raw .bin (2352-byte sectors).
+    bool open(const std::string& path, std::string* error);
+    void close();
+    bool isOpen() const { return file_ != nullptr; }
+
+    // Reads `count` 2048-byte sectors starting at `lba` into `out`.
+    bool readSectors(uint32_t lba, uint32_t count, uint8_t* out);
+
+    uint32_t sectorCount() const { return sectors_; }
+    bool isRaw() const { return rawSectorSize_ != kSectorSize; }
+    bool isDvd() const { return static_cast<uint64_t>(sectors_) * kSectorSize > 800ull * 1024 * 1024; }
+
+private:
+    std::FILE* file_ = nullptr;
+    uint32_t sectors_ = 0;
+    uint32_t rawSectorSize_ = kSectorSize;
+    uint32_t dataOffset_ = 0;      // where the 2048 user bytes start inside a raw sector
+    std::vector<uint8_t> rawBuf_;
+};
+
+struct DiscFile {
+    std::string name;   // as stored on disc, without the ";1" version suffix
+    uint32_t lba = 0;
+    uint32_t size = 0;
+    bool isDirectory = false;
+};
+
+class Iso9660 {
+public:
+    explicit Iso9660(Disc& disc) : disc_(disc) {}
+
+    // Reads the primary volume descriptor. Must succeed before anything else.
+    bool mount(std::string* error);
+
+    // Looks up a path like "SYSTEM.CNF" or "\\DATA\\MOVIE.PSS;1" (case-insensitive,
+    // either slash style, version suffix optional).
+    bool find(const std::string& path, DiscFile* out);
+    std::vector<DiscFile> list(const DiscFile& dir);
+    DiscFile root() const { return root_; }
+    bool readFile(const DiscFile& f, std::vector<uint8_t>* out, uint32_t maxBytes = 64u * 1024 * 1024);
+
+    const std::string& volumeId() const { return volumeId_; }
+
+    // Dual-layer DVDs (DVD9) carry a second file system on layer 1, with sector
+    // numbers counted from where layer 1 starts. find() looks there too.
+    bool dualLayer() const { return layer1_; }
+    uint32_t layer1Start() const { return layer1Start_; }
+
+private:
+    std::vector<DiscFile> list(const DiscFile& dir, uint32_t base);
+    bool findIn(const DiscFile& root, uint32_t base, const std::string& path, DiscFile* out);
+    Disc& disc_;
+    DiscFile root_, root1_;
+    bool layer1_ = false;
+    uint32_t layer1Start_ = 0;
+    std::string volumeId_;
+    bool mounted_ = false;
+};
+
+// What SYSTEM.CNF says about how a disc boots.
+struct BootInfo {
+    bool isPs2 = false;          // BOOT2 line (PS2) vs BOOT line (PS1)
+    std::string bootPath;        // e.g. "cdrom0:\\SLUS_203.12;1"
+    std::string fileOnDisc;      // e.g. "SLUS_203.12"
+    std::string gameId;          // e.g. "SLUS-20312"
+    std::string version;         // VER line, if present
+    std::string videoMode;       // VMODE line: NTSC or PAL, if present
+};
+
+// Parses SYSTEM.CNF text. Returns false if there is no BOOT/BOOT2 line.
+bool parseSystemCnf(const std::string& text, BootInfo* out);
+
+} // namespace ps2

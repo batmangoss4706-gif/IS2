@@ -1,0 +1,21 @@
+name: Metal GS check
+on:
+  workflow_dispatch:
+jobs:
+  metal:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Metal probe
+        run: |
+          clang++ -fobjc-arc -std=c++17 tools/metal/probe.mm -framework Metal -framework Foundation -o probe
+          ./probe
+      - name: Build the GPU-vs-CPU scene test
+        run: |
+          clang++ -fobjc-arc -std=c++17 -O2 -ffp-contract=off -fno-math-errno -Icore/include \
+            core/src/*.cpp core/src/gs_metal.mm tools/gpu_scene_test.cpp \
+            -framework Metal -framework Foundation -o gpu_scene_test
+      - name: Synthetic scenes drawn on the GPU match the CPU renderer
+        run: |
+          PS2_WORKERS=0 ./gpu_scene_test 400 1
+          PS2_WORKERS=3 ./gpu_scene_test 400 2

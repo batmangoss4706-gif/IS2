@@ -1,0 +1,250 @@
+// Recreated IOP system software (no BIOS needed).
+//
+// On a real PS2 the IOP boots Sony's kernel from the BIOS: module loader, memory
+// manager, threads, semaphores, interrupts, SIF (the link to the EE), CD and file
+// access. Games then load their own IRX modules (sound drivers and so on) which
+// call into those kernel libraries through import tables.
+//
+// Here the kernel libraries are written on the host. IRX modules from the game
+// disc are loaded into IOP RAM, relocated and linked: each import of a kernel
+// function becomes "jr ra; syscall N", and the syscall lands in IopKernel. Imports
+// of libraries exported by other modules (e.g. libsd from LIBSD.IRX) are linked to
+// the real code. Module code runs on the IopCpu interpreter.
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+#include "ps2core/iop.h"
+#include "ps2core/spu2.h"
+
+namespace ps2 {
+
+class IopKernel {
+public:
+    explicit IopKernel(std::vector<uint8_t>& iopRam);
+    void reset();
+
+    // ---- hooks to the rest of the machine (set by System)
+    std::function<void(const std::string&)> log;
+    std::function<uint8_t*(uint32_t eeAddr, uint32_t bytes)> eeMemory;     // EE RAM pointer
+    std::function<bool(uint32_t lsn, uint32_t count, uint8_t* out)> readSectors;
+    std::function<bool(const std::string& path, uint32_t& lsn, uint32_t& size)> findFile;
+    bool dualLayer = false; uint32_t layer1Start = 0;    // disc layout, for sceCdReadDvdDualInfo
+    int admaLogged_ = 0;
+    int dmaLogLimit = 24;
+    std::function<void(const std::string&)> trace;   // --rpc-log details           // SPU2 DMAs listed in the log
+    // A SIF packet for the EE's command buffer (header already filled in).
+    std::function<void(const std::vector<uint32_t>& packet)> sendToEe;
+
+    // ---- modules
+    // Loads an IRX image and runs its start function. `done(result)` is called
+    // when it returns (result >= 0: module id). Returns false if the image is bad.
+    bool loadModule(const std::string& name, const std::vector<uint8_t>& image, const std::string& args,
+                    std::function<void(int32_t id, int32_t startResult)> done);
+
+    // Loads an IRX image that is already in IOP memory (LoadModuleBuffer).
+    bool loadModuleAt(uint32_t addr, const std::string& args, std::function<void(int32_t, int32_t)> done);
+    // Calls a module's entry point with argc = -1 (stop request); done(result).
+    bool stopModule(int id, std::function<void(int32_t)> done);
+    // Frees a module's memory and forgets its libraries, RPC servers and threads.
+    bool unloadModule(int id);
+    // Module id by its internal name (e.g. "Sound_Device_Library"), or -1.
+    int findModule(const std::string& name) const;
+    int moduleCount() const { return static_cast<int>(modules_.size()); }
+
+    // ---- SIF RPC (EE side asks)
+    struct Server { uint32_t sd, sid, func, buf, cfunc, cbuf, queue; };
+    const Server* findServer(uint32_t sid) const;
+    const Server* serverByAddr(uint32_t sd) const;
+    // An RPC call from the EE. `reply(recvData)` runs when the server returns.
+    void rpcCall(uint32_t sid, uint32_t fn, const std::vector<uint8_t>& payload, uint32_t recvSize,
+                 std::function<void(const std::vector<uint8_t>&)> reply);
+    // A SIF command from the EE (custom ids); false if no handler is registered.
+    bool commandFromEe(uint32_t cid, const std::vector<uint32_t>& packet);
+    // RPC_END from the EE, finishing a bind or call that an IOP module made to an EE server.
+    void rpcEndFromEe(const std::vector<uint32_t>& packet);
+
+    // Runs the IOP for `cycles` IOP clock cycles (36.864 MHz).
+    void run(uint64_t cycles);
+    uint64_t cycles() const { return cycles_; }
+    void raiseIrq(int irq);          // 0-31 INTC sources, 32+ DMA channels
+
+    IopCpu cpu;
+    std::string describe() const;    // thread states, for diagnostics
+
+    // IOP memory for the EE's "IOP memory" service (sceSifAllocIopHeap etc.).
+    uint32_t allocMemory(uint32_t size) { return alloc(size); }
+    void freeMemory(uint32_t addr) { freeMem(addr); }
+    uint32_t maxFreeMemory() const { uint32_t m = 0; for (const Block& b : blocks_) if (!b.used) m = std::max(m, b.size); return m; }
+    uint32_t totalFreeMemory() const { uint32_t m = 0; for (const Block& b : blocks_) if (!b.used) m += b.size; return m; }
+    uint8_t* ram(uint32_t addr, uint32_t bytes) { return cpu.hostPointer(addr, bytes); }
+    Spu2 spu;                        // the sound chip, clocked from the IOP's cycles
+
+private:
+    std::vector<uint8_t>& ramVec_;
+    uint64_t cycles_ = 0;
+
+    // memory manager
+    struct Block { uint32_t addr, size; bool used; };
+    std::vector<Block> blocks_;
+    uint32_t alloc(uint32_t size, int type = 0, uint32_t at = 0);
+    void freeMem(uint32_t addr);
+
+    // threads
+    enum class TS { Dormant, Ready, Waiting, Suspended, Dead };
+    enum class Wait { None, Sema, Sleep, Delay, Event, Rpc, Mbx, EeRpc };
+    struct Thread {
+        int id = 0;
+        uint32_t attr = 0, option = 0, entry = 0, stack = 0, stackSize = 0, gp = 0;
+        int prio = 0, initPrio = 0;
+        TS state = TS::Dormant;
+        Wait wait = Wait::None;
+        int waitId = 0;
+        uint32_t wakeups = 0;
+        uint64_t wakeAt = 0;
+        uint32_t evBits = 0, evMode = 0, evResult = 0;
+        uint64_t readySeq = 0;
+        IopCpu::Context ctx{};
+        std::string name;
+    };
+    std::map<int, Thread> threads_;
+    int current_ = -1;              // running thread, -1 = idle
+    int nextId_ = 1;
+    uint64_t readySeq_ = 0;
+    bool needResched_ = false;
+    Thread* cur() { auto it = threads_.find(current_); return it == threads_.end() ? nullptr : &it->second; }
+    void makeReady(Thread& t, uint32_t ret);
+    void block(Wait w, int id);
+    void schedule();
+    void startThread(Thread& t, uint32_t arg);
+
+    struct Sema { int count, max; uint32_t attr, option; std::deque<int> waiters; };
+    std::map<int, Sema> semas_;
+    struct EventFlag { uint32_t bits, attr, option; std::deque<int> waiters; };
+    std::map<int, EventFlag> events_;
+    void checkEventWaiters(int id);
+
+    // interrupts
+    struct Handler { uint32_t func, arg, gp; int mode; bool enabled; };
+    std::map<int, Handler> handlers_;
+    uint64_t irqEnabled_ = 0;          // interrupt lines unmasked with EnableIntr (independent of handlers)
+    uint64_t pendingIrqs_ = 0;
+    bool intrEnabled_ = true;       // CpuSuspendIntr / CpuResumeIntr
+    bool inInterrupt_ = false;
+    struct Interrupted { IopCpu::Context ctx; int thread; };
+    std::vector<Interrupted> intrStack_;
+    std::deque<std::function<void()>> deferredCalls_;   // host work queued from IOP code
+    void dispatchInterrupts();
+    void callInInterrupt(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t gp,
+                         std::function<void(uint32_t ret)> after);
+    std::function<void(uint32_t)> intrAfter_;
+
+    // hardware timers (timrman)
+    struct HwTimer { bool used, running; uint32_t source, prescale, compare, handler, arg, gp; uint64_t next; };
+    HwTimer timers_[6] = {};
+    void timerEvents();
+
+    // libraries
+    struct Library { std::string name; std::vector<uint32_t> funcs; bool host; };
+    std::vector<Library> libs_;
+    int hostLibIndex(const std::string& name) const;
+    void linkImports(uint32_t textStart, uint32_t textSize, const std::string& module);
+    void registerExports(uint32_t table);
+
+    // modules
+    struct Module { int id; std::string name, internalName; uint32_t text, size, entry, gp, argBlock; };
+    std::vector<Module> modules_;
+    int nextModuleId_ = 2;
+    std::map<int, std::function<void(int32_t, int32_t)>> pendingModuleDone_;   // start thread -> callback
+
+    // SIF
+    std::vector<Server> servers_;
+    struct RpcRequest { uint32_t sd, fn; std::vector<uint8_t> payload; uint32_t recvSize;
+                        std::function<void(const std::vector<uint8_t>&)> reply; };
+    std::map<uint32_t, std::deque<RpcRequest>> rpcQueues_;    // by queue address
+    std::map<uint32_t, int> queueThread_;                      // queue -> serving thread
+    struct Serving { RpcRequest req; IopCpu::Context loop; };
+    std::map<int, Serving> serving_;                           // thread -> request in progress
+    void serveRpc(uint32_t queue, Thread& t, const IopCpu::Context& loop, bool running);
+    uint32_t cmdPacketBuf_ = 0;
+    struct EeCall { int thread; bool bind; uint32_t endFunc, endParam, gp; };
+    std::map<uint32_t, EeCall> eeCalls_;                       // by client struct address
+    uint32_t nextRpcId_ = 0;
+    int loggedEeCalls_ = 0;
+    struct CmdHandler { uint32_t func, data, gp; };
+    std::map<uint32_t, CmdHandler> cmdHandlers_;
+
+    // files
+    struct File { uint32_t lsn, size, pos; };
+    std::map<int, File> files_;
+    int nextFd_ = 1;
+
+    // special syscall codes (internal stubs)
+    enum : uint32_t {
+        kThreadExit = 0xF0001, kIntrReturn = 0xF0002, kModuleReturn = 0xF0003, kRpcReturn = 0xF0004,
+    };
+    uint32_t stubAddr(uint32_t code) const;
+    uint32_t stubBase_ = 0, intrStackTop_ = 0;
+
+    // syscall dispatch
+    bool syscall(uint32_t code);
+    void callHost(int lib, int fn);
+    void callHostLib(int lib, int fn);
+    std::vector<uint64_t> reportedCalls_;
+    std::vector<std::string> missingLibs_;      // imported libraries nobody provides (stubbed)
+    void runModuleThread(const std::string& label, uint32_t entry, uint32_t gp, uint32_t argc, uint32_t argv,
+                         int moduleId, std::function<void(int32_t, int32_t)> done);
+    uint32_t arg(int i);
+    void ret(uint32_t v) { cpu.gpr[2] = v; }
+    std::string readString(uint32_t addr, size_t max = 512);
+    std::string format(uint32_t fmtAddr, const std::function<uint32_t()>& nextArg);
+    uint32_t ctypeTable_ = 0;
+
+    // hardware: SPU2 registers + sound RAM, IOP DMA channels 4 and 7
+    uint64_t spuCycles_ = 0;
+    int dmaLogged_ = 0, searchLogged_ = 0;
+    uint64_t timerFires_ = 0, cdReads_ = 0, fileReads_ = 0, intrCalls_ = 0;         // IOP cycles already turned into SPU2 samples
+    uint32_t dmaRegs_[2][4] = {};       // ch4, ch7: MADR, BCR, CHCR, TADR
+    uint32_t dpcr_ = 0, dicr_ = 0, dpcr2_ = 0, dicr2_ = 0;
+    uint64_t dmaDoneAt_[2] = {};
+    uint32_t dmaEndMadr_[2] = {};       // MADR once the running transfer is done
+    uint64_t admaPlayStart_[2] = {};    // AutoDMA: cycle at which this transfer's first sample plays
+    uint32_t admaBytes_[2] = {};        // AutoDMA: size of the running transfer (0: none)
+    std::vector<uint32_t> unknownHw_;
+    uint32_t hwRead32(uint32_t addr, int size);
+    void hwWrite32(uint32_t addr, uint32_t value, int size);
+    void startSpuDma(int core);
+    void hardwareEvents();
+    std::vector<uint64_t> unknownCalls_;
+
+    // libraries implemented on the host
+    void libLoadcore(int fn); void libSysmem(int fn); void libThbase(int fn); void libThsemap(int fn);
+    void libThevent(int fn); void libIntrman(int fn); void libSysclib(int fn); void libStdio(int fn);
+    void libSifman(int fn); void libSifcmd(int fn); void libCdvdman(int fn); void libIoman(int fn);
+    void libTimrman(int fn); void libVblank(int fn); void libThmsgbx(int fn); void libModload(int fn);
+    void libDmacman(int fn);
+    void libLibsd(int fn);
+
+    // built-in libsd state (only for games without their own LIBSD.IRX)
+    bool hostLibsdUsed_ = false;
+    struct SdState {
+        uint32_t transHandler[2] = {}, transArg[2] = {}, transGp[2] = {};
+        uint32_t transCallback[2] = {}, irqCallback = 0, spu2Handler = 0, spu2Arg = 0, spu2Gp = 0;
+        bool voiceTransPending[2] = {};
+        // block (AutoDMA) streams: 16-bit PCM from IOP memory into each core's input
+        bool blockOn[2] = {}, blockLoop[2] = {};
+        uint32_t blockAddr[2] = {}, blockSize[2] = {}, blockPos[2] = {};
+        uint32_t blockIrqPending = 0;
+    } sd_;
+    void sdEvents();
+    void sdCallTransHandler(int core);
+    void sdSetReg(uint32_t off, uint16_t v) { spu.write16(off, v); }
+    uint16_t sdReg(uint32_t off) { return spu.read16(off); }
+};
+
+} // namespace ps2

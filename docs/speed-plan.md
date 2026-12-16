@@ -1,0 +1,148 @@
+# Speed plan: reaching 30 fps without rerouting the emulator
+
+Status: stage 1 (EE block engine) implemented and verified here (see "Results so far"). Everything here builds on the existing
+native core (EE/IOP/VU interpreters, threaded VU1/GS, Metal GS renderer).
+
+## Where the time goes (last real measurement, Midnight Club 3 title screen, PC tester)
+
+- EE thread: EE interpreter 34%, IOP 13%, picture wait 13%, other 15%, waiting for VU 25%.
+- VU thread: VU1 interpreter 46%, GS front end 31% (27% of it waiting for drawing).
+- Phone (iPhone 16, before the Metal renderer): ~10 fps; GS 33-50%, VU1 25-37%, EE 18-24%.
+- The Metal renderer removes most of the drawing cost; still unmeasured on the phone.
+- To reach 30 fps from ~10, the EE and VU1 must both get roughly 2-3x faster after drawing
+  moves to the GPU. Neither can be skipped: they run on separate threads and the frame
+  waits for the slower one.
+
+## What MC3's EE code looks like (static scan of a RAM snapshot, analysis only)
+
+- Code: 0x100000-0x600000 (~5 MB), about 18,600 functions (counting `jr ra`).
+- Instruction mix (static): ALU ~35%, loads/stores ~34% (16% 8-32-bit, 9% 64/128-bit,
+  9% FPU loads/stores), branches/jumps ~15%, FPU arithmetic ~7%, NOP ~9%,
+  MMI 0.1%, VU0 macro (COP2) 0.05%, COP0 0.06%.
+- About 6 instructions per control transfer: blocks are short, so per-block overhead
+  (lookup, dispatch, cycle accounting) must be tiny, and block linking matters.
+- Hot spots seen in earlier traces were mostly wait loops (0x432D38-0x432D74,
+  0x541B40-0x541B58, 0x54C270-0x54C280): idle-loop detection pays off directly.
+
+## Interpreter overheads found in the current EE code (core/src/ee.cpp)
+
+Paid on every instruction today:
+1. Watch/diagnostic check at the top of `step()` (`pc == watchTarget_ || watchRetCount_`).
+2. Misalignment check and a full `bus.read32(pc)` fetch (RAM range test + memcpy).
+3. The decode `switch` (opcode, then funct/sub-op), register-index extraction.
+4. `gpr[0] = {}` after every instruction.
+5. Cycle accounting per instruction (`cycleFrac8_`, `instructionCount`).
+6. `traceCalls`/`callCounts` checks in JAL/JALR.
+7. Branches go through `branch()` and the `pc`/`nextPc` delay-slot shuffle.
+All of these can be paid once per block instead of once per instruction.
+
+## Stage 1: EE block engine (no JIT, allowed on iOS, testable here)
+
+A "cached interpreter" (the design Dolphin and Mupen use; melonDS describes it as the
+first step past a plain interpreter): translate each block once, run it many times.
+
+Design:
+- Block = straight-line code from an entry PC to the first branch/jump plus its delay
+  slot (branch-likely: delay slot only on the taken path), or to an instruction that must
+  end a block: SYSCALL, BREAK, ERET, EI/DI, MTC0, COP0 ops, HLE hook (0x3B), unknown ops.
+- Each instruction is pre-decoded into a small record: handler pointer, register indices,
+  immediate, precomputed target. Handlers are specialised per opcode (templates) and chain
+  with `[[clang::musttail]]` tail calls (direct threading, no central switch).
+- Decode-time simplifications:
+  - writes to r0 become NOPs (loads with rt=0 still access memory);
+  - NOPs and `sll r0,r0,0` disappear;
+  - `lui`+`addiu/ori/lw/sw` pairs with a known base become constant-address ops; a
+    constant RAM address becomes a direct pointer access with no range test;
+  - compare+branch pairs (`slt`/`sltu`/`beq`/`bne` on the result) become one op;
+  - the delay slot is placed before the branch resolution in the record list.
+- Cycle cost per block is precomputed (`count * cycleRate8`, fractional part carried);
+  the budget is tested once per block. Slices may overshoot by under one block (a few
+  instructions); interrupts were already only delivered between slices.
+- Block lookup: page table indexed by `pc >> 12` (8192 pages for 32 MB RAM, plus
+  scratchpad/BIOS) pointing at per-page arrays of block pointers by `(pc & 0xFFF) >> 2`.
+  Block exits store a link to the next block once known (taken/not-taken), so the
+  dispatcher is skipped on the common path.
+- Diagnostics (watch, traceCalls, call counts, profiler PC sampling) switch the CPU back
+  to the plain interpreter, which stays as the reference and the fallback.
+
+Code changes (self-modifying code, loaded modules, overlays):
+- A bitmap of RAM pages that contain translated code. `Bus::writeFast` RAM path tests one
+  bit per store; a hit drops that page's blocks (cheap: one load + test per store).
+- Every other path that writes RAM must also invalidate: DMA into RAM (SIF from the IOP,
+  any DMA channel with RAM as destination), ELF loading, memory card/disc reads into RAM,
+  HLE kernel writes, and the FlushCache syscall as an extra hint.
+- Pages invalidated over and over (data next to code) fall back to the interpreter, as
+  DuckStation does: it notes in its code cache "Fall blocks back to interpreter if we
+  recompile more than 3 times within 15 frames", with manual protection after repeated
+  invalidations. PCSX2's equivalent is page protection plus "manual" pages whose blocks
+  begin with an integrity check.
+
+Idle loops:
+- A block that branches to itself, has no stores, and only reads memory/registers that
+  nothing inside the loop changes is a wait loop: skip to the end of the slice (like the
+  existing `kIdleStub` shortcut), so the time goes to the other threads.
+
+Verification (here, no game disc needed):
+- Lockstep differential harness: load a MC3 RAM snapshot from the uploads folder at
+  runtime (never committed), pick entry points (function starts, block starts), fill
+  registers with random values, run N blocks with the block engine and the same number
+  of instructions with the interpreter on separate copies of RAM; compare all registers,
+  HI/LO, FPU, VU0 macro state, PC and every RAM byte. I/O reads come from a deterministic
+  mock (value = hash of address); I/O writes are logged and compared.
+- Millions of random cases per run, like the hle_unit test for the native string routines.
+- Speed: time the same runs (instructions per second) for both engines on the real MC3
+  code mix.
+- Full-game check later (needs the disc on the PC): identical frames vs the interpreter.
+
+## Stage 2: VU1 block engine
+
+VU1 is the largest single cost on the VU thread. Same idea, per microprogram:
+- Pre-decode every instruction pair once per uploaded microprogram (keyed on code
+  contents; `codeChanged()` already marks uploads).
+- Flag liveness across the program: compute MAC/status/clip only for results that a later
+  FMAND/FMEQ/FMOR/FSAND/FSEQ/FSOR/FCAND/FCEQ/FCOR/FCGET/branch-on-flag can read inside
+  its 4-cycle window. The current lazy-flag mode only covers the no-sticky-reader case.
+- Specialised handlers per upper op and xyzw mask (15 masks), using clang vector types
+  (NEON on the phone); fold `.bc` broadcast and ACC forms at decode time.
+- Static Q/P/integer-branch delay handling where the schedule is known at decode time.
+- Verify the same way: random VU states + real microprograms captured in recordings,
+  interpreter vs block engine, every register, flag, data memory byte and XGKICK packet.
+
+## Stage 3 (optional): native ARM64 code with StikDebug
+
+Only after stages 1-2, reusing their decoded records as the input to an ARM64 emitter.
+- iOS 26 on TXM hardware (iPhone 16 included) needs the StikDebug "universal" protocol:
+  the app asks the debugger through `brk #0xf00d` (command in x16, arguments in x0/x1) to
+  prepare its code region; Play!'s implementation reserves the region early at launch and
+  reports JIT ready only after the region was actually obtained; writes go through a
+  second (RW) mapping made with `vm_remap`. Mark JIT ready only after the prepare and
+  detach calls succeed; otherwise use stage 1.
+- Needs: `get-task-allow` (sideloaded dev-signed builds have it), StikDebug installed and
+  paired, its universal.js script. Re-read StikJIT's INTEGRATION.md and Play!'s PR
+  (jpd002/Play--CodeGen#34) for the exact sequence before writing this.
+- Emitted instructions can be checked here with `llvm-mc -triple=aarch64` (encodings);
+  running them needs the phone.
+
+## Order of work
+
+1. EE block engine + differential harness (stage 1). Measure here.
+2. VU1 pre-decoded engine with flag liveness (stage 2). Measure on recordings.
+3. Idle-loop detection.
+4. One phone build: Metal renderer + stages 1-2 together, with the on-screen breakdown.
+5. Decide on stage 3 from the phone numbers.
+
+Rules: game-derived data (RAM snapshots, recordings, microcode dumps) is read from the
+uploads folder at runtime and never committed. No pushes/CI until the user says so.
+
+## Results so far
+
+EE block engine (core/src/ee.cpp, "Block engine" section; tests/ee_block_unit.cpp):
+- Lockstep against the interpreter: 200,000 random synthetic cases, 200,000 cases on real
+  MC3 code from RAM snapshots, 120,000 counting-loop checks: 0 mismatches (registers,
+  FPU, VU0, HI/LO, PC, cycle count, all of RAM).
+- CI program tests (cputest, n32, kernel, threads, disc, GS) pass with it on.
+- Steady-state speed on real MC3 loops: ~3.3x the interpreter (string loop 250 -> 820
+  M instr/s); counting delay loops (e.g. 0x541B40) are skipped ahead exactly.
+- Pure wait loops that return to the same registers skip to the end of the slice.
+- Toggle: PS2_EE_BLOCKS=0, System::setEeBlocks, app button "Blocks/Interp".
+- Still to measure: full game (needs the Windows tester build or the phone).

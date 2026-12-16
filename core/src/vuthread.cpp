@@ -1,0 +1,198 @@
+// The VU1 thread. VIF1 (and the VU1 microprograms it starts) and PATH3 feed the GS
+// front end; none of that needs the EE once the data is handed over, so it runs on
+// its own thread while the EE goes on with the game. DMA data is copied into a queue
+// (the game may reuse its buffers as soon as the transfer "completes"), events the
+// VU1 side raises (GS SIGNAL/FINISH, VIF interrupts) are passed back to the EE thread,
+// and the EE waits for the queue to drain only where it looks at that hardware
+// (vblank readout, GS_CSR, direct VU1 memory access, resets).
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include "ps2core/system.h"
+#include "ps2core/workpool.h"
+
+namespace ps2 {
+
+namespace { thread_local bool tOnVuThread = false, tOnGsThread = false; }
+
+bool System::onWorkerThread() { return tOnVuThread || tOnGsThread; }
+bool System::onGsThread() { return tOnGsThread; }
+
+bool System::onVuThread() { return tOnVuThread; }
+
+System::~System() { setVuThread(false); }
+
+void System::setVuThread(bool on) {
+    if (on == vuThreadOn_) return;
+    if (on) {
+        vqQuit_ = gqQuit_ = false;
+        vuThreadOn_ = true;
+        gsThread_ = std::thread([this] { gsThreadLoop(); });
+        vuThread_ = std::thread([this] { vuThreadLoop(); });
+        return;
+    }
+    vuSync();
+    { std::lock_guard<std::mutex> lk(vqMutex_); vqQuit_ = true; }
+    vqWake_.notify_all();
+    if (vuThread_.joinable()) vuThread_.join();
+    { std::lock_guard<std::mutex> lk(gqMutex_); gqQuit_ = true; }
+    gqWake_.notify_all();
+    if (gsThread_.joinable()) gsThread_.join();
+    vuThreadOn_ = false;
+    applyVuEvents();
+}
+
+void System::gqPush(int path, const uint64_t* q, size_t count) {
+    const size_t at = gqPending_.size(), bytes = count * 16;
+    gqPending_.resize(at + 5 + bytes);
+    gqPending_[at] = static_cast<uint8_t>(path);
+    const uint32_t c = static_cast<uint32_t>(count);
+    std::memcpy(&gqPending_[at + 1], &c, 4);
+    std::memcpy(&gqPending_[at + 5], q, bytes);
+    if (gqPending_.size() >= (128u << 10)) gqPublish();
+}
+
+void System::gqPublish() {
+    if (gqPending_.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(gqMutex_);
+        gq_.push_back(std::move(gqPending_));
+    }
+    gqPending_ = std::vector<uint8_t>();
+    gqPending_.reserve(128u << 10);
+    gqWake_.notify_one();
+}
+
+void System::gsSync() {
+    // The producer (VU1 thread) is idle here, so its unpublished packets can be sent on.
+    gqPublish();
+    std::unique_lock<std::mutex> lk(gqMutex_);
+    gqDone_.wait(lk, [&] { return gq_.empty() && !gqBusy_; });
+}
+
+void System::gsThreadLoop() {
+    tOnGsThread = true;
+    promoteThread();
+    std::unique_lock<std::mutex> lk(gqMutex_);
+    for (;;) {
+        gqWake_.wait(lk, [&] { return gqQuit_ || !gq_.empty(); });
+        if (gq_.empty() && gqQuit_) return;
+        std::vector<uint8_t> chunk = std::move(gq_.front());
+        gq_.pop_front();
+        gqBusy_ = true;
+        lk.unlock();
+        size_t p = 0;
+        while (p + 5 <= chunk.size()) {
+            const int path = chunk[p];
+            uint32_t count; std::memcpy(&count, &chunk[p + 1], 4);
+            gifPath(reinterpret_cast<const uint64_t*>(&chunk[p + 5]), count, path);
+            p += 5 + count * 16ull;
+        }
+        lk.lock();
+        gqBusy_ = false;
+        if (gq_.empty()) gqDone_.notify_all();
+    }
+}
+
+void System::vif1Data(const uint32_t* w, size_t count) {
+    if (!vuThreadOn_ || tOnVuThread) { vifData(1, w, count); return; }
+    vqPush(1, w, static_cast<uint32_t>(count), static_cast<uint32_t>(count * 4));
+}
+
+void System::path3Data(const uint64_t* q, size_t count) {
+    if (!vuThreadOn_ || tOnVuThread) { gifPath(q, count, 3); return; }
+    vqPush(2, q, static_cast<uint32_t>(count), static_cast<uint32_t>(count * 16));
+}
+
+void System::vqPush(uint8_t kind, const void* data, uint32_t count, uint32_t bytes) {
+    const size_t at = vqPending_.size();
+    vqPending_.resize(at + 5 + bytes);
+    vqPending_[at] = kind;
+    std::memcpy(&vqPending_[at + 1], &count, 4);
+    std::memcpy(&vqPending_[at + 5], data, bytes);
+    if (vqPending_.size() >= (256u << 10)) vqPublish();
+}
+
+void System::vqPublish() {
+    if (vqPending_.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(vqMutex_);
+        vq_.push_back(std::move(vqPending_));
+    }
+    vqPending_ = std::vector<uint8_t>();
+    vqPending_.reserve(256u << 10);
+    vqWake_.notify_one();
+}
+
+void System::vuSync(int reason) {
+    if (!vuThreadOn_ || onWorkerThread()) return;
+    vqPublish();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lk(vqMutex_);
+    vqDone_.wait(lk, [&] { return vq_.empty() && !vqBusy_; });
+    lk.unlock();
+    gsSync();                                            // ...and the GS thread after it
+    const double w = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    addTime(hostWait_, w);
+    ++vuSyncs[reason & 7]; vuSyncWait[reason & 7] += w;
+    applyVuEvents();
+}
+
+void System::vuShowFrame(const uint64_t* priv) {
+    // The picture queued at the previous vblank should be drawn by now: hand it over.
+    std::vector<uint32_t> pic;
+    uint32_t w = 0, h = 0;
+    if (gs_.takeDisplay(pic, w, h, true)) {
+        std::lock_guard<std::mutex> lk(fbMutex_);
+        fbNext_.swap(pic); fbNextW_ = w; fbNextH_ = h;
+        fbNextReady_.store(true, std::memory_order_release);
+    }
+    if (!gs_.drewSinceRead) return;
+    gs_.drewSinceRead = false;
+    gs_.queueDisplay(priv);
+}
+
+void System::takeAsyncFrame() {
+    if (!fbNextReady_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(fbMutex_);
+    fb_.swap(fbNext_); fbW_ = fbNextW_; fbH_ = fbNextH_;
+    fbNextReady_.store(false, std::memory_order_relaxed);
+    ++frames_;
+    ++gsFramesShown_;
+}
+
+void System::applyVuEvents() {
+    const uint32_t intc = vqIntc_.exchange(0), csr = vqCsr_.exchange(0);
+    intcStat_ |= intc;
+    if (csr & 1) { gsCsr_ |= 1; if (!(gsImr_ & (1u << 8))) intcStat_ |= 1; }
+    if (csr & 2) { gsCsr_ |= 2; if (!(gsImr_ & (1u << 9))) intcStat_ |= 1; }
+}
+
+void System::vuThreadLoop() {
+    tOnVuThread = true;
+    promoteThread();
+    std::unique_lock<std::mutex> lk(vqMutex_);
+    for (;;) {
+        vqWake_.wait(lk, [&] { return vqQuit_ || !vq_.empty(); });
+        if (vq_.empty() && vqQuit_) return;
+        std::vector<uint8_t> chunk = std::move(vq_.front());
+        vq_.pop_front();
+        vqBusy_ = true;
+        lk.unlock();
+        size_t p = 0;
+        while (p + 5 <= chunk.size()) {
+            const uint8_t kind = chunk[p];
+            uint32_t count; std::memcpy(&count, &chunk[p + 1], 4);
+            const uint8_t* d = &chunk[p + 5];
+            if (kind == 1) { vifData(1, reinterpret_cast<const uint32_t*>(d), count); p += 5 + count * 4ull; }
+            else if (kind == 2) { gifPath(reinterpret_cast<const uint64_t*>(d), count, 3); p += 5 + count * 16ull; }
+            else { uint64_t priv[0x80]; std::memcpy(priv, d, sizeof priv); vuShowFrame(priv); p += 5 + sizeof priv; }
+        }
+        gqPublish();                                     // hand this chunk's GIF packets on
+        lk.lock();
+        vqBusy_ = false;
+        if (vq_.empty()) vqDone_.notify_all();
+    }
+}
+
+} // namespace ps2

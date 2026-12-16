@@ -1,0 +1,216 @@
+import CoreGraphics
+import Foundation
+import GameController
+
+final class EmulatorModel: ObservableObject {
+    @Published var frame: CGImage?
+    @Published var logLines: [String] = []
+    @Published var status = "Starting…"
+    @Published var controllerName: String?
+    /// On-screen performance readout: game frames per second, speed vs a real PS2, MIPS.
+    @Published var fps: Double = 0
+    @Published var speedPercent: Double = 0
+    @Published var mips: Double = 0
+    @Published var breakdown: String = ""
+    /// Memory cards: folder names inside Documents/memcards, and which is in each slot.
+    @Published var memoryCards: [String] = []
+    @Published var slotCards: [String] = ["", ""]
+    /// Shown as a pop-up when a file won't open or the CPU stops.
+    @Published var alertMessage: String?
+
+    private let emulator = PS2Emulator()
+    func setVuThread(_ on: Bool) { emulator.multithreadedVU = on }
+    func setEeCycleRate(_ rate: Double) { emulator.eeCycleRate = rate }
+    func setFrameSkip(_ on: Bool) { emulator.frameSkip = on }
+    func setEeBlocks(_ on: Bool) { emulator.eeBlocks = on }
+    func setGpuRenderer(_ on: Bool) { emulator.gpuRenderer = on }
+    private var statsTimer: Timer?
+    private var pendingLog = ""
+
+    var touchButtons: PadButtons = [] { didSet { pushButtons() } }
+    private var controllerButtons: PadButtons = [] { didSet { pushButtons() } }
+    /// On-screen left stick, -1...1 (y up). nil while not touched.
+    var touchStick: CGPoint? { didSet { pushAnalog() } }
+    private var controllerAnalog: UInt32 = 0x80808080 { didSet { pushAnalog() } }
+
+    init() {
+        emulator.frameHandler = { [weak self] image in self?.frame = image }
+        emulator.logHandler = { [weak self] text in self?.appendLog(text) }
+        emulator.stoppedHandler = { [weak self] reason in
+            guard let self else { return }
+            self.status = "Stopped: \(reason)"
+            if reason != "Program exited." { self.alertMessage = "The game stopped:\n\(reason)" }
+        }
+
+        NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] note in
+            if let c = note.object as? GCController { self?.attach(c) }
+        }
+        NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            self?.controllerName = nil
+            self?.controllerButtons = []
+            self?.controllerAnalog = 0x80808080
+        }
+        GCController.controllers().forEach(attach)
+
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, self.emulator.isRunning else { return }
+            self.fps = self.emulator.fps
+            self.speedPercent = self.emulator.speedPercent
+            self.mips = self.emulator.mips
+            self.breakdown = self.emulator.breakdown
+        }
+        setUpMemoryCards()
+    }
+
+    // MARK: Memory cards
+
+    /// Where the cards live; shown in the Files app under On My iPhone › PS2 Mobile › memcards.
+    var memoryCardFolder: URL { URL(fileURLWithPath: emulator.memoryCardFolder) }
+
+    private func setUpMemoryCards() {
+        let fm = FileManager.default
+        // Cards from earlier versions lived in "slot1"/"slot2": keep them under friendly names.
+        for (old, new) in [("slot1", "Memory Card 1"), ("slot2", "Memory Card 2")] {
+            let from = memoryCardFolder.appendingPathComponent(old), to = memoryCardFolder.appendingPathComponent(new)
+            if fm.fileExists(atPath: from.path), !fm.fileExists(atPath: to.path) { try? fm.moveItem(at: from, to: to) }
+        }
+        refreshMemoryCards()
+        if memoryCards.isEmpty { createMemoryCard(named: "Memory Card 1") }
+        let saved = UserDefaults.standard.stringArray(forKey: "slotCards") ?? ["Memory Card 1", ""]
+        for slot in 0..<2 {
+            let name = slot < saved.count ? saved[slot] : ""
+            insert(memoryCards.contains(name) ? name : (slot == 0 ? (memoryCards.first ?? "") : ""), slot: slot)
+        }
+    }
+
+    func refreshMemoryCards() {
+        let items = (try? FileManager.default.contentsOfDirectory(at: memoryCardFolder, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        memoryCards = items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .map { $0.lastPathComponent }.sorted()
+    }
+
+    /// Puts a card into slot 0 (slot 1 on the console) or 1; "" empties the slot.
+    func insert(_ card: String, slot: Int) {
+        var cards = slotCards
+        if !card.isEmpty, let other = cards.firstIndex(of: card), other != slot { cards[other] = ""; emulator.insertMemoryCard(nil, intoSlot: Int32(other)) }
+        cards[slot] = card
+        slotCards = cards
+        emulator.insertMemoryCard(card.isEmpty ? nil : card, intoSlot: Int32(slot))
+        UserDefaults.standard.set(cards, forKey: "slotCards")
+    }
+
+    @discardableResult func createMemoryCard(named wanted: String? = nil) -> String {
+        var name = wanted ?? "Memory Card \(memoryCards.count + 1)"
+        var n = memoryCards.count + 1
+        while memoryCards.contains(name) { n += 1; name = "Memory Card \(n)" }
+        try? FileManager.default.createDirectory(at: memoryCardFolder.appendingPathComponent(name), withIntermediateDirectories: true)
+        refreshMemoryCards()
+        return name
+    }
+
+    func deleteMemoryCard(_ name: String) {
+        for slot in 0..<2 where slotCards[slot] == name { insert("", slot: slot) }
+        try? FileManager.default.removeItem(at: memoryCardFolder.appendingPathComponent(name))
+        refreshMemoryCards()
+    }
+
+    func renameMemoryCard(_ name: String, to newName: String) {
+        let clean = newName.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "-")
+        guard !clean.isEmpty, clean != name, !memoryCards.contains(clean) else { return }
+        try? FileManager.default.moveItem(at: memoryCardFolder.appendingPathComponent(name),
+                                          to: memoryCardFolder.appendingPathComponent(clean))
+        refreshMemoryCards()
+        for slot in 0..<2 where slotCards[slot] == name { insert(clean, slot: slot) }
+    }
+
+    func loadBundledDemo() {
+        guard let url = Bundle.main.url(forResource: "demo", withExtension: "elf") else {
+            status = "Demo missing from the app bundle"
+            return
+        }
+        load(url: url)
+    }
+
+    private var discURL: URL?   // kept accessible while a disc is in use
+
+    func load(url: URL) {
+        let ext = url.pathExtension.lowercased()
+        if ["iso", "bin", "img"].contains(ext) { bootDisc(url: url); return }
+        releaseDisc()
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            logLines.removeAll()
+            frame = nil
+            try emulator.loadELFData(data)
+            emulator.start()
+            status = "Running \(url.lastPathComponent)"
+        } catch {
+            status = "Couldn't load \(url.lastPathComponent)"
+            alertMessage = "Couldn't load \(url.lastPathComponent):\n\(error.localizedDescription)"
+        }
+    }
+
+    func bootDisc(url: URL) {
+        releaseDisc()
+        let scoped = url.startAccessingSecurityScopedResource()
+        do {
+            logLines.removeAll()
+            frame = nil
+            try emulator.bootDisc(atPath: url.path(percentEncoded: false))
+            if scoped { discURL = url }
+            emulator.start()
+            status = "Running \(emulator.gameID ?? url.lastPathComponent)"
+        } catch {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            status = "Couldn't boot \(url.lastPathComponent)"
+            alertMessage = "Couldn't boot \(url.lastPathComponent):\n\(error.localizedDescription)"
+        }
+    }
+
+    private func releaseDisc() {
+        emulator.stop()
+        discURL?.stopAccessingSecurityScopedResource()
+        discURL = nil
+    }
+
+    /// Everything useful for a bug report, as plain text.
+    var reportText: String {
+        ([status] + logLines).joined(separator: "\n")
+    }
+
+    func stop() { emulator.stop(); status = "Stopped" }
+
+    private func pushButtons() { emulator.buttons = touchButtons.union(controllerButtons).rawValue }
+
+    /// The touch stick, while held, replaces the controller's left stick.
+    private func pushAnalog() {
+        guard let p = touchStick else { emulator.analog = controllerAnalog; return }
+        func axis(_ v: CGFloat) -> UInt32 { UInt32(max(0, min(255, (v + 1) * 127.5))) }
+        let lx = axis(p.x), ly = axis(-p.y)                 // PS2 Y grows downward
+        emulator.analog = (controllerAnalog & 0xFFFF) | (lx << 16) | (ly << 24)
+    }
+
+    private func attach(_ controller: GCController) {
+        guard let pad = controller.extendedGamepad else { return }
+        controllerName = controller.vendorName ?? "Controller"
+        pad.valueChangedHandler = { [weak self] gamepad, _ in
+            self?.controllerButtons = PadButtons(gamepad: gamepad)
+            // PS2 sticks: 0...255, 0x80 centre, Y grows downward.
+            func axis(_ v: Float) -> UInt32 { UInt32(max(0, min(255, (v + 1) * 127.5))) }
+            let lx = axis(gamepad.leftThumbstick.xAxis.value), ly = axis(-gamepad.leftThumbstick.yAxis.value)
+            let rx = axis(gamepad.rightThumbstick.xAxis.value), ry = axis(-gamepad.rightThumbstick.yAxis.value)
+            self?.controllerAnalog = rx | (ry << 8) | (lx << 16) | (ly << 24)
+        }
+    }
+
+    private func appendLog(_ text: String) {
+        pendingLog += text
+        while let nl = pendingLog.firstIndex(of: "\n") {
+            logLines.append(String(pendingLog[..<nl]))
+            pendingLog.removeSubrange(...nl)
+        }
+        if logLines.count > 300 { logLines.removeFirst(logLines.count - 300) }
+    }
+}

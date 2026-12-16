@@ -1,0 +1,61 @@
+// Memory card self-test: make a folder, write a file, list it, read it back, delete it.
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+#include "ps2core/memcard.h"
+
+static std::vector<uint8_t> ee(1 << 20);
+static void p32(std::vector<uint8_t>& v, size_t o, uint32_t x) { if (v.size() < o + 4) v.resize(o + 4); std::memcpy(&v[o], &x, 4); }
+static std::vector<uint8_t> nameParam(int port, uint32_t flags, uint32_t maxent, uint32_t table, const char* name) {
+    std::vector<uint8_t> v(20 + 1024);
+    p32(v, 0, port); p32(v, 8, flags); p32(v, 12, maxent); p32(v, 16, table);
+    std::strcpy(reinterpret_cast<char*>(&v[20]), name);
+    return v;
+}
+static std::vector<uint8_t> desc(int fd, int port, uint32_t size, uint32_t offset, uint32_t origin, uint32_t buffer, uint32_t param) {
+    std::vector<uint8_t> v(48);
+    p32(v, 0, fd); p32(v, 4, port); p32(v, 12, size); p32(v, 16, offset); p32(v, 20, origin); p32(v, 24, buffer); p32(v, 28, param);
+    return v;
+}
+static int32_t call(ps2::MemoryCards& mc, uint32_t fn, const std::vector<uint8_t>& in) {
+    std::vector<uint8_t> out(16);
+    if (!mc.call(fn, in, out)) return -9999;
+    int32_t r; std::memcpy(&r, out.data(), 4); return r;
+}
+int main() {
+    const std::string root = (std::filesystem::temp_directory_path() / "ps2mc_test").string();
+    std::filesystem::remove_all(root);
+    ps2::MemoryCards mc;
+    mc.root = root;
+    mc.eeMemory = [](uint32_t a, uint32_t n) -> uint8_t* { return a + n <= ee.size() ? &ee[a] : nullptr; };
+    int fails = 0;
+    auto check = [&](bool ok, const char* what) { if (!ok) { std::printf("FAILED: %s\n", what); ++fails; } };
+    check(call(mc, 0x01, desc(0, 0, 1, 1, 1, 0, 0x1000)) == -1, "first get info says new card");
+    check(call(mc, 0x01, desc(0, 0, 1, 1, 1, 0, 0x1000)) == 0, "second get info ok");
+    check(call(mc, 0x01, desc(0, 1, 1, 1, 1, 0, 0x1000)) == -10, "slot 2 empty");
+    check(call(mc, 0x02, nameParam(0, 0x40, 0, 0, "/BASLUS-21355")) == 0, "mkdir");
+    const int fd = call(mc, 0x02, nameParam(0, 0x203, 0, 0, "/BASLUS-21355/SAVE.DAT"));
+    check(fd > 0, "open for writing");
+    const char* text = "hello memory card, this is a save file!";   // 39 bytes: 7 head bytes + 32 from buffer
+    std::vector<uint8_t> w = desc(fd, 0, 32, 0, 7, 0x2000, 0);
+    w.resize(48);
+    std::memcpy(&w[32], text, 7);
+    std::memcpy(&ee[0x2000], text + 7, 32);
+    check(call(mc, 0x06, w) == 39, "write 39 bytes");
+    check(call(mc, 0x03, desc(fd, 0, 0, 0, 0, 0, 0)) == 0, "close");
+    const int fd2 = call(mc, 0x02, nameParam(0, 1, 0, 0, "/BASLUS-21355/SAVE.DAT"));
+    check(fd2 > 0, "open for reading");
+    check(call(mc, 0x05, desc(fd2, 0, 100, 0, 0, 0x3000, 0x4000)) == 39, "read 39 bytes");
+    check(std::memcmp(&ee[0x3000], text, 39) == 0, "read data matches");
+    check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/BASLUS-21355/*")) == 3, "getdir lists . .. SAVE.DAT");
+    check(std::strcmp(reinterpret_cast<char*>(&ee[0x5000 + 2 * 64 + 32]), "SAVE.DAT") == 0, "getdir name");
+    check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/*")) == 1, "root lists the save folder");
+    check(call(mc, 0x0F, nameParam(0, 0, 0, 0, "/BASLUS-21355")) == -6, "can't delete a non-empty folder");
+    check(call(mc, 0x0F, nameParam(0, 0, 0, 0, "/BASLUS-21355/SAVE.DAT")) == 0, "delete file");
+    check(call(mc, 0x02, nameParam(0, 1, 0, 0, "/BASLUS-21355/SAVE.DAT")) == -4, "deleted file is gone");
+    std::filesystem::remove_all(root);
+    std::printf(fails ? "memcard test FAILED\n" : "memcard test passed\n");
+    return fails ? 1 : 0;
+}

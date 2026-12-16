@@ -1,0 +1,10 @@
+build/
+out/
+ios/DerivedData/
+ios/*.xcodeproj/
+ios/Payload/
+*.ipa
+game.iso
+game.bin
+nested.iso
+*.ppm

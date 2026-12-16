@@ -1,0 +1,463 @@
+// Ties the bus, CPU and high-level-emulated (HLE) services together.
+// This is the only header the iPhone app needs.
+#pragma once
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <fstream>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include "ps2core/bus.h"
+#include "ps2core/gs.h"
+#include "ps2core/vu.h"
+#include "ps2core/ipu.h"
+#include "ps2core/disc.h"
+#include "ps2core/ee.h"
+#include "ps2core/iop_kernel.h"
+#include "ps2core/memcard.h"
+
+namespace ps2 {
+
+// Button bits for padState(), using the PS2's own DualShock 2 bit order
+// (active-high here: 1 = pressed).
+enum PadButton : uint32_t {
+    PadSelect = 1u << 0, PadL3 = 1u << 1, PadR3 = 1u << 2, PadStart = 1u << 3,
+    PadUp = 1u << 4, PadRight = 1u << 5, PadDown = 1u << 6, PadLeft = 1u << 7,
+    PadL2 = 1u << 8, PadR2 = 1u << 9, PadL1 = 1u << 10, PadR1 = 1u << 11,
+    PadTriangle = 1u << 12, PadCircle = 1u << 13, PadCross = 1u << 14, PadSquare = 1u << 15,
+};
+
+// Host calls: a SYSCALL with $v1 = kHostCallBase + n. These are this project's own
+// interface for homebrew and test programs, not part of the real PS2 kernel.
+constexpr uint32_t kHostCallBase = 0xC0DE0000u;
+enum HostCall : uint32_t {
+    HostPrint = 1,      // a0 = char*, a1 = length
+    HostPresent = 2,    // a0 = RGBA8888 pixels, a1 = width, a2 = height; ends the frame
+    HostReadPad = 3,    // returns button bits in v0
+    HostTicks = 4,      // returns frames presented so far in v0
+};
+
+struct ElfInfo {
+    uint32_t entry = 0;
+    uint32_t lowest = 0xFFFFFFFFu, highest = 0;
+};
+
+class System {
+public:
+    System();
+    ~System();
+
+    // Loads a PS2 ELF (homebrew, or a game's main SLUS_/SCUS_ executable).
+    bool loadElf(const std::vector<uint8_t>& file, std::string* error);
+    bool loadBios(const std::vector<uint8_t>& image) { return bus_.loadBios(image); }
+
+    // Opens a game disc image (.iso or .bin), reads SYSTEM.CNF and loads the
+    // game's main executable from the disc. The disc stays open for later reads.
+    bool bootDisc(const std::string& imagePath, std::string* error);
+    const BootInfo& bootInfo() const { return bootInfo_; }
+    Iso9660* filesystem() { return iso_.get(); }
+    Disc* disc() { return disc_.get(); }
+
+    // Runs the CPU until the end of the current video frame (returns VBlank), or until
+    // the program presents a picture, exits or stops. Fires the VBLANK interrupts.
+    StopReason runFrame();
+    uint64_t vblankCount() const { return vblanks_; }
+    // Log every SIF RPC call and disc read made while the frame number is in [from, to].
+    void traceRpc(uint64_t from, uint64_t to) { rpcTraceFrom_ = from; rpcTraceTo_ = to; }
+    // Sample where the EE spends its time during frames [from, to]; profileReport() lists the hot spots.
+    void profile(uint64_t from, uint64_t to, bool detail = true) { profFrom_ = from; profTo_ = to; profDetail_ = detail; }
+    std::string profileReport() const;
+
+    // EE timing: about 294.912 MHz / 59.94 Hz, one instruction counted as one cycle.
+    static constexpr uint64_t kCyclesPerFrame = 4'920'000;
+    static constexpr uint64_t kVBlankStartCycle = kCyclesPerFrame * 93 / 100;
+
+    // Latest presented frame, 0xAABBGGRR per pixel (RGBA8888 in memory order).
+    const std::vector<uint32_t>& framebuffer() const { return fb_; }
+    // Waits for the picture still being drawn and makes it the framebuffer (tools/screenshots;
+    // the app shows pictures one vblank late instead of waiting).
+    void syncFramebuffer() { vuSync(); takeAsyncFrame(); collectGsFrame(true); }
+    uint32_t frameWidth() const { return fbW_; }
+    uint32_t frameHeight() const { return fbH_; }
+    uint64_t framesPresented() const { return frames_; }
+
+    std::atomic<uint32_t> padState{0};
+    // Analog sticks, one byte each in PS2 order: right X, right Y, left X, left Y (0x80 = centre).
+    std::atomic<uint32_t> padAnalog{0x80808080u};
+
+    std::function<void(const std::string&)> onLog;   // console output + diagnostics
+
+    const std::string& lastError() const { return cpu_.errorMessage; }
+    uint64_t instructionCount() const { return cpu_.instructionCount; }
+    bool halted() const { return halted_; }
+
+    // One-line summary of interrupt / IOP state, for the stuck-loop report.
+    std::string debugState() const;
+    // Memory cards: set memcards.root to a folder before booting to enable saving.
+    MemoryCards memcards;
+    uint64_t intcRaised_[16] = {}, intcDelivered_[16] = {};
+    int64_t vuTracePc_ = -1;          // with --vu-trace PC: VU1 runs starting there are traced (in --gs-trace frames)
+    int vuTraceRuns_ = 0;
+    int64_t vuTraceKick_ = -1;
+    int64_t vuTraceMaxLines_ = 0;
+    int64_t vuTraceSkip_ = 0, vuTraceMatched_ = 0;
+    bool vuKickSeen_ = false;
+    // Sound produced since the last call: 48 kHz stereo, interleaved L/R.
+    std::vector<int16_t> takeAudio();
+    IopKernel* iopKernel() { return iopk_.get(); }
+    const GS::Stats& gsStats() const { return gs_.stats; }
+    int spuDmaLogLimit = 24;
+    // Graphics recordings: from frame `from` to `to`, everything that reaches VIF1, the
+    // GIF (PATH3) and the GS display registers, after a snapshot of VU1/VIF1/GS state.
+    // replayGfx plays one back without the rest of the machine (for timing and tuning).
+    void recordGfx(const std::string& path, uint64_t from, uint64_t to) { gfxRecPath_ = path; gfxRecFrom_ = from; gfxRecTo_ = to; }
+    bool replayGfx(const std::string& path, const std::function<void(uint64_t)>& onFrame, std::string* err);
+    uint64_t schedLogFrom = ~0ull, schedLogTo = 0;   // log thread switches in this frame range
+    uint32_t schedLogged_ = 0;
+    uint64_t audioSamplesMade() const { return iopk_ ? iopk_->spu.samples() : 0; }
+    bool usesHostPresent() const { return hostPresented_; }
+    const auto& gsVram() const { return gs_.vram; }
+    // Draws on the GPU where there is one (Metal). False if not available.
+    bool setGpu(bool on, std::string* why = nullptr) { vuSync(); return gs_.setGpu(on, why); }
+    bool gpuOn() const { return gs_.gpuOn(); }
+    uint64_t gpuRuns() const { return gs_.gpuRuns; }
+    uint64_t gpuCpuRuns() const { return gs_.cpuRuns; }
+    // Records every GS draw during one frame (vblank number `frame`) to `out`.
+    void traceGsFrame(uint64_t frame, std::function<void(const std::string&)> out) { gsTraceFrame_ = frame; gs_.traceOut = std::move(out); }
+
+    Bus& bus() { return bus_; }
+    EE& cpu() { return cpu_; }
+
+private:
+    void handleSyscall(EE& ee);
+    void kernelCall(EE& ee, int32_t number);
+    void reportOnce(int32_t key, const std::string& message);
+    void resetKernel();
+
+    // Calling into game code from the "kernel" (interrupt handlers, custom syscalls).
+    // The CPU state is saved, the function runs with $ra pointing at a trampoline,
+    // and when it returns the state is restored.
+    struct CpuState {
+        u128 gpr[32]; u128 hi, lo; uint32_t pc, nextPc; uint64_t sa;
+        float fpr[32]; float acc; uint32_t fcr31;
+        uint32_t status = 0, epc = 0;
+    };
+    struct UserCall {
+        CpuState saved;
+        bool keepV0 = false;                          // custom syscall: pass its return value back
+        std::vector<std::pair<uint32_t, uint32_t>> pending;   // further (handler, arg) to run
+        uint32_t cause = 0;
+        bool isInterrupt = false;                     // restore Status/EPC on return, like ERET
+    };
+    CpuState saveState() const;
+    void restoreState(const CpuState& s, bool keepV0);
+    void startUserFunction(uint32_t fn, uint32_t a0, uint32_t a1);
+    void userFunctionReturned();
+    void raiseIntc(uint32_t cause);
+    void deliverPendingIntc();
+    bool interruptsEnabled() const;
+
+    // EE timers 0-3 (registers at 0x10000000 + n*0x800).
+    struct Timer {
+        uint32_t mode = 0, comp = 0, hold = 0;
+        uint32_t countAtStart = 0;     // count value at startCycle
+        uint64_t startCycle = 0;
+        uint64_t eventCycle = ~0ull;   // next compare/overflow, in EE cycles
+    };
+    Timer timers_[4];
+    uint64_t now() const { return cpu_.instructionCount; }
+    static uint64_t timerDivider(uint32_t mode);
+    uint32_t timerCount(int i) const;
+    void timerRebase(int i);
+    void timerSchedule(int i);
+    void timerEvents();
+    uint64_t nextTimerEvent() const;
+    bool ioRead(uint32_t addr, uint64_t& v);
+    bool ioWrite(uint32_t addr, uint64_t v);
+    void hostCall(EE& ee, uint32_t number);
+    void emit(const std::string& s);
+
+    Bus bus_;
+    EE cpu_;
+    std::vector<uint32_t> fb_;
+    void collectGsFrame(bool wait);
+    // With the VU1 thread, the vblank readout runs there; finished pictures come back here.
+    std::mutex fbMutex_;
+    std::vector<uint32_t> fbNext_; uint32_t fbNextW_ = 0, fbNextH_ = 0;
+    std::atomic<bool> fbNextReady_{false};
+    void vuShowFrame(const uint64_t* priv);           // on the VU1 thread
+    void takeAsyncFrame();                            // on the EE thread
+    uint32_t fbW_ = 0, fbH_ = 0;
+    uint64_t frames_ = 0;
+    uint32_t stackBase_ = 0;
+    std::unique_ptr<Disc> disc_;
+    std::unique_ptr<Iso9660> iso_;
+    BootInfo bootInfo_;
+    std::vector<std::string> bootArgs_;
+    std::vector<int32_t> reportedSyscalls_;
+    uint32_t alarmIrqs_ = 0;
+    bool hostPresented_ = false;
+    uint64_t gsTraceFrame_ = ~0ull;
+    struct Pad { bool open = false, analog = false, pressure = false; uint32_t area = 0; };
+    Pad pads_[2];
+    uint32_t padStatBuf_ = 0, padFrame_ = 0;
+    void padUpdate();
+
+    // ---- DMA controller, VIF and GS (dmac.cpp, gs.cpp)
+    GS gs_;
+    std::unique_ptr<VU> vu1_, vu0Micro_;
+    void runVu0Micro(uint32_t pc);
+    uint64_t vu0MicroRuns_ = 0;
+    std::vector<uint32_t> vifTrace_;
+    IPU ipu_;
+    bool ipuChainEnded_ = false;
+    uint32_t ipuInBuf_[4] = {}, ipuOutBuf_[4] = {};
+    bool ipuPull(uint8_t* qw);
+    void ipuSync();
+    void ipuDmaStart(int ch);
+    void xgkick(uint32_t addr);
+    void setupVu1();
+    struct DmaChannel { uint32_t chcr = 0, madr = 0, qwc = 0, tadr = 0, asr[2] = {0, 0}, sadr = 0; };
+    DmaChannel dma_[10];
+    uint32_t dmaCtrl_ = 0, dmaPcr_ = 0, dmaSqwc_ = 0, dmaRbsr_ = 0, dmaRbor_ = 0, dmaStadr_ = 0, dmaEnable_ = 0x1201;
+    struct Vif {
+        uint32_t code = 0, need = 0;
+        std::vector<uint32_t> buf;
+        uint32_t cycle = 0x0404, mode = 0, mask = 0, row[4] = {}, col[4] = {};
+        uint32_t base = 0, offset = 0, tops = 0, top = 0, itops = 0, itop = 0, mark = 0;
+        bool dbf = false;
+    };
+    Vif vif_[2];
+    uint32_t fifoBuf_[3][4] = {};          // VIF0/VIF1/GIF FIFO quadword being assembled
+    struct DmaStats {
+        uint64_t starts[10] = {}, qwords[10] = {};
+        uint64_t vifCmds[2] = {}, unpacks[2] = {}, mpg[2] = {}, mscal[2] = {};
+        bool mscalNoticed[2] = {false, false};
+        bool badVif = false;
+        bool vuLimitNoticed = false;
+        int vif0Logged = 0;
+        bool vu0LimitNoticed = false;
+        uint64_t xgkicks = 0;
+        int logged = 0;
+    };
+    DmaStats dmaStats_;
+    uint64_t gsFramesShown_ = 0;
+    static int dmaChannelFor(uint32_t addr);
+    uint8_t* dmaPointer(uint32_t addr, uint32_t bytes);
+    bool dmaRead(int ch, uint32_t reg, uint64_t& v);
+    bool dmaWrite(int ch, uint32_t reg, uint32_t v);
+    void dmaStart(int ch);
+    void dmaFinish(int ch);
+    void dmaDeliver(int ch, const uint8_t* data, uint32_t qwords);
+    void gifPath(const uint64_t* q, size_t count, int path);
+    uint8_t* vuMem(int unit, bool code);
+    void vifData(int n, const uint32_t* words, size_t count);
+    void vifUnpack(int n);
+    void vifMicroprogram(int n, uint32_t startAddr);
+    void resetDma();
+    int mfifoChannel() const;
+    uint32_t ringAddr(uint32_t a) const;
+    void mfifoDrain(int ch);
+    bool mfifoMoved_ = false;
+    void showGsFrame();
+    std::string gfxRecPath_; uint64_t gfxRecFrom_ = 0, gfxRecTo_ = 0;
+    std::unique_ptr<std::ofstream> gfxRec_;
+    void gfxRecordFrame();
+    void gfxEvent(uint8_t type, const void* data, uint32_t count, uint32_t bytes);
+public:
+    std::string dmaSummary();
+private:
+
+    // ---- SIF (link to the IOP). The IOP itself isn't emulated yet: its side reports
+    // "booted and ready", and commands the EE sends are decoded and logged.
+    uint32_t sifReg(uint32_t index) const;
+    void setSifReg(uint32_t index, uint32_t value);
+    void sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t attr);
+    uint32_t sifMscom_ = 0, sifSmcom_ = 0, sifMsflg_ = 0, sifSmflg_ = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> sifKernelRegs_;   // (index, value) for indices >= 0x80000000
+    uint32_t sifDmaId_ = 0;
+    // IOP -> EE replies: SIF command packets (as 32-bit words) waiting to be DMA'd into
+    // the EE's command receive buffer, one per SIF0 (DMA channel 5) interrupt.
+    uint32_t eeCmdBuffer_ = 0;
+    std::vector<std::vector<uint32_t>> iopReplies_;
+    void queueIopReply(uint32_t cid, const std::vector<uint32_t>& payload);
+    void processIopReplies();
+    uint32_t dmacStat_ = 0;           // D_STAT channel status bits
+    uint32_t waitingOnSema_ = 0;      // last semaphore the main thread blocked on (diagnostics)
+    uint64_t iopRebootDoneAt_ = 0;    // cycle when a requested IOP reboot "finishes" (0 = none)
+    void iopReboot(const std::string& image);
+    void iopTick();
+    // The recreated IOP: real IRX modules from the disc (the sound system) run on an
+    // emulated IOP CPU over host-written kernel libraries. Everything else stays HLE.
+    std::unique_ptr<IopKernel> iopk_;
+    bool iopActive_ = false;
+    uint64_t iopCycleDebt_ = 0;
+    void setupIopKernel();
+    bool loadIopModule(const std::string& path, const std::string& args, int32_t* id, int32_t* result);
+    static bool runsOnIop(const std::string& path);
+    static bool hleService(uint32_t sid);
+    bool runIopUntil(const bool& done, const char* what);
+    std::map<uint32_t, int> bindRetries_;
+    // IOP RPC services the game has connected to (HLE: replies only, no real modules yet).
+    struct IopService { uint32_t sid, server, buffer; };
+    std::vector<IopService> iopServices_;
+    std::vector<uint64_t> loggedRpcCalls_;
+    const IopService& iopService(uint32_t sid);
+    // Data sent along with an RPC call lands in the service's buffer first.
+    std::vector<uint8_t> lastRpcPayload_;
+    uint64_t rpcTraceFrom_ = ~0ull, rpcTraceTo_ = 0;
+    int mcLogged_ = 0;
+    struct EeFile { uint32_t lba, size, pos; };
+    std::map<int, EeFile> eeFiles_;                  // FILEIO handles (disc files opened by the EE)
+    int nextEeFd_ = 3, fileLogged_ = 0;
+public:
+    // Host time spent per part (seconds), for finding what to speed up.
+    // wait = EE thread time spent waiting for the VU1 thread to catch up.
+    struct HostTime { double gs = 0, vu1 = 0, iop = 0, total = 0, wait = 0, ee = 0, disp = 0; };
+    HostTime hostTimes() const {
+        return {hostGs_.load(std::memory_order_relaxed), hostVu1_.load(std::memory_order_relaxed),
+                hostIop_.load(std::memory_order_relaxed), 0, hostWait_.load(std::memory_order_relaxed),
+                hostEe_.load(std::memory_order_relaxed), hostDisp_.load(std::memory_order_relaxed)};
+    }
+    // The VU1 thread: VIF1 + VU1 + the GS front end run beside the EE (see vuthread.cpp).
+    void setVuThread(bool on);
+    // Draw only every other frame the game renders (game logic still runs every frame).
+    void setFrameSkip(bool on) { frameSkip_ = on; }
+    // EE block engine (decoded blocks instead of instruction-by-instruction); same results.
+    void setEeBlocks(bool on) { cpu_.blockEngine = on; if (!on) cpu_.flushBlocks(); }
+    bool eeBlocks() const { return cpu_.blockEngine; }
+    bool frameSkip() const { return frameSkip_; }
+    // EE cycles per instruction (1.0 = every instruction one cycle; 2.0 = half as much EE work per frame).
+    void setEeCycleRate(double cpi) { cpu_.cycleRate8 = static_cast<uint32_t>(std::max(1.0, cpi) * 8 + 0.5); }
+    double eeCycleRate() const { return cpu_.cycleRate8 / 8.0; }
+    bool vuThreadOn() const { return vuThreadOn_; }
+    // Let the VU1 thread finish everything queued. Reasons are counted for profiling.
+    enum VuSyncReason { kVsOther, kVsVblank, kVsCsr, kVsSiglbl, kVsGifReset, kVsVu1Mem, kVsReset, kVsDmaRead, kVsCount };
+    void vuSync(int reason = kVsOther);
+    uint64_t vuSyncs[kVsCount] = {};
+    double vuSyncWait[kVsCount] = {};
+private:
+    HostTime profHost0_{};
+    double profGsWait0_ = 0, profGsW0_[8] = {};
+    uint64_t profGsN0_[8] = {};
+    double dbgSlice_ = 0, dbgDma_ = 0, dbgIpu_ = 0, profDbg0_[3] = {};
+    std::chrono::steady_clock::time_point profWall0_{};
+    std::atomic<double> hostGs_{0}, hostVu1_{0}, hostIop_{0}, hostWait_{0}, hostEe_{0}, hostDisp_{0};
+    static void addTime(std::atomic<double>& a, double d) { a.store(a.load(std::memory_order_relaxed) + d, std::memory_order_relaxed); }
+    bool vuThreadOn_ = false;
+    bool frameSkip_ = false;
+    std::thread vuThread_;
+    std::mutex vqMutex_;
+    std::condition_variable vqWake_, vqDone_;
+    std::deque<std::vector<uint8_t>> vq_;            // chunks of queued work: [kind u8][count u32][data]
+    std::vector<uint8_t> vqPending_;                 // being filled by the EE
+    bool vqBusy_ = false, vqQuit_ = false;
+    std::atomic<uint32_t> vqIntc_{0}, vqCsr_{0};    // INTC / GS_CSR events raised on the VU1 / GS threads
+    // The GS thread: GIF packets (PATH1/2 from the VU1 thread, PATH3 in queue order)
+    // are parsed and queued for drawing there, so VU1 never waits on the GS.
+    std::thread gsThread_;
+    std::mutex gqMutex_;
+    std::condition_variable gqWake_, gqDone_;
+    std::deque<std::vector<uint8_t>> gq_;
+    std::vector<uint8_t> gqPending_;                 // filled by the one thread producing GIF packets
+    bool gqBusy_ = false, gqQuit_ = false;
+    void gqPush(int path, const uint64_t* q, size_t count);
+    void gqPublish();
+    void gsSync();
+    void gsThreadLoop();
+    static bool onWorkerThread();
+    static bool onGsThread();
+    std::mutex logMutex_;
+    void vqPush(uint8_t kind, const void* data, uint32_t count, uint32_t bytes);
+    void vqPublish();
+    void vuThreadLoop();
+    void applyVuEvents();
+    static bool onVuThread();
+    void vif1Data(const uint32_t* w, size_t count);    // VIF1 words, queued when the VU1 thread runs
+    void path3Data(const uint64_t* q, size_t count);   // PATH3 quadwords, likewise
+public:
+private:
+    uint64_t profFrom_ = ~0ull, profTo_ = 0, profSamples_ = 0;
+    bool profDetail_ = true;
+    std::unordered_map<uint32_t, uint64_t> profPc_, profRa_, profCalls_, profThread_, profPcMain_;
+    bool rpcTracing() const { return vblanks_ >= rpcTraceFrom_ && vblanks_ <= rpcTraceTo_; }
+    uint32_t lastRpcPayloadDest_ = 0;
+    uint32_t iopHeapNext_ = 0;
+    uint32_t nextModuleId_ = 0;
+    uint32_t cdLastError_ = 0;
+    uint64_t cdReads_ = 0;
+    std::vector<std::string> loadedModules_;
+    // Fills the reply buffer for calls to services we implement. Returns true if handled.
+    bool iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvSize);
+    static const char* iopServiceName(uint32_t sid);
+    std::vector<uint32_t> sifSeenCommands_, sifSeenServices_;
+    // ---- threads: priority-based, switched at kernel calls and after interrupts,
+    // like the real EE kernel. Index 0 is unused; the main thread is id 1.
+    enum ThreadStatus : uint32_t { kRun = 1, kReady = 2, kWait = 4, kSuspend = 8, kDormant = 16 };
+    enum WaitType : uint32_t { kWaitNone = 0, kWaitSleep = 1, kWaitSema = 2 };
+    struct Thread {
+        bool used = false;
+        uint32_t status = kDormant;
+        uint32_t entry = 0, stack = 0, stackSize = 0, gp = 0, initPriority = 0, priority = 0;
+        uint32_t waitType = kWaitNone, waitId = 0;
+        int32_t wakeupCount = 0;
+        bool suspended = false;
+        uint64_t seq = 0;              // ready-queue / wait-queue order
+        CpuState ctx{};
+    };
+    std::vector<Thread> threads_;
+    uint32_t currentThread_ = 1;
+    bool idle_ = false;                // no thread runnable: CPU parked on the idle stub
+    bool needResched_ = false;         // a handler made a thread ready; switch after it returns
+    uint64_t threadSeq_ = 0;
+    static constexpr uint32_t kThreadExitStub = 0x80001100u;
+    static constexpr uint32_t kIdleStub = 0x80001200u;
+    bool threadSyscall(EE& ee, int32_t num);
+    void schedule();
+    void switchTo(uint32_t id);
+    void blockCurrent(uint32_t waitType, uint32_t waitId);
+    void makeReady(uint32_t id);
+    void enterIdle();
+    bool inThreadContext() const { return userCalls_.empty(); }
+    uint32_t threadCount() const;
+
+    // ---- HLE kernel state
+    struct Sema { bool used = false; int32_t count = 0, max = 0, init = 0; uint32_t attr = 0, option = 0; };
+    struct Handler { uint32_t id, fn, arg; };
+    std::vector<Sema> semas_;
+    std::vector<Handler> intcHandlers_[16];
+    std::vector<Handler> dmacHandlers_[16];
+    uint32_t nextHandlerId_ = 1;
+    uint32_t intcMask_ = 0, intcStat_ = 0, dmacMask_ = 0;
+    uint32_t heapEnd_ = 0;
+    uint64_t gsImr_ = 0x7F00, gsCsr_ = 0;
+    uint32_t gsCrt_[3] = {};          // SetGsCrt: interlaced, video mode, field/frame
+    uint64_t gsPriv_[0x80] = {};      // GS privileged registers 0x12000000-0x120007F0 (PMODE, DISPLAY, ...)
+    uint32_t vifRegs_[2][0x20] = {};  // VIF0/VIF1 registers (stored only, for now)
+    uint32_t vsyncFlagPtr_ = 0, vsyncCsrPtr_ = 0;
+    // The kernel's syscall table lives in emulated kernel RAM, like on a real PS2, so
+    // games can find and patch it. Each entry starts out pointing at a stub; an entry
+    // that points anywhere else is game code to call instead of the built-in handler.
+    static constexpr uint32_t kSyscallTable = 0x80000300u;   // 256 entries
+    static constexpr uint32_t kStubBase = 0x80002000u;       // 16 bytes per syscall
+    static uint32_t stubFor(int32_t n) { return kStubBase + static_cast<uint32_t>(n & 0xFF) * 16; }
+    void builtinSyscall(EE& ee, int32_t number);
+    std::vector<UserCall> userCalls_;
+    uint64_t cyclesInFrame_ = 0, vblanks_ = 0;
+    bool vblankStartFired_ = false;
+    static constexpr uint32_t kTrampoline = 0x80001000u;   // kernel RAM the game never uses
+    std::string lineBuf_;
+    bool halted_ = false;
+    bool loaded_ = false;
+};
+
+} // namespace ps2

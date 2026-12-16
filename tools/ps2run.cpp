@@ -1,0 +1,470 @@
+// Desktop test runner: runs a PS2 ELF or disc image through the same core the iPhone app uses.
+//   ps2run file.(elf|iso|bin) [--frames N] [--pad HEX] [--ppm out.ppm]
+// --frames counts emulated 60 Hz video frames (vertical blanks).
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <vector>
+#include "ps2core/system.h"
+#include "ps2core/disc.h"
+
+// If the program is stuck, show where: the hottest instructions, the code around
+// them, and the registers. That's enough to disassemble the loop and see what it waits for.
+static void diagnoseLoop(ps2::System& sys) {
+    ps2::EE& cpu = sys.cpu();
+    std::map<uint32_t, uint64_t> hits;
+    for (int i = 0; i < 300000 && cpu.run(1) == ps2::StopReason::Budget; ++i) ++hits[cpu.pc];
+    std::vector<std::pair<uint64_t, uint32_t>> top;
+    for (auto& h : hits) top.push_back({h.second, h.first});
+    std::sort(top.rbegin(), top.rend());
+    if (top.size() > 12) top.resize(12);
+
+    std::printf("\n--- Where the game is spending its time (send this to Claude) ---\n");
+    std::printf("hot pcs:");
+    for (auto& t : top) std::printf(" %08X(%llu)", t.second, (unsigned long long)t.first);
+    std::printf("\n");
+
+    auto dump = [&](const char* label, uint32_t from, uint32_t to) {
+        from &= ~3u;
+        std::printf("%s %08X:", label, from);
+        int n = 0;
+        for (uint32_t a = from; a < to; a += 4, ++n) {
+            if (n && n % 8 == 0) std::printf("\n%s %08X:", label, a);
+            std::printf(" %08x", sys.bus().read32(a));
+        }
+        std::printf("\n");
+    };
+    if (top.empty()) dump("code", cpu.pc - 0x20, cpu.pc + 0x24);
+    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+    for (auto& t : top) { lo = std::min(lo, t.second); hi = std::max(hi, t.second); }
+    if (!top.empty() && hi - lo < 0x400) dump("code", lo - 0x40, hi + 0x44);
+    else for (size_t i = 0; i < std::min<size_t>(top.size(), 4); ++i) dump("code", top[i].second - 0x20, top[i].second + 0x24);
+    uint32_t ra = static_cast<uint32_t>(cpu.gpr[31].lo);
+    dump("caller", ra - 0x30, ra + 0x10);
+
+    static const char* names[32] = {"zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+                                    "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"};
+    for (int i = 0; i < 32; ++i)
+        std::printf("%s=%016llx%s", names[i], (unsigned long long)cpu.gpr[i].lo, i % 4 == 3 ? "\n" : "  ");
+    std::printf("pc=%08X\n", cpu.pc);
+    std::printf("state: %s\n", sys.debugState().c_str());
+    std::printf("%s\n", sys.dmaSummary().c_str());
+
+    // Recent calls, oldest first, with repeats collapsed. Shows the loop structure.
+    std::printf("recent calls (site->target):");
+    uint32_t lastSite = 0, lastTarget = 0, rep = 0, shown = 0;
+    auto flushCall = [&]() {
+        if (!lastSite) return;
+        std::printf(rep > 1 ? " %08X->%08X(x%u)" : " %08X->%08X", lastSite, lastTarget, rep);
+        if (++shown % 4 == 0) std::printf("\n   ");
+    };
+    for (uint32_t i = 0; i < 256; ++i) {
+        const auto& c = cpu.callRing[(cpu.callRingPos + i) & 255];
+        if (!c.site) continue;
+        if (c.site == lastSite && c.target == lastTarget) { ++rep; continue; }
+        flushCall();
+        lastSite = c.site; lastTarget = c.target; rep = 1;
+    }
+    flushCall();
+    std::printf("\n");
+    // Code around the distinct call sites (the outer loops).
+    std::vector<uint32_t> sites;
+    for (uint32_t i = 0; i < 256 && sites.size() < 4; ++i) {
+        const auto& c = cpu.callRing[(cpu.callRingPos - 1 - i) & 255];
+        if (c.site && std::find(sites.begin(), sites.end(), c.site & ~0x3Fu) == sites.end()) sites.push_back(c.site & ~0x3Fu);
+    }
+    for (uint32_t site : sites) dump("site", site - 0x40, site + 0x40);
+    if (!sys.bus().iopRamTouched.empty()) {
+        std::printf("IOP RAM touched by the game:");
+        for (uint32_t k : sys.bus().iopRamTouched) std::printf(" %s%05X", (k & 1) ? "w:" : "r:", k & ~15u);
+        std::printf("\n");
+    }
+    // Registers that point at text (e.g. a string comparison in a loop).
+    for (int i = 1; i < 32; ++i) {
+        uint32_t p = static_cast<uint32_t>(cpu.gpr[i].lo);
+        if (p < 0x00100000 || p >= 0x02000000) continue;
+        std::string text;
+        for (uint32_t k = 0; k < 48; ++k) {
+            uint8_t c = sys.bus().read8(p + k);
+            if (!c) break;
+            if (c < 0x20 || c > 0x7E) { text.clear(); break; }
+            text += static_cast<char>(c);
+        }
+        if (text.size() >= 2) {
+            std::printf("text at %s (%08X): \"%s\"\n", names[i], p, text.c_str());
+            dump("  mem", p - 0x10, p + 0x30);
+        }
+    }
+}
+
+
+// --extract DIR OUT: copies every file of a disc directory (e.g. SYSTEM) into OUT.
+static int extractDir(const char* iso, const char* dir, const char* out) {
+    ps2::Disc disc;
+    std::string err;
+    if (!disc.open(iso, &err)) { std::printf("can't open %s: %s\n", iso, err.c_str()); return 1; }
+    ps2::Iso9660 fs(disc);
+    if (!fs.mount(&err)) { std::printf("not a PS2 disc: %s\n", err.c_str()); return 1; }
+    ps2::DiscFile d;
+    if (!fs.find(dir, &d) || !d.isDirectory) { std::printf("no directory %s\n", dir); return 1; }
+    for (const ps2::DiscFile& f : fs.list(d)) {
+        if (f.isDirectory) continue;
+        std::vector<uint8_t> data;
+        if (!fs.readFile(f, &data)) continue;
+        std::ofstream o(std::string(out) + "/" + f.name, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(data.data()), data.size());
+        std::printf("%s %zu bytes\n", f.name.c_str(), data.size());
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 5 && !std::strcmp(argv[1], "--extract")) return extractDir(argv[2], argv[3], argv[4]);
+    if (argc < 2) { std::fprintf(stderr, "usage: ps2run file.elf [--frames N] [--pad HEX] [--ppm out.ppm]\n"); return 2; }
+    // ps2run --replay rec.gfx [--shots N out-prefix]: play a graphics recording and time it.
+    if (argc >= 3 && !std::strcmp(argv[1], "--replay")) {
+        ps2::System sys;
+        const char* prefix = argc >= 5 && !std::strcmp(argv[3], "--shots") ? nullptr : nullptr;
+        uint64_t every = 0; std::string out;
+        for (int i = 3; i + 1 < argc; ++i)
+            if (!std::strcmp(argv[i], "--shots")) { every = std::strtoull(argv[i + 1], nullptr, 10); out = i + 2 < argc ? argv[i + 2] : "replay"; }
+        (void)prefix;
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t frames = 0;
+        std::string err;
+        const bool ok = sys.replayGfx(argv[2], [&](uint64_t f) {
+            frames = f;
+            if (every && f % every == 0) sys.syncFramebuffer();
+            if (every && f % every == 0 && sys.frameWidth()) {
+                char name[64]; std::snprintf(name, sizeof name, "%s_%05llu.ppm", out.c_str(), (unsigned long long)f);
+                std::ofstream o(name, std::ios::binary);
+                o << "P6\n" << sys.frameWidth() << " " << sys.frameHeight() << "\n255\n";
+                for (uint32_t px : sys.framebuffer()) { char c[3] = {char(px), char(px >> 8), char(px >> 16)}; o.write(c, 3); }
+            }
+        }, &err);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!ok) { std::printf("replay failed: %s\n", err.c_str()); return 1; }
+        const auto ht = sys.hostTimes();
+        std::printf("replayed %llu frames in %.2fs (%.1f fps) | GS %.2fs | VU1 %.2fs | other %.2fs\n", (unsigned long long)frames, secs,
+                    frames / secs, ht.gs, ht.vu1, secs - ht.gs - ht.vu1);
+        std::printf("%s\n", sys.dmaSummary().c_str());
+        if (sys.gpuOn()) std::printf("GPU: %llu runs on the GPU, %llu on the CPU\n", (unsigned long long)sys.gpuRuns(), (unsigned long long)sys.gpuCpuRuns());
+        std::printf("texture cache: %llu hits, %llu builds, %llu texels decoded\n", (unsigned long long)sys.gsStats().texHits,
+                    (unsigned long long)sys.gsStats().texBuilds, (unsigned long long)sys.gsStats().texelsDecoded);
+        {
+            static const char* names[8] = {"queue-full/other", "clut", "readback", "upload", "vram-texel", "local-copy", "texture", "display"};
+            std::printf("waits for drawing:");
+            for (int i = 0; i < 8; ++i)
+                if (sys.gsStats().syncs[i]) std::printf(" %s %llux %.2fs", names[i], (unsigned long long)sys.gsStats().syncs[i], sys.gsStats().syncWait[i]);
+            std::printf("\n");
+        }
+        return 0;
+    }
+    uint64_t frames = 1000000; uint32_t pad = 0; const char* ppm = nullptr; const char* ramDump = nullptr; const char* iopDump = nullptr; std::string dumpSectors; std::string recordGfx; uint64_t schedFrom = ~0ull, schedTo = 0; uint64_t watchCallFrom = 0; int spuLog = 24; const char* vramDump = nullptr; uint64_t shotEvery = 0; uint64_t gsTrace = 0;
+    const char* wavPath = nullptr;
+    bool timeOnly = false;
+    uint64_t rpcFrom = ~0ull, rpcTo = 0, profFrom = ~0ull, profTo = 0;
+    std::vector<std::pair<uint32_t, int>> watch;
+    std::vector<uint64_t> ramDumpAt;
+    uint32_t watchLo = 0, watchHi = 0;
+    std::string cardName = "slot1";
+    uint64_t watchFrom = 0;
+    long long vuTracePc = -1, vuTraceKick = -1, vuTraceMax = 0, vuTraceSkip = 0;
+    std::vector<int16_t> audio;
+    std::vector<std::pair<uint64_t, uint32_t>> presses;   // --press FRAME:HEX holds buttons for 8 frames
+    for (int i = 2; i + 1 < argc; i += 2) {
+        if (!std::strcmp(argv[i], "--frames")) frames = std::strtoull(argv[i + 1], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--pad")) pad = std::strtoul(argv[i + 1], nullptr, 16);
+        else if (!std::strcmp(argv[i], "--ppm")) ppm = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--press")) {
+            const char* a = argv[i + 1]; char* end = nullptr;
+            const uint64_t f = std::strtoull(a, &end, 10);
+            if (end && *end == ':') presses.emplace_back(f, static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16)));
+        }
+        else if (!std::strcmp(argv[i], "--gs-trace")) gsTrace = std::strtoull(argv[i + 1], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--shots")) shotEvery = std::strtoull(argv[i + 1], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--dump-vram")) vramDump = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--dump-ram")) ramDump = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--watch-call-from")) watchCallFrom = std::strtoull(argv[i + 1], nullptr, 10);   // report watched calls from this frame on
+        else if (!std::strcmp(argv[i], "--sched-log")) {   // FROM:TO frames: thread switches
+            char* e = nullptr; schedFrom = std::strtoull(argv[i + 1], &e, 10); if (e && *e == ':') schedTo = std::strtoull(e + 1, nullptr, 10); }
+        else if (!std::strcmp(argv[i], "--dump-sectors")) dumpSectors = argv[i + 1];   // LSN:COUNT:FILE, raw disc sectors
+        else if (!std::strcmp(argv[i], "--record-gfx")) recordGfx = argv[i + 1];   // FROM:TO:FILE graphics recording
+        else if (!std::strcmp(argv[i], "--spu-log")) spuLog = std::atoi(argv[i + 1]);   // how many SPU2 DMAs to list
+        else if (!std::strcmp(argv[i], "--dump-iop")) iopDump = argv[i + 1];   // IOP RAM; .spu (sound RAM) and .regs next to it
+        else if (!std::strcmp(argv[i], "--dump-ram-at")) ramDumpAt.push_back(std::strtoull(argv[i + 1], nullptr, 10));   // ram_<frame>.bin   // raw 32 MB EE RAM at the end
+        else if (!std::strcmp(argv[i], "--wav")) wavPath = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--card")) cardName = argv[i + 1];   // memory card folder in ./memcards (default slot1)
+        else if (!std::strcmp(argv[i], "--watch-write")) {         // ADDR[:BYTES]: log CPU writes there
+            char* e = nullptr;
+            watchLo = std::strtoul(argv[i + 1], &e, 16);
+            watchHi = watchLo + ((e && *e == ':') ? std::strtoul(e + 1, nullptr, 16) : 16);
+        }
+        else if (!std::strcmp(argv[i], "--watch-from")) watchFrom = std::strtoull(argv[i + 1], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--watch-call")) {          // ADDR[:N]: log calls (arg N as text)
+            char* e = nullptr;
+            const uint32_t a = std::strtoul(argv[i + 1], &e, 16);
+            watch.emplace_back(a, (e && *e == ':') ? std::atoi(e + 1) : -1);
+        }
+        else if (!std::strcmp(argv[i], "--time")) {                // FROM:TO frames: host time split only (no sampling)
+            char* e = nullptr;
+            profFrom = std::strtoull(argv[i + 1], &e, 10);
+            profTo = (e && *e == ':') ? std::strtoull(e + 1, nullptr, 10) : profFrom;
+            timeOnly = true;
+        }
+        else if (!std::strcmp(argv[i], "--profile")) {             // FROM:TO frames
+            char* e = nullptr;
+            profFrom = std::strtoull(argv[i + 1], &e, 10);
+            profTo = (e && *e == ':') ? std::strtoull(e + 1, nullptr, 10) : profFrom;
+        }
+        else if (!std::strcmp(argv[i], "--rpc-log")) {             // FROM:TO frames
+            char* e = nullptr;
+            rpcFrom = std::strtoull(argv[i + 1], &e, 10);
+            rpcTo = (e && *e == ':') ? std::strtoull(e + 1, nullptr, 10) : rpcFrom;
+        }
+        else if (!std::strcmp(argv[i], "--vu-trace")) {
+            char* e = nullptr;
+            vuTracePc = std::strtoll(argv[i + 1], &e, 0);
+            if (e && *e == ':') vuTraceKick = std::strtoll(e + 1, &e, 0);
+            if (e && *e == ':') vuTraceMax = std::strtoll(e + 1, &e, 0);
+            if (e && *e == ':') vuTraceSkip = std::strtoll(e + 1, nullptr, 0);   // skip the first N matching runs
+        }         // sound, 48 kHz stereo
+    }
+    ps2::System sys;
+    sys.spuDmaLogLimit = spuLog;
+    if (!recordGfx.empty()) {
+        char* e = nullptr;
+        const uint64_t from = std::strtoull(recordGfx.c_str(), &e, 10);
+        const uint64_t to = (e && *e == ':') ? std::strtoull(e + 1, &e, 10) : from + 60;
+        sys.recordGfx((e && *e == ':') ? std::string(e + 1) : std::string("rec.gfx"), from, to);
+    }
+    sys.schedLogFrom = schedFrom; sys.schedLogTo = schedTo;
+    sys.memcards.root = "memcards";                  // saves go to ./memcards/<card> next to the tester
+    sys.memcards.insert(0, cardName);
+    sys.vuTracePc_ = vuTracePc;
+    sys.vuTraceKick_ = vuTraceKick;
+    sys.vuTraceMaxLines_ = vuTraceMax;
+    sys.vuTraceSkip_ = vuTraceSkip;
+    // Keep the log readable: collapse repeated lines and cap the total, so a game
+    // printing in a loop can't produce a giant file. The final report is always printed.
+    struct LogState { std::string last; uint64_t repeats = 0, lines = 0, dropped = 0; } logState;
+    auto flushRepeats = [&logState]() {
+        if (logState.repeats) {
+            if (logState.lines < 400) {
+                ++logState.lines;
+                std::printf("  (previous line repeated %llu more times)\n", (unsigned long long)logState.repeats);
+            } else {
+                logState.dropped += logState.repeats;
+            }
+        }
+        logState.repeats = 0;
+    };
+    std::ofstream rpcFile;
+    if (profFrom != ~0ull) sys.profile(profFrom, profTo, !timeOnly);
+    uint64_t watchLines = 0, writeLines = 0;
+    if (watchHi) {
+        sys.bus().watchLo = watchLo; sys.bus().watchHi = watchHi;
+        sys.bus().onWatchWrite = [&sys, &writeLines, &watchFrom](uint32_t a, uint32_t size, uint64_t v) {
+            if (sys.vblankCount() < watchFrom || ++writeLines > 4000) return;
+            auto& c = sys.cpu();
+            std::printf("[write f%llu] %08X (%u bytes) = %llX by pc %08X ra %08X\n", (unsigned long long)sys.vblankCount(), a, size,
+                        (unsigned long long)v, c.currentPc(), static_cast<uint32_t>(c.gpr[31].lo));
+        };
+    }
+    for (auto& [a, n] : watch) sys.cpu().watchedCalls[a] = n;
+    sys.cpu().onWatchedReturn = [&sys, &watchLines, &watchCallFrom](uint32_t target, uint64_t v0) {
+        if (sys.vblankCount() < watchCallFrom || ++watchLines > 3000) return;
+        std::printf("[ret  f%llu] %08X returned %llX\n", (unsigned long long)sys.vblankCount(), target, (unsigned long long)v0);
+    };
+    sys.cpu().onWatchedCall = [&sys, &watchLines, &watchCallFrom](uint32_t site, uint32_t target, int strArg) {
+        if (sys.vblankCount() < watchCallFrom || ++watchLines > 3000) return;
+        auto& c = sys.cpu();
+        auto a = [&](int k) { return static_cast<uint32_t>(c.gpr[4 + k].lo); };
+        std::printf("[call f%llu] %08X from %08X args %08X %08X %08X %08X", (unsigned long long)sys.vblankCount(), target, site,
+                    a(0), a(1), a(2), a(3));
+        if (strArg >= 0 && strArg < 8) {
+            std::string t;
+            for (uint32_t k = 0, p = a(strArg); k < 160; ++k) {
+                const uint8_t ch = sys.bus().read8(p + k);
+                if (!ch) break;
+                t += (ch >= 32 && ch < 127) ? static_cast<char>(ch) : '.';
+            }
+            std::printf(" \"%s\"", t.c_str());
+        }
+        std::printf("\n");
+    };
+    if (rpcTo >= rpcFrom && rpcFrom != ~0ull) { rpcFile.open("rpc_log.txt"); sys.traceRpc(rpcFrom, rpcTo); }
+    sys.onLog = [&logState, &flushRepeats, &rpcFile](const std::string& s) {
+        if (s.compare(0, 6, "[rpc f") == 0) { if (rpcFile) rpcFile << s; return; }   // --rpc-log lines: own file, no cap
+        if (s.compare(0, 4, "[mc]") == 0 || s.compare(0, 7, "[sched ") == 0) { std::fputs(s.c_str(), stdout); return; }       // memory card activity: never capped
+        if (s == logState.last) { ++logState.repeats; return; }
+        flushRepeats();
+        logState.last = s;
+        if (logState.lines >= 400) { ++logState.dropped; return; }
+        ++logState.lines;
+        std::fputs(s.c_str(), stdout);
+    };
+    std::string err, path = argv[1];
+    std::string ext = path.size() > 4 ? path.substr(path.size() - 4) : "";
+    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    if (ext == ".iso" || ext == ".bin" || ext == ".img") {
+        if (!sys.bootDisc(path, &err)) { std::printf("disc boot failed: %s\n", err.c_str()); return 1; }
+        if (!dumpSectors.empty() && sys.disc()) {
+            char* e = nullptr;
+            const unsigned long lsn = std::strtoul(dumpSectors.c_str(), &e, 0);
+            const unsigned long count = (e && *e == ':') ? std::strtoul(e + 1, &e, 0) : 0;
+            std::string out = (e && *e == ':') ? std::string(e + 1) : "sectors.bin";
+            std::ofstream o(out, std::ios::binary);
+            std::vector<uint8_t> sec(2048);
+            for (unsigned long k = 0; k < count; ++k) {
+                if (!sys.disc()->readSectors(static_cast<uint32_t>(lsn + k), 1, sec.data())) break;
+                o.write(reinterpret_cast<const char*>(sec.data()), 2048);
+            }
+            std::printf("dumped %lu sectors from %lu to %s\n", count, lsn, out.c_str());
+            return 0;
+        }
+    } else {
+        std::ifstream in(path, std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (!sys.loadElf(data, &err)) { std::printf("load failed: %s\n", err.c_str()); return 1; }
+    }
+    sys.padState = pad;
+    // --gs-trace N: every GS draw of frame N into gs_trace.txt (next to --ppm's file)
+    std::ofstream traceFile;
+    if (gsTrace) {
+        std::string base = ppm ? std::string(ppm) : std::string();
+        const size_t slash = base.find_last_of("/\\");
+        base = slash == std::string::npos ? std::string() : base.substr(0, slash + 1);
+        traceFile.open(base + "gs_trace.txt");
+        sys.traceGsFrame(gsTrace, [&traceFile](const std::string& line) { traceFile << line; });
+    }
+    sys.cpu().traceCalls = !timeOnly;                 // call tracing costs time: off when timing
+    auto t0 = std::chrono::steady_clock::now();
+    ps2::StopReason r = ps2::StopReason::None;
+    auto writePpm = [&](const std::string& path) {
+        sys.syncFramebuffer();
+        std::ofstream o(path, std::ios::binary);
+        o << "P6\n" << sys.frameWidth() << " " << sys.frameHeight() << "\n255\n";
+        for (uint32_t px : sys.framebuffer()) { char c[3] = {char(px), char(px >> 8), char(px >> 16)}; o.write(c, 3); }
+    };
+    uint64_t nextShot = shotEvery;
+    while (sys.vblankCount() < frames && !sys.halted()) {
+        if (!presses.empty()) {
+            uint32_t held = pad;
+            for (auto& pr : presses) if (sys.vblankCount() >= pr.first && sys.vblankCount() < pr.first + 8) held |= pr.second;
+            sys.padState = held;
+        }
+        r = sys.runFrame();
+        if (wavPath) { auto a = sys.takeAudio(); audio.insert(audio.end(), a.begin(), a.end()); }
+        for (uint64_t f : ramDumpAt)
+            if (sys.vblankCount() == f) {
+                char name[32]; std::snprintf(name, sizeof name, "ram_%05llu.bin", (unsigned long long)f);
+                std::ofstream o(name, std::ios::binary);
+                o.write(reinterpret_cast<const char*>(sys.bus().ram.data()), static_cast<std::streamsize>(sys.bus().ram.size()));
+            }
+        // --shots N: a picture every N frames (shot_<frame>.ppm next to --ppm's file)
+        if (shotEvery && sys.vblankCount() >= nextShot) {
+            nextShot += shotEvery;
+            if (sys.frameWidth() && ppm) {
+                std::string base(ppm);
+                const size_t slash = base.find_last_of("/\\");
+                base = slash == std::string::npos ? std::string() : base.substr(0, slash + 1);
+                char name[32]; std::snprintf(name, sizeof name, "shot_%05llu.ppm", (unsigned long long)sys.vblankCount());
+                writePpm(base + name);
+            }
+        }
+    }
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    flushRepeats();
+    if (logState.dropped)
+        std::printf("... %llu more log lines not shown\n", (unsigned long long)logState.dropped);
+    std::fflush(stdout);
+    if (!sys.halted()) {
+        std::printf("Reached the frame limit (%llu frames) at pc 0x%08X", (unsigned long long)frames, sys.cpu().pc);
+        if (sys.framesPresented()) {
+            std::printf("\n");
+            std::printf("state: %s\n", sys.debugState().c_str());
+            std::printf("%s\n", sys.dmaSummary().c_str());
+            std::printf("%s", sys.profileReport().c_str());
+            {
+                const auto ht = sys.hostTimes();
+                const double secsTotal = secs;
+                if (sys.vuThreadOn()) {
+                    static const char* rn[8] = {"other", "vblank", "GS_CSR read", "SIGLBLID read", "GIF reset", "VU1 memory access", "reset", "dma"};
+                    std::printf("VU thread syncs:");
+                    for (int i = 0; i < 8; ++i) if (sys.vuSyncs[i]) std::printf(" %s %llux %.1fs", rn[i], (unsigned long long)sys.vuSyncs[i], sys.vuSyncWait[i]);
+                    std::printf("\n");
+                    const double ee = secsTotal - ht.iop - ht.wait;
+                    std::printf("EE interpreter %.1fs, other EE-thread work %.1fs\n", ht.ee, ee - ht.ee);
+                    std::printf("host time: total %.1fs | EE thread: EE+rest %.1fs (%.0f%%) IOP %.1fs (%.0f%%) waiting for VU thread %.1fs (%.0f%%) | VU thread: VU1 %.1fs (%.0f%%) GS %.1fs (%.0f%%)\n",
+                                secsTotal, ee, 100 * ee / secsTotal, ht.iop, 100 * ht.iop / secsTotal, ht.wait, 100 * ht.wait / secsTotal,
+                                ht.vu1, 100 * ht.vu1 / secsTotal, ht.gs, 100 * ht.gs / secsTotal);
+                } else {
+                const double other = secsTotal - ht.gs - ht.vu1 - ht.iop;
+                std::printf("host time: total %.1fs | EE+rest %.1fs (%.0f%%) | GS drawing %.1fs (%.0f%%) | VU1 %.1fs (%.0f%%) | IOP %.1fs (%.0f%%)\n",
+                            secsTotal, other, 100 * other / secsTotal, ht.gs, 100 * ht.gs / secsTotal, ht.vu1, 100 * ht.vu1 / secsTotal,
+                            ht.iop, 100 * ht.iop / secsTotal);
+                }
+            }
+        }
+        else {
+            std::printf(" without drawing anything (probably waiting on hardware that isn't emulated yet)\n");
+            diagnoseLoop(sys);
+        }
+    } else if (r == ps2::StopReason::Error) {
+        diagnoseLoop(sys);
+    }
+    std::printf("instructions: %llu in %.3fs (%.1f MIPS), frames presented: %llu\n",
+                (unsigned long long)sys.instructionCount(), secs,
+                sys.instructionCount() / secs / 1e6, (unsigned long long)sys.framesPresented());
+    if (ppm && sys.frameWidth()) writePpm(ppm);
+    if (wavPath) {
+        std::ofstream w(wavPath, std::ios::binary);
+        auto u32 = [&](uint32_t v) { w.write(reinterpret_cast<const char*>(&v), 4); };
+        auto u16 = [&](uint16_t v) { w.write(reinterpret_cast<const char*>(&v), 2); };
+        const uint32_t bytes = static_cast<uint32_t>(audio.size() * 2);
+        w.write("RIFF", 4); u32(36 + bytes); w.write("WAVEfmt ", 8); u32(16); u16(1); u16(2); u32(48000); u32(48000 * 4);
+        u16(4); u16(16); w.write("data", 4); u32(bytes);
+        w.write(reinterpret_cast<const char*>(audio.data()), bytes);
+        int peak = 0;
+        for (int16_t s : audio) peak = std::max(peak, std::abs(static_cast<int>(s)));
+        std::printf("sound: %.1f s written to the WAV, peak level %d of 32767\n", audio.size() / 2 / 48000.0, peak);
+    }
+    if (vramDump) {
+        std::ofstream o(vramDump, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(sys.gsVram().data()), sys.gsVram().size() * 4);
+    }
+    {                                                      // VU memories and scratchpad next to the RAM dump
+        if (ramDump) {
+            std::ofstream v1("vu1data.bin", std::ios::binary);
+            v1.write(reinterpret_cast<const char*>(sys.bus().vu1Data.data()), static_cast<std::streamsize>(sys.bus().vu1Data.size()));
+            std::ofstream v0("vu0data.bin", std::ios::binary);
+            v0.write(reinterpret_cast<const char*>(sys.bus().vu0Data.data()), static_cast<std::streamsize>(sys.bus().vu0Data.size()));
+            std::ofstream sp("scratch.bin", std::ios::binary);
+            sp.write(reinterpret_cast<const char*>(sys.bus().scratch.data()), static_cast<std::streamsize>(sys.bus().scratch.size()));
+            std::ofstream vc("vu1code.bin", std::ios::binary);
+            vc.write(reinterpret_cast<const char*>(sys.bus().vu1Code.data()), static_cast<std::streamsize>(sys.bus().vu1Code.size()));
+        }
+    }
+    if (iopDump && sys.iopKernel()) {
+        std::ofstream o(iopDump, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(sys.bus().iopRam.data()), static_cast<std::streamsize>(sys.bus().iopRam.size()));
+        auto& spu = sys.iopKernel()->spu;
+        std::ofstream so(std::string(iopDump) + ".spu", std::ios::binary);
+        so.write(reinterpret_cast<const char*>(spu.ram().data()), static_cast<std::streamsize>(spu.ram().size()));
+        std::ofstream ro(std::string(iopDump) + ".regs", std::ios::binary);
+        for (uint32_t off = 0; off < 0x800; off += 2) { const uint16_t v = spu.read16(off); ro.write(reinterpret_cast<const char*>(&v), 2); }
+    }
+    if (ramDump) {
+        std::ofstream o(ramDump, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(sys.bus().ram.data()), static_cast<std::streamsize>(sys.bus().ram.size()));
+    }
+    return r == ps2::StopReason::Error ? 1 : 0;
+}

@@ -1,0 +1,44 @@
+== integer ==
+add: -6
+sub_wrap: 2147483647
+mul: 700000
+mul_neg: -1300000
+div: -7692
+mod: 4
+udiv: 533704079
+umod: 6
+sra: -4
+srl: 0x6f56df
+sll: 0xd5b7dde0
+shiftv: 0x6f56df7
+slt: 1
+sltu: 0
+nor: 0x21524110
+xor: 0x5eadbeef
+short: -1
+schar: -96
+uchar: 243
+mulhi: 287
+umulhi: 0xdeadbeee
+== 64-bit ==
+ladd: 80997874895474550
+lsub: -82973183537499240
+lmul: -2962962963037035
+ldiv: 27328509738828965
+lmod: -58271
+lshl: 0x68acf13579bde000
+lsar: -7535204476
+lcmp: 1
+== memory ==
+crc: 0xffbae609
+packed_i: 12345678
+packed_s: -13
+packed_l: -987654321012345
+unaligned: 0x1562aa4a
+str: eMOTION
+== control ==
+fib20: 6765
+switch: 427631
+fnptr: -67120116
+sort: 196487930
+done

@@ -1,0 +1,41 @@
+handler ids valid: 1
+enable vblank: 1
+vblank handler ran 10 times: 1
+vblank end handler ran: 1
+cause: 2
+arg: 4660
+disabled stays quiet: 1
+sema id: 1
+poll 1: 1
+poll 2 empty: -1
+count after signals: 2
+delete: 1
+custom syscall: 123
+memory size MB: 32
+table entry found in kernel memory: 1
+patched entry used: 64
+original handler still callable: 32
+restored: 32
+eret returns to ErrorEPC: 77
+eret leaves error level: 1
+di blocks interrupts: 1
+ei delivers pending: 1
+timer counts: 1
+timer interrupts: 1
+timer count below compare: 1
+IOP command system ready: 1
+sif kernel register: 5
+thread id: 1
+IOP replied through SIF0: 1
+sif0 interrupts: 1
+bound to a server: 1
+rpc call finished: 1
+reply buffer written: 1
+wait ended by interrupt: 1
+IOP heap alloc gave an address: 1
+module loaded: 1
+loader version is the wildcard: 1
+unimplemented call still completes: 1
+flags cleared for reboot: 1
+IOP reboot finished: 1
+done

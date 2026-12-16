@@ -1,0 +1,63 @@
+// Objective-C wrapper around the C++ core so Swift can use it.
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface PS2Emulator : NSObject
+
+/// Pressed buttons, using the bit layout in PadButtons.swift. Safe to set from any thread.
+@property (atomic) uint32_t buttons;
+/// Analog sticks: bytes right X, right Y, left X, left Y (0x80 = centre). Safe to set from any thread.
+@property (atomic) uint32_t analog;
+/// Run VIF1/VU1 and the GS front end on a thread of their own (applied between frames).
+@property (atomic) BOOL multithreadedVU;
+/// EE cycles per instruction (1.0 accurate, 2.0 = half the EE work per frame), applied between frames.
+@property (atomic) double eeCycleRate;
+/// Draw only every other frame the game renders (applied between frames).
+@property (atomic) BOOL frameSkip;
+/// EE block engine: game code decoded once per block (applied between frames).
+@property (atomic) BOOL eeBlocks;
+/// Draw with Metal on the GPU instead of the CPU (applied between frames).
+@property (atomic) BOOL gpuRenderer;
+/// Whether drawing is on the GPU now (false if Metal couldn't be set up).
+@property (atomic, readonly) BOOL gpuActive;
+
+/// Called on the main thread with each finished frame.
+@property (nonatomic, copy, nullable) void (^frameHandler)(CGImageRef image);
+/// Called on the main thread with console output and diagnostics.
+@property (nonatomic, copy, nullable) void (^logHandler)(NSString *text);
+/// Called on the main thread when the program exits or the CPU hits something it can't run.
+@property (nonatomic, copy, nullable) void (^stoppedHandler)(NSString *reason);
+
+/// Emulated instructions per second (millions), updated about once a second.
+@property (atomic, readonly) double mips;
+/// Pictures the game drew per second (the game's own frame rate), about once a second.
+@property (atomic, readonly) double fps;
+/// Emulation speed in percent of a real PS2 (100 = full speed), about once a second.
+@property (atomic, readonly) double speedPercent;
+/// Where the emulator thread's time went over the last second: "EE 40 VU1 30 GS 20 IOP 10".
+@property (atomic, readonly) NSString *breakdown;
+
+/// Folder holding the memory cards (one subfolder per card), inside Documents.
+@property (nonatomic, readonly) NSString *memoryCardFolder;
+/// Puts the card stored in folder `name` into slot 0 or 1 (nil/empty = slot empty).
+/// Safe while a game runs: the game sees a card being swapped.
+- (void)insertMemoryCard:(nullable NSString *)name intoSlot:(int)slot;
+@property (atomic, readonly, getter=isRunning) BOOL running;
+
+- (BOOL)loadELFData:(NSData *)data error:(NSError **)error;
+
+/// Opens a game disc image (.iso / .bin) and loads its main executable. The file is
+/// read on demand, so the app must keep access to it while the game runs.
+- (BOOL)bootDiscAtPath:(NSString *)path error:(NSError **)error;
+
+/// Game ID from the disc's SYSTEM.CNF (e.g. "SLUS-20312"), or nil for a plain ELF.
+@property (nonatomic, readonly, copy, nullable) NSString *gameID;
+- (BOOL)loadBIOSData:(NSData *)data;
+- (void)start;
+- (void)stop;
+
+@end
+
+NS_ASSUME_NONNULL_END

@@ -1,0 +1,158 @@
+// Emotion Engine (R5900) CPU interpreter.
+//
+// This is the "no JIT" path: every instruction is decoded and executed in
+// plain C++, which iOS allows without any special entitlement. It is also the
+// reference that a future static recompiler will be checked against.
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include "ps2core/bus.h"
+
+namespace ps2 {
+
+struct u128 { uint64_t lo = 0, hi = 0; };
+
+enum class StopReason { None, Budget, Present, Exit, Error, Breakpoint, VBlank };
+
+class EE {
+public:
+    explicit EE(Bus& bus);
+
+    void reset(uint32_t entry);
+
+    // Library routines recognised by their exact code are replaced by native versions
+    // (same results, registers and cycle count). Returns how many were installed.
+    int installLibHooks(uint32_t lo, uint32_t hi, std::string* report = nullptr);
+
+    // Runs until `maxInstructions` have executed or something stops the CPU.
+    StopReason run(uint64_t maxInstructions);
+
+    // Requested by syscall handlers to end the current run() early.
+    void requestStop(StopReason r) { stop_ = r; }
+
+    // Address of the instruction currently executing (valid inside onSyscall).
+    uint32_t currentPc() const { return curPc_; }
+
+    // Called after anything that may enable interrupts (EI, ERET, writing Status),
+    // so pending interrupts are taken immediately, as on real hardware.
+    std::function<void()> onInterruptEnable;
+
+    // Called for every SYSCALL. Arguments are in gpr[4..7], number in gpr[3] (v1).
+    std::function<void(EE&)> onSyscall;
+
+    // Registers (public so the HLE layer and tests can inspect them).
+    u128 gpr[32];
+    u128 hi, lo;               // hi/lo hold HI/LO (lo 64 bits) and HI1/LO1 (hi 64 bits)
+    uint32_t pc = 0, nextPc = 0;
+    uint64_t sa = 0;           // shift amount register
+    uint32_t cop0[32] = {};
+    float    fpr[32] = {};
+    float    acc = 0.f;        // FPU accumulator
+    uint32_t fcr31 = 0;
+
+    uint64_t instructionCount = 0;           // EE cycles
+    // Cycles each instruction takes, in eighths (8 = 1 cycle). Real R5900 code averages
+    // well above one cycle per instruction (cache misses, stalls); a higher rate gives
+    // games less EE work per frame, like PCSX2's "EE cycle rate" setting.
+    uint32_t cycleRate8 = 8;
+    uint32_t cycleFrac8_ = 0;
+
+    // VU0, used in "macro mode" through COP2 instructions.
+    struct VU0 {
+        float vf[32][4] = {};      // vf0 is always (0, 0, 0, 1)
+        uint16_t vi[16] = {};      // vi0 is always 0
+        float acc[4] = {};
+        float q = 0.f, i = 0.f;
+        uint32_t r = 0x3F800000u;  // random register (23-bit mantissa)
+        uint32_t status = 0, mac = 0, clip = 0;
+        uint32_t cmsar0 = 0, fbrst = 0;
+    } vu0;
+    // Runs a VU0 microprogram (VCALLMS/VCALLMSR) starting at byte address pc, sharing vu0's registers.
+    std::function<void(uint32_t pc)> onVu0Micro;
+    // Reports things the emulator can't do yet (e.g. VU microprograms) without stopping.
+    std::function<void(const std::string&)> onNotice;
+
+    // Optional call trace (JAL/JALR): a ring of (call site, target) for diagnostics.
+    bool traceCalls = false;
+    struct CallRecord { uint32_t site, target; };
+    CallRecord callRing[256] = {};
+    uint32_t callRingPos = 0;
+    // Optional: counts of calls per target function (set by the profiler for a frame window).
+    std::unordered_map<uint32_t, uint64_t>* callCounts = nullptr;
+    // Optional: functions whose calls are reported to onWatchedCall (diagnostics).
+    std::unordered_map<uint32_t, int> watchedCalls;
+    uint32_t watchSite_ = 0, watchTarget_ = 0xFFFFFFFFu;
+    struct WatchRet { uint32_t ra, target; };
+    WatchRet watchRets_[16]; int watchRetCount_ = 0;
+    std::function<void(uint32_t target, uint64_t v0)> onWatchedReturn;
+    std::function<void(uint32_t site, uint32_t target, int strArg)> onWatchedCall;
+    void noteCall(uint32_t site, uint32_t target) {
+        callRing[callRingPos++ & 255] = {site, target};
+        if (callCounts) ++(*callCounts)[target];
+        if (!watchedCalls.empty() && watchedCalls.count(target)) {
+            watchSite_ = site; watchTarget_ = target;     // reported on arrival, after the delay slot set the arguments
+        }
+    }
+    std::string errorMessage;
+
+    Bus& bus;
+
+    // Block engine: code is decoded once per block and run from the decoded form
+    // (no fetch/decode per instruction). Results are identical to the interpreter;
+    // off, or while call tracing/watching is active, the interpreter runs.
+    bool blockEngine = true;
+    struct BlockStats { uint64_t compiled = 0, invalidated = 0, blockRuns = 0, stepRuns = 0, loopsSkipped = 0, itersSkipped = 0; } blockStats;
+    void flushBlocks();                          // drop all translated code
+    // Test hook: runs exactly one block (or one interpreter step where no block can
+    // start) and returns how many instructions it executed.
+    uint32_t runOneBlock();
+    ~EE();
+
+private:
+    void step();
+    void execOp(uint32_t op);
+    void execSpecial(uint32_t op);
+    void execRegimm(uint32_t op);
+    void execMmi(uint32_t op);
+    void execCop0(uint32_t op);
+    void execCop1(uint32_t op);
+    void execCop2(uint32_t op);
+    void vu0Macro(uint32_t op);
+    void vuNotice(uint32_t key, const char* what);
+    uint32_t vuNoticed_ = 0;
+    void branch(bool taken, uint32_t op, bool likely);
+    void fail(const char* what, uint32_t op);
+    void hleCall(uint32_t id);
+    uint64_t nativeStricmp();
+    void nativeListFind();
+
+    uint32_t curPc_ = 0;
+    StopReason stop_ = StopReason::None;
+
+    // ---- block engine (ee_block section of ee.cpp)
+    friend struct BlockOps;
+    struct BlockRec;
+    using BlockFn = void (*)(EE&, const BlockRec&);
+    struct BlockRec { BlockFn fn; uint32_t op, pc; uint8_t rs, rt, rd, sa; int32_t imm; };
+    struct Block;
+    Block* lookupBlock(uint32_t pc);
+    Block* compileBlock(uint32_t pc);
+    uint32_t execBlock(Block* b);
+    void invalidatePage(uint32_t page);
+    void account(uint32_t n);
+    bool diagnosticsOn() const { return traceCalls || callCounts || !watchedCalls.empty() || watchRetCount_; }
+    std::vector<Block*>* table_[3][Bus::kCodePages] = {};   // [segment][RAM page] -> 1024 entries
+    std::vector<Block*> pageBlocks_[Bus::kCodePages];
+    std::vector<Block*> dead_;
+    uint32_t linkGen_ = 1;
+    void freeDead();
+    uint64_t budgetLeft_ = 0;         // cycles left in the current run(), for loop fast-forwarding
+    uint32_t fastForward(Block* b);
+    uint32_t curPage_ = ~0u;          // page of the block running (stores/generic ops), for self-modifying code
+    bool selfHit_ = false;
+};
+
+} // namespace ps2

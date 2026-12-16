@@ -1,0 +1,63 @@
+name: Build iPhone app
+
+on:
+  # iPhone builds run only when started by hand (Actions tab -> Run workflow).
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the emulator core
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j4
+          ./build/r5900_unit
+          ./build/iop_unit tests/iop/cputest.bin
+          ./build/spu2_unit
+          ./build/memcard_unit
+          ./build/ipu_unit tests/data/ipu_a.m2v tests/data/ipu_a.rgb 96 64
+          ./build/ipu_unit tests/data/ipu_b.m2v tests/data/ipu_b.rgb 96 64
+          ./build/ps2run tests/bin/cputest.elf | grep -v '^Loaded\|^Program\|^instructions' > got.txt
+          diff got.txt tests/bin/cputest_expected.txt
+          ./build/ps2run tests/bin/cputest_n32.elf | grep -v '^Loaded\|^Program\|^instructions' > got_n32.txt
+          diff got_n32.txt tests/bin/cputest_n32_expected.txt
+          python3 tests/make_test_iso.py game.iso tests/bin/disctest.elf
+          python3 tests/make_test_iso.py game.bin --raw tests/bin/disctest.elf
+          python3 tests/make_test_iso.py nested.iso --nested tests/bin/disctest.elf
+          ./build/ps2run game.iso | grep -F 'argv: cdrom0:\SLUS_999.99;1'
+          ./build/ps2run game.iso | grep -F 'sector 16: type 1 id CD001'
+          ./build/ps2run game.bin | grep -F 'raw BIN'
+          ./build/ps2run nested.iso | grep -F 'argv: cdrom0:\GAME\MAIN.ELF;1'
+          ./build/ps2run tests/bin/kerneltest.elf --frames 100 | grep -v '^Loaded\|^Program\|^instructions\|^\[kernel\]\|^\[sif\]\|^\[iop\]\|^\[cd\]' > got_kernel.txt
+          diff got_kernel.txt tests/bin/kerneltest_expected.txt
+          ./build/ps2run tests/bin/threadtest.elf --frames 50 | grep -v '^Loaded\|^Program\|^instructions\|^\[' > got_threads.txt
+          diff got_threads.txt tests/bin/threadtest_expected.txt
+          ./build/ps2run tests/bin/gstest.elf --frames 5 --ppm gs.ppm
+          python3 tests/check_gs.py gs.ppm
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          cd ios
+          xcodebuild -project PS2Mobile.xcodeproj -scheme PS2Mobile -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Package .ipa
+        run: |
+          cd ios
+          APP=$(find DerivedData -path '*Release-iphoneos/PS2Mobile.app' -maxdepth 6 | head -1)
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qry PS2Mobile-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PS2Mobile-unsigned-ipa
+          path: ios/PS2Mobile-unsigned.ipa

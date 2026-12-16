@@ -1,0 +1,42 @@
+name: Build Windows tester
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows-tester:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cross-compile ps2run.exe for Windows
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-mingw-w64-x86-64
+          x86_64-w64-mingw32-g++ -O2 -march=x86-64-v2 -std=c++17 -static -Icore/include \
+            core/src/*.cpp tools/ps2run.cpp -o ps2run.exe
+          mkdir -p PS2Mobile-Windows-Tester
+          cp ps2run.exe tools/windows/run-game.bat PS2Mobile-Windows-Tester/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PS2Mobile-Windows-Tester
+          path: PS2Mobile-Windows-Tester
+
+      - name: Publish the tester to the windows-tester branch
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir publish && cp PS2Mobile-Windows-Tester/* publish/
+          cd publish
+          git init -q
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git checkout -q -b windows-tester
+          echo "${{ github.sha }}" > BUILT_FROM.txt
+          git add -A
+          git commit -q -m "Windows tester built from ${{ github.sha }}"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" windows-tester

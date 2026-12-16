@@ -1,0 +1,352 @@
+// PS2 Graphics Synthesizer: 4 MB of local memory, the drawing registers, image
+// transfers, a software rasterizer and the display read-out.
+//
+// Data arrives as GIF packets (from GIF DMA, VIF1 DIRECT, or VU1 XGKICK). The GS
+// local memory uses the real block/column "swizzled" layouts for every pixel
+// format, so textures uploaded in one format and read in another come out right.
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <memory>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <cstdlib>
+#include <new>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+#include "ps2core/gs_gpu.h"
+
+namespace ps2 {
+
+// VRAM is page aligned so a GPU can use the same memory (Metal shared buffers).
+template <typename T> struct PageAligned {
+    using value_type = T;
+    PageAligned() = default;
+    template <typename U> PageAligned(const PageAligned<U>&) {}
+    T* allocate(size_t n) {
+        const size_t bytes = ((n * sizeof(T) + 16383) / 16384) * 16384;
+#ifdef _WIN32
+        void* p = _aligned_malloc(bytes, 16384);
+        if (!p) throw std::bad_alloc();
+#else
+        void* p = nullptr;
+        if (posix_memalign(&p, 16384, bytes) != 0) throw std::bad_alloc();
+#endif
+        return static_cast<T*>(p);
+    }
+#ifdef _WIN32
+    void deallocate(T* p, size_t) { _aligned_free(p); }
+#else
+    void deallocate(T* p, size_t) { std::free(p); }
+#endif
+    template <typename U> bool operator==(const PageAligned<U>&) const { return true; }
+    template <typename U> bool operator!=(const PageAligned<U>&) const { return false; }
+};
+
+class GS {
+public:
+    GS();
+    ~GS();
+    GS(const GS&) = delete;
+    GS& operator=(const GS&) = delete;
+    void reset();
+
+    // Feed 128-bit quadwords of GIF data (path 1, 2 or 3). Keeps state between calls,
+    // so a packet may be split over several transfers.
+    void gifData(const uint64_t* qwords, size_t count, int path);
+
+    void gifReset() { inPacket_ = false; }
+    std::string describe() const;
+
+    // Write one GS drawing register (also used for A+D).
+    void writeReg(uint8_t reg, uint64_t value);
+
+    // Events raised by SIGNAL / FINISH; the system turns them into GS_CSR bits.
+    bool takeSignal() { bool s = signal_; signal_ = false; return s; }
+    bool takeFinish() { bool f = finish_; finish_ = false; return f; }
+    uint64_t signalId() const { return sigLblId_; }
+
+    // Read out the visible picture from local memory using the privileged display
+    // registers (PMODE, DISPFB1/2, DISPLAY1/2). Returns false if nothing is enabled.
+    bool readDisplay(const uint64_t* priv, std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const;
+    // Display readout through the render queue: queueDisplay() reads the picture out after
+    // everything drawn so far; takeDisplay() hands it over (waiting for it if `wait`).
+    // Without a render thread the readout happens at once.
+    void queueDisplay(const uint64_t* priv);
+    bool displayPending() const { return dispPending_; }
+    bool takeDisplay(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h, bool wait);
+
+    // Statistics for diagnostics.
+    struct Stats {
+        uint64_t packets = 0, prims = 0, pixels = 0, uploads = 0, uploadQwords = 0;
+        uint64_t primsByType[8] = {};
+        uint64_t texHits = 0, texBuilds = 0, texelsDecoded = 0;
+        // Times the emulator thread had to wait for drawing, by reason, and seconds waited.
+        uint64_t syncs[8] = {};
+        double syncWait[8] = {};
+    };
+    enum SyncReason { kSyncOther, kSyncClut, kSyncReadback, kSyncUpload, kSyncVramTexel, kSyncLocalCopy, kSyncTexture, kSyncDisplay };
+    Stats stats;
+
+    // Draw trace: when enabled, consecutive primitives with the same state are
+    // summarised as one line (count, bounding box, frame/texture/blend settings).
+    bool tracing = false;
+    std::function<void(const std::string&)> traceOut;
+    void flushTrace();
+    bool drewSinceRead = false;
+
+    // Address helpers (word / halfword / byte / nibble index into local memory).
+    static uint32_t addr32(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y);
+    static uint32_t addr32Z(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y);
+    static uint32_t addr16(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, int variant);
+    static uint32_t addr8(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y);
+    static uint32_t addr4(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y);
+
+    uint32_t readPixel(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) const;
+    void writePixel(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t v);
+
+    std::vector<uint32_t, PageAligned<uint32_t>> vram;   // 1M words
+    // GPU drawing (Metal on Apple devices): false if there is no GPU renderer here.
+    bool setGpu(bool on, std::string* why = nullptr);
+    void finishDrawing() { flush(); }             // draw everything queued and wait for it
+    bool gpuOn() const { return useGpu_; }
+    uint64_t gpuRuns = 0, cpuRuns = 0;            // runs drawn on each
+
+    // Complete drawing state, for graphics recordings (ps2run --record-gfx / --replay).
+    void saveState(std::string& out) const;
+    bool loadState(const char*& p, const char* end);
+
+private:
+    struct Vertex {
+        int32_t x, y;        // 12.4 fixed, offset already removed
+        uint32_t z;
+        uint8_t r, g, b, a;
+        float s, t, q;
+        uint32_t u, v;       // 10.4 fixed
+        uint8_t f;
+    };
+    struct Ctx {
+        uint64_t tex0 = 0, tex1 = 0, clamp = 0, xyoffset = 0, scissor = 0, alpha = 0;
+        uint64_t test = 0, fba = 0, frame = 0, zbuf = 0;
+    };
+
+    // GIF packet state
+    uint64_t tag_[2] = {};
+    uint32_t nloop_ = 0, nreg_ = 0, regIndex_ = 0, flg_ = 0;
+    bool inPacket_ = false, eop_ = false;
+    void packedWrite(uint8_t reg, uint64_t lo, uint64_t hi);
+
+    // Registers
+    uint64_t prim_ = 0, prmodecont_ = 1, prmode_ = 0, rgbaq_ = 0, st_ = 0, uv_ = 0, fog_ = 0;
+    float q_ = 1.0f;
+    Ctx ctx_[2];
+    uint64_t texclut_ = 0, texa_ = 0, fogcol_ = 0, dimx_ = 0, dthe_ = 0, colclamp_ = 1, pabe_ = 0;
+    uint64_t bitbltbuf_ = 0, trxpos_ = 0, trxreg_ = 0, trxdir_ = 3;
+    uint64_t sigLblId_ = 0;
+    bool signal_ = false, finish_ = false;
+
+    // Vertex queue
+    Vertex vq_[3];
+    int vcount_ = 0;
+    void vertexKick(uint64_t xyz, bool fogPresent, bool drawing);
+
+    // Image transfer (host -> local)
+    uint32_t trxX_ = 0, trxY_ = 0;
+    bool trxActive_ = false;
+    uint64_t trxPending_ = 0; int trxPendingBits_ = 0;
+    // A host->local transfer as a self-contained state, so it can also run later on the render thread.
+    struct Trx { uint64_t bitbltbuf, trxpos, trxreg; uint32_t x, y; bool active; uint64_t pending; int pendingBits; };
+    void trxWord(Trx& t, uint64_t data, bool write);
+    void trxPixel(Trx& t, uint32_t v, bool write);
+    bool trxDeferred_ = false;                    // the transfer in progress is queued for the render thread
+    bool trxWaitFirst_ = false;                   // ...was handed over part-way: wait before writing the rest
+    size_t trxOp_ = 0;
+    void startTransfer();
+    void transferWord(uint64_t data);
+    void transferPixel(uint32_t v);
+    void localToLocal();
+
+    // CLUT cache
+    uint32_t clut_[256] = {};
+    void loadClut(uint64_t tex0);
+
+    // Drawing
+    uint64_t primAttr() const { return (prmodecont_ & 1) ? prim_ : prmode_; }
+    // Each draws rows [ya, yb) of a primitive and returns the pixels written.
+    struct DrawState;
+    uint64_t drawSprite(const DrawState& st, const Vertex& a, const Vertex& b, int ya, int yb);
+    uint64_t drawTriangle(const DrawState& st, const Vertex& a, const Vertex& b, const Vertex& c, int ya, int yb);
+    // Specialised drawing: K holds the mode bits below (kM*); K = 0 is the general path
+    // that reads every setting at run time. The common combinations (32-bit frame buffer)
+    // get their own compiled loops with the unused work left out.
+    enum : uint32_t { kMSpec = 1, kMTme = 2, kMLin = 4, kMFst = 8, kMGour = 16, kMZr = 32, kMZw = 64, kMAbe = 128 };
+    template <uint32_t K> uint64_t drawSpriteT(const DrawState& st, const Vertex& a, const Vertex& b, int ya, int yb);
+    template <uint32_t K> uint64_t drawTriangleT(const DrawState& st, const Vertex& a, const Vertex& b, const Vertex& c, int ya, int yb);
+    template <uint32_t K> bool drawPixelT(const DrawState& st, int x, int y, uint32_t z, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                                          float s, float t, float q, float u, float v, uint8_t fog);
+    uint64_t drawLine(const DrawState& st, const Vertex& a, const Vertex& b, int ya, int yb);
+    // Returns true if the pixel was written. Safe to call from several threads for
+    // different pixels.
+    bool drawPixel(const DrawState& st, int x, int y, uint32_t z, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                   float s, float t, float q, float u, float v, uint8_t fog);
+    uint32_t sampleTexture(const Ctx& c, float u, float v) const;
+    uint32_t texel(const Ctx& c, int u, int v) const;
+
+    struct TraceBatch { bool active = false; uint64_t key[8] = {}; uint32_t count = 0; int x0 = 0, y0 = 0, x1 = 0, y1 = 0; uint64_t pixels = 0; };
+    TraceBatch tb_;
+    std::string pendingVertexLine_;
+    int curPath_ = 3;
+    void traceDraw(uint32_t type, const Vertex* v, int n);
+    // Per-primitive cached state
+    const Ctx* cur_ = nullptr;
+    uint64_t curPrim_ = 0;
+    // Everything drawPixel needs, decoded once per primitive instead of per pixel.
+    struct PixSetup {
+        int scx0, scx1, scy0, scy1;
+        bool tme, fst, fge, abe, linear, tcc, aem, pabe, fba, colclamp;
+        uint32_t tbp, tbw, tpsm, cpsm, csa, tfx;
+        int tw, th;
+        uint32_t wmS, wmT; int minU, maxU, minV, maxV;
+        float scaleU, scaleV;
+        uint32_t ta0, ta1;
+        bool ate; uint32_t atst, afail; int aref;
+        bool date, datm, zte; uint32_t ztst;
+        uint32_t fbp, fbw, fpsm, fbmsk, zbp, zpsm; bool fb16, zmsk;
+        uint32_t A, B, C, D; int fix;
+        int fogR, fogG, fogB;
+    } ps_{};
+    void setupPixel();
+
+    // Texture cache: textures decoded once into a plain row-major array (colours, or
+    // palette indices for 4/8-bit textures), kept while the VRAM pages they come from
+    // are unchanged. Each 8 KB page has a generation that drawing and uploads bump.
+    struct TexEntry {
+        int w = 0, h = 0;
+        bool indexed = false;
+        std::vector<uint32_t> rgba;
+        std::vector<uint8_t> idx;
+        std::vector<uint16_t> pages;
+        std::vector<uint32_t> gens;
+        uint64_t lastUse = 0;
+    };
+    std::unordered_map<uint64_t, std::unique_ptr<TexEntry>> texCache_;
+    uint32_t pageGen_[512] = {};
+    uint64_t texUse_ = 0;
+    size_t texCacheBytes_ = 0;
+    const TexEntry* tex_ = nullptr;               // texture of the current primitive, if cached
+    uint32_t pal_[256] = {};                      // its palette, already converted to 32-bit
+    uint64_t palKey_ = ~0ull;
+    uint32_t clutVersion_ = 0;
+    void markPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, bool drawn = true);   // [x0,x1) x [y0,y1)
+    bool rectDirty(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) const;   // drawn by queued prims?
+    std::vector<std::unique_ptr<TexEntry>> retired_;   // replaced textures queued primitives may still use
+    void markDrawn(int x0, int y0, int x1, int y1);
+    const TexEntry* cachedTexture();
+    uint32_t texelVram(const PixSetup& p, int u, int v) const { return texelVram(p, texa_, u, v); }
+    uint32_t texelVram(const PixSetup& p, uint64_t texa, int u, int v) const;
+    // Fills a cache entry from VRAM (texels, or palette indices for 4/8-bit textures).
+    void decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa) const;
+
+    // Primitives are queued and drawn in batches: the screen is cut into 8-row bands
+    // and each band runs every queued primitive in order, so bands can be drawn on
+    // different cores with exactly the serial result. Anything that reads or writes
+    // VRAM another way (uploads, CLUT loads, texture decoding, display) flushes first.
+    struct DrawState {
+        PixSetup ps;
+        const TexEntry* tex;
+        const uint32_t* pal;
+        bool gouraud;
+        uint32_t mode;                             // drawMode(ps, gouraud)
+        uint64_t texa;                             // TEXA when queued (16-bit texels, palettes)
+    };
+    static uint32_t drawMode(const PixSetup& p, bool gouraud);
+    // Four neighbouring pixels of one row at once (specialised modes only): the same
+    // per-pixel rules as drawPixelT, with the arithmetic done in vector lanes.
+    struct Quad {
+        int x, y; uint32_t live;                  // lanes x..x+3; bit i set = pixel x+i is inside
+        uint32_t z[4]; int32_t r[4], g[4], b[4], a[4], fog[4];
+        float s[4], t[4], q[4], u[4], v[4];
+    };
+    template <uint32_t K> uint32_t drawQuadT(const DrawState& st, const Quad& qd);
+    struct PrimJob { uint8_t type; uint32_t state; int y0, y1; uint64_t area; Vertex v[3]; };
+    std::vector<DrawState> states_;
+    std::vector<PrimJob> batch_;
+    std::vector<std::unique_ptr<uint32_t[]>> batchPals_;
+    uint64_t batchPalKey_ = ~0ull;
+    uint64_t batchArea_ = 0;
+    uint64_t batchDirty_[8] = {};                 // pages drawn by queued primitives
+    bool pagesDirtyInBatch(const std::vector<uint16_t>& pages) const;
+    void enqueuePrim(uint32_t type, const Vertex* v);
+    uint64_t drawJob(const std::vector<DrawState>& states, const PrimJob& j, int ya, int yb);
+    // A submitted batch is drawn on a render thread while emulation carries on
+    // (VU1 builds the next batch meanwhile). Only one batch is in flight; it keeps
+    // everything it uses (states, palettes, replaced textures) until it is done.
+    struct Batch {
+        std::vector<DrawState> states;
+        std::vector<PrimJob> jobs;
+        std::vector<std::unique_ptr<uint32_t[]>> pals;
+        std::vector<std::unique_ptr<TexEntry>> retired;
+        uint64_t area = 0;
+        uint64_t dirty[8] = {};
+        // Textures read from VRAM that queued primitives draw: decoded in order by the
+        // render thread once every job before `at` is drawn, instead of stopping here.
+        struct Decode {
+            size_t at; TexEntry* e; PixSetup p; uint64_t texa;
+            bool upload = false; Trx trx{}; std::vector<uint64_t> words;   // or: an upload into VRAM
+            int clut = 0;                      // or: 1 = CLUT load (tex0, texclut), 2 = palette conversion into pal
+            uint64_t tex0 = 0, texclut = 0; uint32_t* pal = nullptr; uint32_t cpsm = 0;
+            bool display = false;              // or: read the displayed picture out (registers in words)
+        };
+        int clutOps = 0;
+        std::vector<Decode> decodes;
+    };
+    std::vector<Batch::Decode> decodes_;           // for the batch being queued
+    std::vector<uint32_t> dispBuf_; uint32_t dispW_ = 0, dispH_ = 0; bool dispOk_ = false, dispPending_ = false;
+    std::atomic<bool> dispReady_{false};
+    int clutOpsCur_ = 0;                           // CLUT loads queued in the batch being built
+    bool clutBusy() const { return clutOpsCur_ > 0 || flyClutOps_ > 0; }   // clut_ belongs to the render thread
+    bool palStale_ = false; uint32_t palCpsm_ = 0; uint64_t palTexa_ = 0;   // pal_ not worked out yet (CLUT was busy)
+    void readClut(uint64_t tex0, uint64_t texclut);
+    // Up to kFly submitted batches, drawn in order by the render thread. Slots
+    // [reclaimed_, submitted_) are in flight or done but not yet cleaned up here.
+    static constexpr int kFly = 3;
+    Batch fly_[kFly];
+    uint64_t flyPixelsSlot_[kFly] = {};
+    uint64_t submitted_ = 0, reclaimed_ = 0;
+    std::atomic<uint64_t> flyDone_{0};
+    uint64_t flyDirty_[8] = {};                   // pages drawn by batches in flight
+    int flyClutOps_ = 0;
+    bool flyAny() const { return reclaimed_ != submitted_; }
+    void reclaim();                               // clean up batches the render thread finished
+    bool async_ = false;
+    bool quit_ = false;
+    std::mutex rm_;
+    std::condition_variable rcv_, rdone_;
+    std::thread render_;
+    void renderLoop();
+    uint64_t renderBatch(const Batch& b);
+    uint64_t renderJobs(const Batch& b, size_t from, size_t to);
+    std::unique_ptr<GpuRenderer> gpu_;
+    bool useGpu_ = false;
+    std::vector<GpuState> gpuStates_; std::vector<GpuPrim> gpuPrims_; std::vector<uint32_t> gpuPals_, gpuTexels_;
+    bool drawOnGpu(const Batch& b, size_t from, size_t to);
+    uint64_t renderBatchGpu(const Batch& b);
+    void submit();                                // hand the queue to the render thread
+    void waitIdle(int reason = kSyncOther);       // wait for the batch in flight
+public:
+    void flush(int reason = kSyncOther);          // draw everything queued, and wait for it
+    // Frame skip: while set, primitives are dropped (everything else still runs).
+    bool skipDraw = false;
+    uint64_t primAttempts = 0;                    // primitives seen (drawn or skipped) since the last vblank
+private:
+    uint32_t texelFast(const DrawState& st, int u, int v) const;
+    uint32_t sampleFast(const DrawState& st, float u, float v) const;
+};
+
+} // namespace ps2

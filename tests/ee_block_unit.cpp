@@ -1,0 +1,282 @@
+// Block engine vs interpreter, in lockstep.
+//
+// Two identical machines run the same code from the same register state: one with the
+// block engine (one block at a time), the other with the interpreter for exactly as many
+// instructions. After every block all registers, the cycle count and (periodically) all
+// of RAM must match.
+//
+//   ee_block_unit                 random synthetic code (no game data)
+//   ee_block_unit RAM.bin [N]     code from a RAM snapshot (read at run time, never stored)
+//
+// Prints speed figures for both engines on the same code at the end.
+#include "ps2core/ee.h"
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <vector>
+
+using namespace ps2;
+
+namespace {
+std::mt19937_64 rng(12345);
+uint64_t r64() { return rng(); }
+
+struct Machine {
+    Bus bus;
+    EE cpu{bus};
+};
+
+bool g_dataOnly = false;   // speed runs: pointers only into a data area (no code rewritten)
+uint64_t randomValue(uint32_t textLo, uint32_t textHi) {
+    switch (r64() % 6) {
+    case 0: return r64() % 64;
+    case 1: return static_cast<uint64_t>(-static_cast<int64_t>(r64() % 64));
+    case 2: return g_dataOnly ? 0x01000000u + (r64() % 0x00E00000u & ~3ull)
+                              : 0x00100000u + (r64() % 0x01E00000u & ~3ull);     // a RAM pointer
+    case 3: return g_dataOnly ? 0x01000000u + (r64() % 0x00E00000u & ~3ull)
+                              : textLo + (r64() % (textHi - textLo) & ~3ull);    // a code pointer
+    case 4: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(r64())));
+    default: return r64();
+    }
+}
+
+void randomState(EE& a, uint32_t textLo, uint32_t textHi) {
+    for (int i = 1; i < 32; ++i) { a.gpr[i].lo = randomValue(textLo, textHi); a.gpr[i].hi = r64(); }
+    a.gpr[0] = {};
+    a.gpr[29].lo = 0x01F00000u - (r64() % 0x1000) * 16;                          // a sane stack
+    a.hi.lo = r64(); a.lo.lo = r64(); a.hi.hi = r64(); a.lo.hi = r64();
+    a.sa = r64() % 16;
+    for (int i = 0; i < 32; ++i) a.fpr[i] = static_cast<float>(static_cast<int32_t>(r64() % 2000) - 1000) / 7.0f;
+    for (int i = 1; i < 32; ++i) for (int k = 0; k < 4; ++k) a.vu0.vf[i][k] = static_cast<float>(static_cast<int32_t>(r64() % 2000) - 1000) / 3.0f;
+    for (int i = 1; i < 16; ++i) a.vu0.vi[i] = static_cast<uint16_t>(r64());
+}
+
+void copyState(const EE& a, EE& b) {
+    std::memcpy(b.gpr, a.gpr, sizeof a.gpr);
+    b.hi = a.hi; b.lo = a.lo; b.sa = a.sa; b.pc = a.pc; b.nextPc = a.nextPc;
+    std::memcpy(b.cop0, a.cop0, sizeof a.cop0);
+    std::memcpy(b.fpr, a.fpr, sizeof a.fpr);
+    b.acc = a.acc; b.fcr31 = a.fcr31; b.vu0 = a.vu0; b.instructionCount = a.instructionCount;
+}
+
+bool same(const EE& a, const EE& b, std::string& why) {
+    char buf[160];
+    for (int i = 0; i < 32; ++i)
+        if (a.gpr[i].lo != b.gpr[i].lo || a.gpr[i].hi != b.gpr[i].hi) {
+            std::snprintf(buf, sizeof buf, "r%d %016llx:%016llx vs %016llx:%016llx", i,
+                          (unsigned long long)a.gpr[i].hi, (unsigned long long)a.gpr[i].lo,
+                          (unsigned long long)b.gpr[i].hi, (unsigned long long)b.gpr[i].lo);
+            why = buf; return false;
+        }
+    if (a.pc != b.pc || a.nextPc != b.nextPc) { std::snprintf(buf, sizeof buf, "pc %08x/%08x vs %08x/%08x", a.pc, a.nextPc, b.pc, b.nextPc); why = buf; return false; }
+    if (a.hi.lo != b.hi.lo || a.lo.lo != b.lo.lo || a.hi.hi != b.hi.hi || a.lo.hi != b.lo.hi) { why = "hi/lo"; return false; }
+    if (a.sa != b.sa) { why = "sa"; return false; }
+    if (std::memcmp(a.fpr, b.fpr, sizeof a.fpr) || a.acc != b.acc || a.fcr31 != b.fcr31) { why = "fpu"; return false; }
+    if (std::memcmp(a.vu0.vf, b.vu0.vf, sizeof a.vu0.vf) || std::memcmp(a.vu0.vi, b.vu0.vi, sizeof a.vu0.vi) ||
+        std::memcmp(a.vu0.acc, b.vu0.acc, sizeof a.vu0.acc) || a.vu0.q != b.vu0.q || a.vu0.status != b.vu0.status ||
+        a.vu0.mac != b.vu0.mac || a.vu0.clip != b.vu0.clip) { why = "vu0"; return false; }
+    if (std::memcmp(a.cop0, b.cop0, sizeof a.cop0)) { why = "cop0"; return false; }
+    if (a.instructionCount != b.instructionCount) {
+        std::snprintf(buf, sizeof buf, "cycles %llu vs %llu", (unsigned long long)a.instructionCount, (unsigned long long)b.instructionCount);
+        why = buf; return false;
+    }
+    if (a.errorMessage != b.errorMessage) { why = "error: '" + a.errorMessage + "' vs '" + b.errorMessage + "'"; return false; }
+    return true;
+}
+
+// Random synthetic code: mostly straight-line ops with branches/jumps sprinkled in.
+uint32_t randomOp(uint32_t at, uint32_t textLo, uint32_t textHi) {
+    auto reg = [] { return static_cast<uint32_t>(r64() % 32); };
+    auto imm = [] { return static_cast<uint32_t>(r64() & 0xFFFF); };
+    const uint32_t rs = reg(), rt = reg(), rd = reg(), sa = static_cast<uint32_t>(r64() % 32);
+    const uint32_t k = static_cast<uint32_t>(r64() % 100);
+    if (k < 30) {                                                                   // SPECIAL ALU
+        static const uint32_t f[] = {0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x0A, 0x0B, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x17,
+                                     0x18, 0x19, 0x1A, 0x1B, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29,
+                                     0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x38, 0x3A, 0x3B, 0x3C, 0x3E, 0x3F};
+        return (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | f[r64() % (sizeof f / 4)];
+    }
+    if (k < 50) {                                                                   // immediate ALU
+        static const uint32_t p[] = {0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x19};
+        return (p[r64() % 8] << 26) | (rs << 21) | (rt << 16) | imm();
+    }
+    if (k < 75) {                                                                   // loads/stores off sp or a pointer register
+        static const uint32_t p[] = {0x20, 0x21, 0x23, 0x24, 0x25, 0x27, 0x37, 0x1E, 0x28, 0x29, 0x2B, 0x3F, 0x1F, 0x31, 0x39,
+                                     0x22, 0x26, 0x2A, 0x2E, 0x1A, 0x1B, 0x2C, 0x2D, 0x36, 0x3E};
+        const uint32_t base = (r64() % 2) ? 29 : rs;
+        return (p[r64() % (sizeof p / 4)] << 26) | (base << 21) | (rt << 16) | (imm() & 0x3FF8);
+    }
+    if (k < 82) {                                                                   // FPU
+        static const uint32_t f[] = {0x00, 0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x18, 0x19, 0x1C, 0x1D, 0x30, 0x32, 0x34, 0x36};
+        if (r64() % 3 == 0) return (0x11u << 26) | ((r64() % 2 ? 0x00u : 0x04u) << 21) | (rt << 16) | (rd << 11);  // MFC1/MTC1
+        return (0x11u << 26) | (0x10u << 21) | (rt << 16) | (rd << 11) | (sa << 6) | f[r64() % (sizeof f / 4)];
+    }
+    if (k < 84) return 0;                                                           // NOP
+    const uint32_t off = static_cast<uint32_t>(static_cast<int32_t>(r64() % 64) - 32) & 0xFFFF;
+    switch (r64() % 12) {
+    case 0: return (0x04u << 26) | (rs << 21) | (rt << 16) | off;                   // BEQ
+    case 1: return (0x05u << 26) | (rs << 21) | (rt << 16) | off;                   // BNE
+    case 2: return (0x06u << 26) | (rs << 21) | off;                                // BLEZ
+    case 3: return (0x07u << 26) | (rs << 21) | off;                                // BGTZ
+    case 4: return (0x14u << 26) | (rs << 21) | (rt << 16) | off;                   // BEQL
+    case 5: return (0x15u << 26) | (rs << 21) | (rt << 16) | off;                   // BNEL
+    case 6: return (0x01u << 26) | (rs << 21) | (static_cast<uint32_t>(r64() % 4) << 16) | off;   // BLTZ/BGEZ(L)
+    case 7: return (0x01u << 26) | (rs << 21) | ((0x10u + static_cast<uint32_t>(r64() % 4)) << 16) | off; // ...AL
+    case 8: return (0x02u << 26) | (((textLo + (r64() % (textHi - textLo))) >> 2) & 0x03FFFFFFu);   // J
+    case 9: return (0x03u << 26) | (((textLo + (r64() % (textHi - textLo))) >> 2) & 0x03FFFFFFu);   // JAL
+    case 10: return (rs << 21) | 0x08u;                                             // JR
+    default: return (rs << 21) | (rd << 11) | 0x09u;                                // JALR
+    }
+    (void)at;
+}
+
+double secondsSince(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    Machine a, b;                     // a: interpreter, b: block engine
+    a.cpu.blockEngine = false;
+    uint32_t textLo = 0x00100000u, textHi = 0x00110000u;
+    long cases = 200000;
+    if (argc > 1) {
+        std::ifstream f(argv[1], std::ios::binary);
+        if (!f) { std::printf("can't read %s\n", argv[1]); return 2; }
+        f.read(reinterpret_cast<char*>(a.bus.ram.data()), Bus::kRamSize);
+        textHi = 0x00600000u;
+        if (argc > 2) cases = std::atol(argv[2]);
+    } else {
+        for (uint32_t at = textLo; at < textHi; at += 4) {
+            const uint32_t op = randomOp(at, textLo, textHi);
+            std::memcpy(a.bus.ram.data() + at, &op, 4);
+        }
+    }
+    std::memcpy(b.bus.ram.data(), a.bus.ram.data(), Bus::kRamSize);
+    const uint32_t rates[] = {8, 8, 12, 16, 20};
+    long fails = 0, blocks = 0, instrs = 0;
+    for (long c = 0; c < cases; ++c) {
+        randomState(a.cpu, textLo, textHi);
+        a.cpu.pc = textLo + static_cast<uint32_t>(r64() % ((textHi - textLo) / 4)) * 4;
+        a.cpu.nextPc = a.cpu.pc + 4;
+        a.cpu.cycleRate8 = b.cpu.cycleRate8 = rates[c % 5];
+        copyState(a.cpu, b.cpu);
+        for (int k = 0; k < 8; ++k) {
+            a.cpu.requestStop(StopReason::None); b.cpu.requestStop(StopReason::None);
+            a.cpu.errorMessage.clear(); b.cpu.errorMessage.clear();
+            const uint64_t before = b.cpu.instructionCount;
+            const uint32_t pcBefore = b.cpu.pc, npcBefore = b.cpu.nextPc;
+            const uint32_t n = b.cpu.runOneBlock();
+            ++blocks; instrs += n;
+            // The interpreter's budget is in cycles: run it for the same number of instructions.
+            for (uint32_t i = 0; i < n; ++i) { a.cpu.requestStop(StopReason::None); a.cpu.errorMessage.clear(); if (a.cpu.run(1) == StopReason::Error) {} }
+            (void)before;
+            std::string why;
+            if (!same(a.cpu, b.cpu, why)) {
+                if (++fails <= 10) {
+                    uint32_t op; std::memcpy(&op, a.bus.ram.data() + (b.cpu.pc & 0x01FFFFFF), 4);
+                    std::printf("case %ld block %d (%u instrs) from %08x/%08x: %s\n", c, k, n, pcBefore, npcBefore, why.c_str());
+                    if (fails <= 4) for (uint32_t q = 0; q < n + 2 && q < 12; ++q) {
+                        uint32_t o; std::memcpy(&o, a.bus.ram.data() + ((pcBefore + 4 * q) & 0x01FFFFFF), 4);
+                        std::printf("   %08x: %08x\n", pcBefore + 4 * q, o);
+                    }
+                }
+                copyState(a.cpu, b.cpu);
+                break;
+            }
+        }
+        if (c % 2000 == 1999 && std::memcmp(a.bus.ram.data(), b.bus.ram.data(), Bus::kRamSize)) {
+            for (uint32_t i = 0; i < Bus::kRamSize; ++i)
+                if (a.bus.ram[i] != b.bus.ram[i]) { std::printf("RAM differs at %08x (by case %ld)\n", i, c); break; }
+            ++fails;
+            std::memcpy(b.bus.ram.data(), a.bus.ram.data(), Bus::kRamSize);
+            b.cpu.flushBlocks();
+        }
+    }
+    std::printf("%ld cases, %ld blocks, %ld instructions, %ld mismatches; compiled %llu, invalidated %llu, step blocks %llu\n",
+                cases, blocks, instrs, fails, (unsigned long long)b.cpu.blockStats.compiled,
+                (unsigned long long)b.cpu.blockStats.invalidated, (unsigned long long)b.cpu.blockStats.stepRuns);
+
+    // Counting loops (fast-forwarded by the block engine): many shapes, both engines.
+    {
+        long loopFails = 0, loopCases = 0;
+        const uint32_t base = 0x00180000u;
+        for (int c = 0; c < 20000; ++c) {
+            const uint32_t x = 1 + static_cast<uint32_t>(r64() % 30), y = (r64() % 3) ? 0u : 1 + static_cast<uint32_t>(r64() % 30);
+            const uint32_t other = 1 + static_cast<uint32_t>(r64() % 30);
+            const int32_t steps[] = {-1, 1, -2, 2, -3, 4, -8, 7};
+            const int32_t st = steps[r64() % 8];
+            std::vector<uint32_t> code;
+            const int nops = static_cast<int>(r64() % 4);
+            const bool preInc = r64() % 2, postInc = !preInc || r64() % 2;
+            if (preInc) code.push_back((0x09u << 26) | (x << 21) | (x << 16) | (static_cast<uint32_t>(st) & 0xFFFF));
+            if (r64() % 2) code.push_back((0x09u << 26) | (other << 21) | (other << 16) | (static_cast<uint32_t>(r64() % 9) & 0xFFFF));
+            for (int i = 0; i < nops; ++i) code.push_back(0);
+            const uint32_t kinds[] = {0x05u << 26 | (x << 21) | (y << 16), 0x07u << 26 | (x << 21), 0x06u << 26 | (x << 21),
+                                      0x01u << 26 | (x << 21) | (1u << 16), 0x01u << 26 | (x << 21), 0x15u << 26 | (x << 21) | (y << 16)};
+            const uint32_t br = kinds[r64() % 6];
+            const uint32_t off = static_cast<uint32_t>(-static_cast<int32_t>(code.size() + 1)) & 0xFFFF;
+            code.push_back(br | off);
+            code.push_back(postInc ? ((0x09u << 26) | (x << 21) | (x << 16) | (static_cast<uint32_t>(st) & 0xFFFF)) : 0);
+            code.push_back(0x0000000Du);                                   // BREAK after the loop
+            for (size_t i = 0; i < code.size(); ++i) {
+                std::memcpy(a.bus.ram.data() + base + 4 * i, &code[i], 4);
+                std::memcpy(b.bus.hostPointer(base + 4 * static_cast<uint32_t>(i), 4), &code[i], 4);   // drops old blocks
+            }
+            randomState(a.cpu, textLo, textHi);
+            const int64_t starts[] = {0, 1, -1, 5, -5, 100, -100, 1000, 70000, -70000, 0x7FFFFFF0, -0x7FFFFFF0};
+            a.cpu.gpr[x].lo = static_cast<uint64_t>(starts[r64() % 12] + static_cast<int64_t>(r64() % 3));
+            if (r64() % 4 == 0) a.cpu.gpr[x].lo ^= 0x100000000ull;               // not sign-extended
+            if (y) a.cpu.gpr[y].lo = static_cast<uint64_t>(starts[r64() % 12]);
+            a.cpu.pc = base; a.cpu.nextPc = base + 4;
+            a.cpu.cycleRate8 = b.cpu.cycleRate8 = rates[c % 5];
+            copyState(a.cpu, b.cpu);
+            for (int k = 0; k < 6; ++k) {
+                a.cpu.requestStop(StopReason::None); b.cpu.requestStop(StopReason::None);
+                a.cpu.errorMessage.clear(); b.cpu.errorMessage.clear();
+                const uint32_t n = b.cpu.runOneBlock();
+                for (uint32_t i = 0; i < n; ++i) { a.cpu.requestStop(StopReason::None); a.cpu.errorMessage.clear(); a.cpu.run(1); }
+                ++loopCases;
+                std::string why;
+                if (!same(a.cpu, b.cpu, why)) {
+                    if (++loopFails <= 5) std::printf("loop case %d step %d (%u instrs, step %d): %s\n", c, k, n, st, why.c_str());
+                    break;
+                }
+            }
+        }
+        std::printf("counting loops: %ld checks, %ld mismatches; loops skipped %llu, iterations %llu\n", loopCases, loopFails,
+                    (unsigned long long)b.cpu.blockStats.loopsSkipped, (unsigned long long)b.cpu.blockStats.itersSkipped);
+        fails += loopFails;
+    }
+
+    // Speed: long runs from the same states (errors and wild jumps just keep going).
+    g_dataOnly = true;
+    auto timeRun = [&](Machine& m, bool blocksOn) {
+        rng.seed(777);
+        m.cpu.blockEngine = blocksOn;
+        m.cpu.cycleRate8 = 8;
+        uint64_t total = 0;
+        const auto t = std::chrono::steady_clock::now();
+        for (int c = 0; c < 2000; ++c) {
+            randomState(m.cpu, textLo, textHi);
+            m.cpu.pc = textLo + static_cast<uint32_t>(r64() % ((textHi - textLo) / 4)) * 4;
+            m.cpu.nextPc = m.cpu.pc + 4;
+            m.cpu.gpr[29].lo = 0x01F00000u;
+            for (int k = 0; k < 20; ++k) {
+                m.cpu.requestStop(StopReason::None);
+                const uint64_t before = m.cpu.instructionCount;
+                m.cpu.run(500);
+                total += m.cpu.instructionCount - before;
+            }
+        }
+        return total / secondsSince(t) / 1e6;
+    };
+    const double mi = timeRun(a, false), mb = timeRun(b, true);
+    std::printf("speed: interpreter %.1f M instr/s, block engine %.1f M instr/s (%.2fx); blocks compiled %llu, invalidated %llu\n",
+                mi, mb, mb / mi, (unsigned long long)b.cpu.blockStats.compiled, (unsigned long long)b.cpu.blockStats.invalidated);
+    return fails ? 1 : 0;
+}
