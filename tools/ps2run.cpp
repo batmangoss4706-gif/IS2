@@ -403,6 +403,17 @@ int main(int argc, char** argv) {
                     std::printf("\n");
                     const double ee = secsTotal - ht.iop - ht.wait;
                     std::printf("EE interpreter %.1fs, other EE-thread work %.1fs\n", ht.ee, ee - ht.ee);
+                    {
+                        const auto& bs = sys.cpu().blockStats;
+                        std::printf("EE blocks: %s, compiled %llu, dropped %llu, block runs %llu, interpreter steps %llu, loops skipped %llu (%llu iterations)\n",
+                                    sys.cpu().blockEngine ? "on" : "off", (unsigned long long)bs.compiled, (unsigned long long)bs.invalidated,
+                                    (unsigned long long)bs.blockRuns, (unsigned long long)bs.stepRuns, (unsigned long long)bs.loopsSkipped,
+                                    (unsigned long long)bs.itersSkipped);
+                        std::printf("EE blocks: %llu instructions in blocks; code pages rewritten by CPU %llu, by DMA/HLE %llu; interpreter steps by opcode:",
+                                    (unsigned long long)bs.instrInBlocks, (unsigned long long)sys.bus().codeWritesCpu, (unsigned long long)sys.bus().codeWritesHost);
+                        for (int o = 0; o < 64; ++o) if (bs.stepOp[o] > bs.stepRuns / 100) std::printf(" %02x:%llu", o, (unsigned long long)bs.stepOp[o]);
+                        std::printf("\n");
+                    }
                     std::printf("host time: total %.1fs | EE thread: EE+rest %.1fs (%.0f%%) IOP %.1fs (%.0f%%) waiting for VU thread %.1fs (%.0f%%) | VU thread: VU1 %.1fs (%.0f%%) GS %.1fs (%.0f%%)\n",
                                 secsTotal, ee, 100 * ee / secsTotal, ht.iop, 100 * ht.iop / secsTotal, ht.wait, 100 * ht.wait / secsTotal,
                                 ht.vu1, 100 * ht.vu1 / secsTotal, ht.gs, 100 * ht.gs / secsTotal);

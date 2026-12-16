@@ -52,6 +52,7 @@ public:
     static constexpr uint32_t kCodePages = kRamSize >> kCodePageShift;
     uint8_t codePage[kCodePages] = {};
     std::function<void(uint32_t page)> onCodeWrite;
+    uint64_t codeWritesHost = 0, codeWritesCpu = 0;   // stats: who rewrote code pages
     // True for plain RAM or scratchpad (reading it has no side effects).
     static bool plainMemory(uint32_t addr, uint32_t size) {
         return ramOffset(addr, size) != ~0u || (addr & 0xFFFFC000u) == 0x70000000u;
@@ -59,7 +60,7 @@ public:
     void noteRamWrite(uint32_t off, uint32_t len) {
         if (!len) return;
         for (uint32_t pg = off >> kCodePageShift; pg <= (off + len - 1) >> kCodePageShift && pg < kCodePages; ++pg)
-            if (codePage[pg]) codeWritten(pg);
+            if (codePage[pg]) { ++codeWritesHost; codeWritten(pg); }
     }
 
     // Called once per unknown hardware register touched (for diagnostics).
@@ -98,7 +99,7 @@ private:
     template <typename T> void writeFast(uint32_t addr, T v) {
         const uint32_t off = watchHi ? ~0u : ramOffset(addr, sizeof(T));
         if (off != ~0u) {
-            if (__builtin_expect(codePage[off >> kCodePageShift], 0)) codeWritten(off >> kCodePageShift);
+            if (__builtin_expect(codePage[off >> kCodePageShift], 0)) { ++codeWritesCpu; codeWritten(off >> kCodePageShift); }
             std::memcpy(ram.data() + off, &v, sizeof(T)); return;
         }
         writeT<T>(addr, v);

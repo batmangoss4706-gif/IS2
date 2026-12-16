@@ -1028,10 +1028,13 @@ void EE::account(uint32_t n) {
 uint32_t EE::execBlock(Block* b) {
     if (b->kind == Block::Step) {
         ++blockStats.stepRuns;
+        { uint32_t op = 0; if ((pc & 0x1FFFFFFCu) < Bus::kRamSize) std::memcpy(&op, bus.ram.data() + (pc & 0x1FFFFFFCu), 4);
+          ++blockStats.stepOp[op >> 26]; }
         step(); account(1);
         return 1;
     }
     ++blockStats.blockRuns;
+    blockStats.instrInBlocks += b->recs.size() + (b->kind == Block::Branch ? 2 : 0);
     // Self loops: counting loops jump ahead; a pure loop that comes back unchanged is
     // only waiting, so the rest of the budget is spent at once (whole iterations).
     bool checkFix = false;

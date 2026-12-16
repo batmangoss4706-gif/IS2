@@ -104,7 +104,7 @@ public:
     // (no fetch/decode per instruction). Results are identical to the interpreter;
     // off, or while call tracing/watching is active, the interpreter runs.
     bool blockEngine = true;
-    struct BlockStats { uint64_t compiled = 0, invalidated = 0, blockRuns = 0, stepRuns = 0, loopsSkipped = 0, itersSkipped = 0; } blockStats;
+    struct BlockStats { uint64_t compiled = 0, invalidated = 0, blockRuns = 0, stepRuns = 0, loopsSkipped = 0, itersSkipped = 0, instrInBlocks = 0, stepOp[64] = {}; } blockStats;
     void flushBlocks();                          // drop all translated code
     // Test hook: runs exactly one block (or one interpreter step where no block can
     // start) and returns how many instructions it executed.
