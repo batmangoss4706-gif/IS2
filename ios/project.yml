@@ -21,8 +21,6 @@ targets:
       - path: ../core/include
         group: Core
         buildPhase: none
-      - path: Resources
-        buildPhase: resources
     dependencies:
       - sdk: AVFoundation.framework
       - sdk: Metal.framework

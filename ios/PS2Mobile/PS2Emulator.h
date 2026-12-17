@@ -54,6 +54,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// read on demand, so the app must keep access to it while the game runs.
 - (BOOL)bootDiscAtPath:(NSString *)path error:(NSError **)error;
 
+/// Looks at a disc image without booting it: game ID from SYSTEM.CNF (e.g. "SLUS-21355")
+/// and the disc's volume name. Returns nil (with the reason) if it isn't a PS2/PS1 disc.
++ (nullable NSDictionary<NSString *, NSString *> *)inspectDiscAtPath:(NSString *)path error:(NSError **)error;
+
 /// Game ID from the disc's SYSTEM.CNF (e.g. "SLUS-20312"), or nil for a plain ELF.
 @property (nonatomic, readonly, copy, nullable) NSString *gameID;
 - (BOOL)loadBIOSData:(NSData *)data;

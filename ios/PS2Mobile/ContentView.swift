@@ -17,6 +17,32 @@ struct ContentView: View {
     @AppStorage("gpuRenderer") private var gpuRenderer = true
 
     var body: some View {
+        Group {
+            if model.inGame { gameScreen } else {
+                LibraryView(model: model, showImporter: $showImporter, showCards: $showCards)
+            }
+        }
+        .sheet(isPresented: $showCards) { MemoryCardsView(model: model) }
+        .preferredColorScheme(.dark)
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): model.importFiles(urls)
+            case .failure(let error): model.alertMessage = "Couldn't open that file:\n\(error.localizedDescription)"
+            }
+        }
+        .alert("PS2 Mobile", isPresented: Binding(
+            get: { model.alertMessage != nil },
+            set: { if !$0 { model.alertMessage = nil } })
+        ) {
+            Button("Copy details") { UIPasteboard.general.string = model.reportText }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(model.alertMessage ?? "")
+        }
+        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setFrameSkip(frameSkip); model.setGpuRenderer(gpuRenderer); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
+    }
+
+    private var gameScreen: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
@@ -33,31 +59,12 @@ struct ContentView: View {
                     .padding(.bottom, 12)
             }
         }
-        .sheet(isPresented: $showCards) { MemoryCardsView(model: model) }
-        .preferredColorScheme(.dark)
         .persistentSystemOverlays(.hidden)
-        .onAppear { model.loadBundledDemo() }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item]) { result in
-            switch result {
-            case .success(let url): model.load(url: url)
-            case .failure(let error): model.alertMessage = "Couldn't open that file:\n\(error.localizedDescription)"
-            }
-        }
-        .alert("PS2 Mobile", isPresented: Binding(
-            get: { model.alertMessage != nil },
-            set: { if !$0 { model.alertMessage = nil } })
-        ) {
-            Button("Copy details") { UIPasteboard.general.string = model.reportText }
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(model.alertMessage ?? "")
-        }
     }
 
     private var topBar: some View {
         HStack(spacing: 14) {
-            Button { showImporter = true } label: { Label("Open game or ELF", systemImage: "opticaldisc") }
-            Button { model.loadBundledDemo() } label: { Label("Demo", systemImage: "gamecontroller") }
+            Button { model.backToLibrary() } label: { Label("Menu", systemImage: "house") }
             Button { showLog.toggle() } label: { Label("Log", systemImage: "text.alignleft") }
             Button { UIPasteboard.general.string = model.reportText } label: {
                 Label("Copy log", systemImage: "doc.on.doc")
@@ -123,7 +130,6 @@ struct ContentView: View {
             Text(model.status).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
         }
         .labelStyle(.iconOnly)
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setFrameSkip(frameSkip); model.setGpuRenderer(gpuRenderer); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
         .font(.title3)
         .padding(.top, 4)
     }
@@ -171,6 +177,74 @@ struct ContentView: View {
                 if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
             }
         }
+    }
+}
+
+/// The game menu: every imported disc, ready to start. Importing only adds a game here.
+struct LibraryView: View {
+    @ObservedObject var model: EmulatorModel
+    @Binding var showImporter: Bool
+    @Binding var showCards: Bool
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if model.library.isEmpty {
+                    ContentUnavailableView {
+                        Label("No games yet", systemImage: "opticaldisc")
+                    } description: {
+                        Text("Import a PS2 disc image (.iso or .bin) from the Files app. It stays where it is; the app only remembers where to find it.")
+                    } actions: {
+                        Button("Import ISO") { showImporter = true }.buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    List {
+                        ForEach(model.library) { game in
+                            Button { model.play(game) } label: { GameRow(game: game) }
+                        }
+                        .onDelete { model.removeGames(at: $0) }
+                    }
+                }
+            }
+            .navigationTitle("Games")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    ShareLink(item: model.sessionLogURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showImporter = true } label: { Label("Import ISO", systemImage: "plus") }
+                }
+            }
+        }
+    }
+}
+
+struct GameRow: View {
+    let game: EmulatorModel.Game
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "opticaldisc.fill")
+                .font(.system(size: 30))
+                .foregroundStyle(.blue)
+                .frame(width: 44)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(game.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
+                Text([game.gameID, game.platform, ByteCountFormatter.string(fromByteCount: game.size, countStyle: .file)]
+                        .filter { !$0.isEmpty }.joined(separator: "  ·  "))
+                    .font(.caption).foregroundStyle(.secondary)
+                if let played = game.lastPlayed {
+                    Text("Last played \(played.formatted(.relative(presentation: .named)))")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            Spacer()
+            Image(systemName: "play.circle.fill").font(.title).foregroundStyle(.green)
+        }
+        .padding(.vertical, 6)
     }
 }
 

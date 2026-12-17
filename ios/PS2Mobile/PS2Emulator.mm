@@ -1,5 +1,6 @@
 #import "PS2Emulator.h"
 #import "CrashLog.h"
+#include "ps2core/disc.h"
 #include <mach/mach.h>
 #import <AVFoundation/AVFoundation.h>
 #include "ps2core/system.h"
@@ -155,6 +156,30 @@ struct AudioRing {
         return NO;
     }
     return YES;
+}
+
++ (NSDictionary<NSString *, NSString *> *)inspectDiscAtPath:(NSString *)path error:(NSError **)error {
+    auto fail = [&](const std::string &why) -> NSDictionary<NSString *, NSString *> * {
+        if (error) *error = [NSError errorWithDomain:@"PS2Mobile" code:2
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why.c_str()]}];
+        return nil;
+    };
+    ps2::Disc disc;
+    std::string why;
+    if (!disc.open(path.fileSystemRepresentation, &why)) return fail(why);
+    ps2::Iso9660 iso(disc);
+    if (!iso.mount(&why)) return fail(why);
+    ps2::DiscFile cnf;
+    if (!iso.find("SYSTEM.CNF", &cnf)) return fail("no SYSTEM.CNF on this disc, so it isn't a PlayStation game disc");
+    std::vector<uint8_t> data;
+    if (!iso.readFile(cnf, &data, 64 * 1024)) return fail("couldn't read SYSTEM.CNF");
+    ps2::BootInfo info;
+    if (!ps2::parseSystemCnf(std::string(data.begin(), data.end()), &info)) return fail("SYSTEM.CNF has no boot line");
+    return @{
+        @"gameID": [NSString stringWithUTF8String:info.gameId.c_str()] ?: @"",
+        @"volume": [NSString stringWithUTF8String:iso.volumeId().c_str()] ?: @"",
+        @"platform": info.isPs2 ? @"PS2" : @"PS1",
+    };
 }
 
 - (BOOL)bootDiscAtPath:(NSString *)path error:(NSError **)error {

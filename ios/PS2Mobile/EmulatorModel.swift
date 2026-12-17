@@ -5,7 +5,7 @@ import GameController
 final class EmulatorModel: ObservableObject {
     @Published var frame: CGImage?
     @Published var logLines: [String] = []
-    @Published var status = "Starting…"
+    @Published var status = ""
     @Published var controllerName: String?
     /// On-screen performance readout: game frames per second, speed vs a real PS2, MIPS.
     @Published var fps: Double = 0
@@ -61,6 +61,7 @@ final class EmulatorModel: ObservableObject {
             self.breakdown = self.emulator.breakdown
         }
         setUpMemoryCards()
+        loadLibrary()
     }
 
     // MARK: Memory cards
@@ -124,12 +125,102 @@ final class EmulatorModel: ObservableObject {
         for slot in 0..<2 where slotCards[slot] == name { insert(clean, slot: slot) }
     }
 
-    func loadBundledDemo() {
-        guard let url = Bundle.main.url(forResource: "demo", withExtension: "elf") else {
-            status = "Demo missing from the app bundle"
+    // MARK: Game library
+
+    /// A game disc the user imported. The ISO stays where it is in Files; the app keeps
+    /// a bookmark so it can open it again later.
+    struct Game: Codable, Identifiable, Equatable {
+        var id = UUID()
+        var title: String
+        var gameID: String
+        var platform: String
+        var fileName: String
+        var size: Int64
+        var bookmark: Data
+        var added = Date()
+        var lastPlayed: Date?
+    }
+
+    @Published var library: [Game] = []
+    /// True while a game is on screen; false shows the game menu.
+    @Published var inGame = false
+
+    private var libraryFile: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("library.json")
+    }
+
+    private func loadLibrary() {
+        if let data = try? Data(contentsOf: libraryFile), let games = try? JSONDecoder().decode([Game].self, from: data) {
+            library = games
+        }
+    }
+
+    private func saveLibrary() {
+        if let data = try? JSONEncoder().encode(library) { try? data.write(to: libraryFile, options: .atomic) }
+    }
+
+    /// Adds discs to the menu without starting them. ELF files are run straight away.
+    func importFiles(_ urls: [URL]) {
+        var added: [String] = [], failed: [String] = []
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            if !["iso", "bin", "img"].contains(ext) {
+                if urls.count == 1 { load(url: url) } else { failed.append("\(url.lastPathComponent): not a disc image") }
+                continue
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let info = try PS2Emulator.inspectDisc(atPath: url.path(percentEncoded: false))
+                let bookmark = try url.bookmarkData()
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+                let gameID = info["gameID"] ?? ""
+                let game = Game(title: url.deletingPathExtension().lastPathComponent, gameID: gameID,
+                                platform: info["platform"] ?? "PS2", fileName: url.lastPathComponent, size: size, bookmark: bookmark)
+                // The same disc imported again replaces its old entry.
+                library.removeAll { $0.fileName == game.fileName && $0.gameID == game.gameID }
+                library.append(game)
+                added.append(game.title)
+                CrashLogAppend("[library] imported \(game.fileName) (\(gameID))\n")
+            } catch {
+                failed.append("\(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        library.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        saveLibrary()
+        if !failed.isEmpty { alertMessage = "Couldn't add:\n" + failed.joined(separator: "\n") }
+    }
+
+    func removeGames(at offsets: IndexSet) {
+        library.remove(atOffsets: offsets)
+        saveLibrary()
+    }
+
+    func play(_ game: Game) {
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: game.bookmark, bookmarkDataIsStale: &stale) else {
+            alertMessage = "Couldn't find \(game.fileName). It may have been moved or deleted; import it again."
             return
         }
-        load(url: url)
+        if let i = library.firstIndex(of: game) {
+            library[i].lastPlayed = Date()
+            if stale, url.startAccessingSecurityScopedResource() {
+                if let fresh = try? url.bookmarkData() { library[i].bookmark = fresh }
+                url.stopAccessingSecurityScopedResource()
+            }
+            saveLibrary()
+        }
+        bootDisc(url: url)
+    }
+
+    /// Stops the game and goes back to the menu.
+    func backToLibrary() {
+        releaseDisc()
+        frame = nil
+        status = ""
+        inGame = false
     }
 
     private var discURL: URL?   // kept accessible while a disc is in use
@@ -146,6 +237,7 @@ final class EmulatorModel: ObservableObject {
             frame = nil
             try emulator.loadELFData(data)
             emulator.start()
+            inGame = true
             status = "Running \(url.lastPathComponent)"
         } catch {
             status = "Couldn't load \(url.lastPathComponent)"
@@ -162,6 +254,7 @@ final class EmulatorModel: ObservableObject {
             try emulator.bootDisc(atPath: url.path(percentEncoded: false))
             if scoped { discURL = url }
             emulator.start()
+            inGame = true
             status = "Running \(emulator.gameID ?? url.lastPathComponent)"
         } catch {
             if scoped { url.stopAccessingSecurityScopedResource() }

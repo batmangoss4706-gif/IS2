@@ -71,7 +71,7 @@ same emulator core as the iPhone app and saves what happened to `log.txt`.
 cmake -S . -B build && cmake --build build
 ./build/r5900_unit
 ./build/ps2run tests/bin/cputest.elf
-./build/ps2run ios/Resources/demo.elf --frames 120 --pad 4000 --ppm frame.ppm
+./build/ps2run tests/bin/gstest.elf --frames 120 --ppm frame.ppm
 ```
 
 `sdk/build.sh out.elf yourprogram.c` builds new homebrew with plain clang (Linux/WSL).
