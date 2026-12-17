@@ -18,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic) BOOL frameSkip;
 /// EE block engine: game code decoded once per block (applied between frames).
 @property (atomic) BOOL eeBlocks;
+/// One frame of slack between the CPU and the VU1/GS threads (they overlap across frames).
+@property (atomic) BOOL vuLag;
 /// Draw with Metal on the GPU instead of the CPU (applied between frames).
 @property (atomic) BOOL gpuRenderer;
 /// Whether drawing is on the GPU now (false if Metal couldn't be set up).

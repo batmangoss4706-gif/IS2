@@ -23,6 +23,7 @@ final class EmulatorModel: ObservableObject {
     func setEeCycleRate(_ rate: Double) { emulator.eeCycleRate = rate }
     func setFrameSkip(_ on: Bool) { emulator.frameSkip = on }
     func setEeBlocks(_ on: Bool) { emulator.eeBlocks = on }
+    func setVuLag(_ on: Bool) { emulator.vuLag = on }
     func setGpuRenderer(_ on: Bool) { emulator.gpuRenderer = on }
     private var statsTimer: Timer?
     private var pendingLog = ""

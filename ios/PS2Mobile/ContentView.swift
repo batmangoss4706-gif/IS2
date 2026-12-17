@@ -13,6 +13,7 @@ struct ContentView: View {
     @AppStorage("eeCycleRate") private var eeCycleRate = 2.0
     @AppStorage("frameSkip") private var frameSkip = false
     @AppStorage("eeBlocks") private var eeBlocks = false
+    @AppStorage("vuLag") private var vuLag = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
 
     var body: some View {
@@ -102,6 +103,13 @@ struct ContentView: View {
                 Text(eeBlocks ? "Blocks" : "Interp").font(.caption.bold())
             }
             Button {
+                vuLag.toggle()
+                model.setVuLag(vuLag)
+            } label: {
+                // CPU and VU1/GS threads overlapping across frames (off = in lockstep at every vblank).
+                Text(vuLag ? "Overlap" : "Lockstep").font(.caption.bold())
+            }
+            Button {
                 gpuRenderer.toggle()
                 model.setGpuRenderer(gpuRenderer)
             } label: {
@@ -115,7 +123,7 @@ struct ContentView: View {
             Text(model.status).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
         }
         .labelStyle(.iconOnly)
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setFrameSkip(frameSkip); model.setGpuRenderer(gpuRenderer); model.setEeBlocks(eeBlocks) }
+        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setFrameSkip(frameSkip); model.setGpuRenderer(gpuRenderer); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
         .font(.title3)
         .padding(.top, 4)
     }

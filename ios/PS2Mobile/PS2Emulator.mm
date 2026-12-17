@@ -95,6 +95,7 @@ struct AudioRing {
         self.eeCycleRate = 2.0;
         self.gpuRenderer = YES;
         self.eeBlocks = NO;
+        self.vuLag = YES;
         __weak PS2Emulator *weakSelf = self;
         _sys->onLog = [weakSelf](const std::string &s) {
             CrashLogNote(s.c_str());
@@ -242,15 +243,16 @@ struct AudioRing {
             {
                 // Record each settings change in the session log.
                 char cfg[200];
-                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s\n",
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s | frame overlap %s\n",
                          self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.frameSkip ? "on" : "off",
-                         self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off");
+                         self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.vuLag ? "on" : "off");
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
             if (_sys->eeCycleRate() != self.eeCycleRate) _sys->setEeCycleRate(self.eeCycleRate);
             _sys->setFrameSkip(self.frameSkip);
             if (_sys->eeBlocks() != (bool)self.eeBlocks) _sys->setEeBlocks(self.eeBlocks);
+            if (_sys->vuLag() != (bool)self.vuLag) _sys->setVuLag(self.vuLag);
             if (self.gpuRenderer && !_sys->gpuOn() && !_gpuFailed) {
                 std::string why;
                 if (!_sys->setGpu(true, &why)) {
