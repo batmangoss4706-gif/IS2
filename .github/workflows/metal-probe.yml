@@ -8,11 +8,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Metal probe
         run: |
-          clang++ -fobjc-arc -std=c++17 tools/metal/probe.mm -framework Metal -framework Foundation -o probe
+          clang++ -fobjc-arc -std=c++17 -DPS2_HAS_METAL tools/metal/probe.mm -framework Metal -framework Foundation -o probe
           ./probe
       - name: Build the GPU-vs-CPU scene test
         run: |
-          clang++ -fobjc-arc -std=c++17 -O2 -ffp-contract=off -fno-math-errno -Icore/include \
+          clang++ -fobjc-arc -std=c++17 -DPS2_HAS_METAL -O2 -ffp-contract=off -fno-math-errno -Icore/include \
             core/src/*.cpp core/src/gs_metal.mm tools/gpu_scene_test.cpp \
             -framework Metal -framework Foundation -o gpu_scene_test
       - name: Synthetic scenes drawn on the GPU match the CPU renderer
