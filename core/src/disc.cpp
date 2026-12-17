@@ -1,8 +1,14 @@
 #include "ps2core/disc.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <sys/types.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -103,18 +109,47 @@ bool Disc::open(const std::string& path, std::string* error) {
     return true;
 }
 
+// Reads len bytes at off. Short reads and passing errors (a file the system is
+// still fetching, an interrupted call) get several more tries before giving up;
+// a failure is counted so it shows in the logs instead of handing the game junk.
+bool Disc::readAt(uint64_t off, uint8_t* out, size_t len) {
+    size_t done = 0;
+    for (int attempt = 0; attempt < 8 && done < len; ++attempt) {
+        if (attempt) {
+            ++readStats.retried;
+            std::this_thread::sleep_for(std::chrono::milliseconds(attempt < 3 ? 1 : 20));
+        }
+#ifdef _WIN32
+        std::clearerr(file_);
+        if (seek64(file_, static_cast<FileOffset>(off + done), SEEK_SET) != 0) { readStats.lastErrno = errno; continue; }
+        done += std::fread(out + done, 1, len - done, file_);
+        if (done < len) readStats.lastErrno = errno;
+#else
+        while (done < len) {             // pread: one call, no shared file position
+            const ssize_t r = pread(fileno(file_), out + done, len - done, static_cast<off_t>(off + done));
+            if (r > 0) { done += static_cast<size_t>(r); continue; }
+            readStats.lastErrno = r < 0 ? errno : 0;
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+#endif
+    }
+    return done == len;
+}
+
 bool Disc::readSectors(uint32_t lba, uint32_t count, uint8_t* out) {
     if (!file_ || count == 0 || lba >= sectors_ || count > sectors_ - lba) return false;
+    bool ok = true;
     if (rawSectorSize_ == kSectorSize) {
-        if (seek64(file_, static_cast<FileOffset>(lba) * kSectorSize, SEEK_SET) != 0) return false;
-        return std::fread(out, kSectorSize, count, file_) == count;
+        ok = readAt(static_cast<uint64_t>(lba) * kSectorSize, out, static_cast<size_t>(count) * kSectorSize);
+    } else {
+        for (uint32_t i = 0; i < count && ok; ++i) {
+            ok = readAt(static_cast<uint64_t>(lba + i) * rawSectorSize_, rawBuf_.data(), rawSectorSize_);
+            if (ok) std::memcpy(out + static_cast<size_t>(i) * kSectorSize, rawBuf_.data() + dataOffset_, kSectorSize);
+        }
     }
-    for (uint32_t i = 0; i < count; ++i) {
-        if (seek64(file_, static_cast<FileOffset>(lba + i) * rawSectorSize_, SEEK_SET) != 0) return false;
-        if (std::fread(rawBuf_.data(), rawSectorSize_, 1, file_) != 1) return false;
-        std::memcpy(out + static_cast<size_t>(i) * kSectorSize, rawBuf_.data() + dataOffset_, kSectorSize);
-    }
-    return true;
+    if (!ok) { ++readStats.failed; readStats.lastFailedLba = lba; }
+    return ok;
 }
 
 // ---------------------------------------------------------------- ISO9660

@@ -26,12 +26,16 @@ public:
 
     // Reads `count` 2048-byte sectors starting at `lba` into `out`.
     bool readSectors(uint32_t lba, uint32_t count, uint8_t* out);
+    // Reads that needed another try, reads that failed for good, and the last failing sector.
+    struct ReadStats { uint64_t retried = 0, failed = 0; uint32_t lastFailedLba = 0; int lastErrno = 0; };
+    ReadStats readStats;
 
     uint32_t sectorCount() const { return sectors_; }
     bool isRaw() const { return rawSectorSize_ != kSectorSize; }
     bool isDvd() const { return static_cast<uint64_t>(sectors_) * kSectorSize > 800ull * 1024 * 1024; }
 
 private:
+    bool readAt(uint64_t off, uint8_t* out, size_t len);
     std::FILE* file_ = nullptr;
     uint32_t sectors_ = 0;
     uint32_t rawSectorSize_ = kSectorSize;

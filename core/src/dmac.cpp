@@ -680,6 +680,13 @@ std::string System::dmaSummary() {
     vuSync();
     std::string out = "dma:";
     char buf[96];
+    if (disc_) {
+        const auto& rs = disc_->readStats;
+        std::snprintf(buf, sizeof buf, " disc[retried=%llu failed=%llu", (unsigned long long)rs.retried, (unsigned long long)rs.failed);
+        out += buf;
+        if (rs.failed) { std::snprintf(buf, sizeof buf, " last=lsn %u errno %d", rs.lastFailedLba, rs.lastErrno); out += buf; }
+        out += "]";
+    }
     for (int i = 0; i < 10; ++i) {
         if (!dmaStats_.starts[i]) continue;
         std::snprintf(buf, sizeof buf, " %s=%llux/%lluqw", kChannelName[i],

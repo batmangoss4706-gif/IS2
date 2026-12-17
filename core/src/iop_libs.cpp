@@ -609,6 +609,11 @@ void IopKernel::libCdvdman(int fn) {
             ok = readSectors(lsn, n, tmp.data());
             for (uint32_t i = 0; ok && i < tmp.size(); ++i) cpu.write8(buf + i, tmp[i]);
         }
+        if (!ok && log) {
+            char b[120];
+            std::snprintf(b, sizeof b, "[cd] READ FAILED: sceCdRead(lsn %u, %u sectors)\n", lsn, n);
+            log(b);
+        }
         ret(ok ? 1 : 0); break; }
     case 8: ret(0); break;                                      // sceCdGetError
     case 10: {                                                  // sceCdSearchFile(sceCdlFILE*, name)
@@ -677,6 +682,11 @@ void IopKernel::libIoman(int fn) {
         std::vector<uint8_t> tmp((last - first) * 2048);
         if (n && readSectors && readSectors(f.lsn + first, last - first, tmp.data()))
             for (uint32_t i = 0; i < n; ++i) cpu.write8(arg(1) + i, tmp[f.pos - first * 2048 + i]);
+        else if (n && log) {
+            char b[120];
+            std::snprintf(b, sizeof b, "[cd] READ FAILED: file read at lsn %u (%u bytes)\n", f.lsn + first, n);
+            log(b);
+        }
         f.pos += n;
         ret(n); break; }
     case 7: ret(static_cast<uint32_t>(-1)); break;              // write: read-only disc
