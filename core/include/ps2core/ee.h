@@ -103,7 +103,7 @@ public:
     // Block engine: code is decoded once per block and run from the decoded form
     // (no fetch/decode per instruction). Results are identical to the interpreter;
     // off, or while call tracing/watching is active, the interpreter runs.
-    bool blockEngine = true;
+    bool blockEngine = false;        // exact, but not faster than the interpreter on real games yet
     struct BlockStats { uint64_t compiled = 0, invalidated = 0, blockRuns = 0, stepRuns = 0, loopsSkipped = 0, itersSkipped = 0, instrInBlocks = 0, stepOp[64] = {}; } blockStats;
     void flushBlocks();                          // drop all translated code
     // Test hook: runs exactly one block (or one interpreter step where no block can

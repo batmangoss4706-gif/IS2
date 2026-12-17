@@ -92,7 +92,7 @@ struct AudioRing {
         self.multithreadedVU = YES;
         self.eeCycleRate = 2.0;
         self.gpuRenderer = YES;
-        self.eeBlocks = YES;
+        self.eeBlocks = NO;
         __weak PS2Emulator *weakSelf = self;
         _sys->onLog = [weakSelf](const std::string &s) {
             NSString *text = ToNSString(s);

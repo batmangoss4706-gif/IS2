@@ -355,6 +355,8 @@ int main(int argc, char** argv) {
         for (uint32_t px : sys.framebuffer()) { char c[3] = {char(px), char(px >> 8), char(px >> 16)}; o.write(c, 3); }
     };
     uint64_t nextShot = shotEvery;
+    uint64_t movieLog = 0;
+    for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--movie-log") movieLog = std::strtoull(argv[i + 1], nullptr, 10);
     while (sys.vblankCount() < frames && !sys.halted()) {
         if (!presses.empty()) {
             uint32_t held = pad;
@@ -362,6 +364,9 @@ int main(int argc, char** argv) {
             sys.padState = held;
         }
         r = sys.runFrame();
+        // --movie-log N: every N frames, where the EE is and what the IPU/DMA are doing (movie debugging)
+        if (movieLog && sys.vblankCount() % movieLog == 0)
+            std::printf("[movie] frame %llu pc=%08x %s\n", (unsigned long long)sys.vblankCount(), sys.cpu().pc, sys.dmaSummary().c_str());
         if (wavPath) { auto a = sys.takeAudio(); audio.insert(audio.end(), a.begin(), a.end()); }
         for (uint64_t f : ramDumpAt)
             if (sys.vblankCount() == f) {

@@ -25,7 +25,7 @@ System::System() : cpu_(bus_) {
     bus_.onVu1Access = [this]() { vuSync(kVsVu1Mem); };          // the EE looks at VU1 memory: let the VU1 thread catch up
     if (const char* c = std::getenv("PS2_EE_CPI")) cpu_.cycleRate8 = static_cast<uint32_t>(std::max(8.0, std::atof(c) * 8));
     if (const char* fs = std::getenv("PS2_FRAMESKIP")) frameSkip_ = fs[0] == '1';
-    if (const char* eb = std::getenv("PS2_EE_BLOCKS")) cpu_.blockEngine = eb[0] != '0';
+    if (const char* eb = std::getenv("PS2_EE_BLOCKS")) cpu_.blockEngine = eb[0] == '1';
     if (const char* g = std::getenv("PS2_GPU"); g && g[0] == '1') {
         std::string why;
         if (!gs_.setGpu(true, &why)) std::fprintf(stderr, "GPU drawing unavailable: %s\n", why.c_str());

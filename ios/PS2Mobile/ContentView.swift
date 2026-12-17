@@ -12,7 +12,7 @@ struct ContentView: View {
     @AppStorage("vuThread") private var vuThread = true
     @AppStorage("eeCycleRate") private var eeCycleRate = 2.0
     @AppStorage("frameSkip") private var frameSkip = false
-    @AppStorage("eeBlocks") private var eeBlocks = true
+    @AppStorage("eeBlocks") private var eeBlocks = false
     @AppStorage("gpuRenderer") private var gpuRenderer = true
 
     var body: some View {
