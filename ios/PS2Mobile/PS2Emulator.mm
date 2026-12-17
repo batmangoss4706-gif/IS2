@@ -1,5 +1,6 @@
 #import "PS2Emulator.h"
 #import "CrashLog.h"
+#include <mach/mach.h>
 #import <AVFoundation/AVFoundation.h>
 #include "ps2core/system.h"
 #include <algorithm>
@@ -97,6 +98,7 @@ struct AudioRing {
         __weak PS2Emulator *weakSelf = self;
         _sys->onLog = [weakSelf](const std::string &s) {
             CrashLogNote(s.c_str());
+            CrashLogAppend(s.c_str());
             NSString *text = ToNSString(s);
             dispatch_async(dispatch_get_main_queue(), ^{
                 PS2Emulator *strongSelf = weakSelf;
@@ -157,7 +159,15 @@ struct AudioRing {
 - (BOOL)bootDiscAtPath:(NSString *)path error:(NSError **)error {
     [self stop];
     std::string why;
+    {
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+        char b[1400];
+        snprintf(b, sizeof b, "\n=== booting disc: %s (%.2f GB) ===\n", path.fileSystemRepresentation,
+                 [attrs fileSize] / 1073741824.0);
+        CrashLogAppend(b);
+    }
     if (!_sys->bootDisc(path.fileSystemRepresentation, &why)) {
+        CrashLogAppend(("boot failed: " + why + "\n").c_str());
         if (error) {
             *error = [NSError errorWithDomain:@"PS2Emulator" code:2
                                      userInfo:@{NSLocalizedDescriptionKey: ToNSString(why)}];
@@ -219,6 +229,7 @@ struct AudioRing {
     uint64_t statFrames = shownFrames, statVblanks = _sys->vblankCount();
     auto statHost = _sys->hostTimes();
     unsigned sessionTick = 0;
+    std::string lastCfg;
     double busy = 0;                                   // seconds spent emulating (not sleeping) since the last report
 
     while (!_stopFlag) {
@@ -227,6 +238,14 @@ struct AudioRing {
                 std::lock_guard<std::mutex> lock(_cardMutex);
                 for (auto &req : _cardRequests) _sys->memcards.insert(req.first, req.second);
                 _cardRequests.clear();
+            }
+            {
+                // Record each settings change in the session log.
+                char cfg[200];
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s\n",
+                         self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.frameSkip ? "on" : "off",
+                         self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off");
+                if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
             if (_sys->eeCycleRate() != self.eeCycleRate) _sys->setEeCycleRate(self.eeCycleRate);
@@ -295,7 +314,16 @@ struct AudioRing {
                          _sys->bootInfo().gameId.c_str(), (unsigned long long)vbl, (unsigned long long)frames, _fps.load(), _speed.load(),
                          _sys->cpu().pc, _sys->gpuOn() ? "on" : "off", _sys->eeBlocks() ? "on" : "off",
                          _pEe.load(), _pVu.load(), _pGs.load(), _pIop.load(), _sys->dmaSummary().c_str());
-                CrashLogSetStatus(status);
+                // Memory the app is charged for (what iOS kills apps over).
+                task_vm_info_data_t vm{}; mach_msg_type_number_t vmCount = TASK_VM_INFO_COUNT;
+                const double footMb = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vmCount) == KERN_SUCCESS
+                    ? vm.phys_footprint / 1048576.0 : -1.0;
+                const std::string dbg = _sys->debugState();
+                char mem[64]; snprintf(mem, sizeof mem, " | memory %.0f MB", footMb);
+                std::string full = std::string(status) + "\nstate: " + dbg + mem;
+                CrashLogSetStatus(full.c_str());
+                std::string line = "[status] " + std::string(status) + "\n[status] state: " + dbg + mem + "\n";
+                CrashLogAppend(line.c_str());
                 if (++sessionTick % 2 == 0) CrashLogWriteSession();
             }
 

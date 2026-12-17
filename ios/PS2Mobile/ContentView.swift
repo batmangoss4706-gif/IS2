@@ -61,6 +61,10 @@ struct ContentView: View {
             Button { UIPasteboard.general.string = model.reportText } label: {
                 Label("Copy log", systemImage: "doc.on.doc")
             }
+            // The whole session log file (everything since the app started), ready to send.
+            ShareLink(item: model.sessionLogURL) {
+                Label("Share log", systemImage: "square.and.arrow.up")
+            }
             Button { showControls.toggle() } label: {
                 Label("Touch", systemImage: showControls ? "hand.tap.fill" : "hand.tap")
             }

@@ -25,6 +25,11 @@ char gStatus[2][kStatusLen];           // double buffer: the handler reads the o
 std::atomic<int> gStatusIdx{0};
 std::atomic<int> gInHandler{0};
 struct sigaction gOld[32];
+int gSessionFd = -1;                   // written with write(2), so nothing sits in a buffer at a crash
+char gSessionPath[1200];
+std::atomic<uint64_t> gSessionBytes{0};
+constexpr uint64_t kSessionCap = 96ull << 20;   // stop growing past ~96 MB
+pthread_mutex_t gSessionLock = PTHREAD_MUTEX_INITIALIZER;
 const int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
 
 void put(int fd, const char *s) { if (s) { ssize_t r = write(fd, s, strlen(s)); (void)r; } }
@@ -95,6 +100,7 @@ void onSignal(int sig, siginfo_t *info, void *uap) {
             writeTail(fd);
             close(fd);
         }
+        if (gSessionFd >= 0) { put(gSessionFd, "\n*** CRASH: "); put(gSessionFd, sigName(sig)); put(gSessionFd, " (see CrashLogs) ***\n"); }
     }
     // Hand the signal back so iOS still records its own report and the app ends normally.
     sigaction(sig, &gOld[sig], nullptr);
@@ -144,9 +150,54 @@ void CrashLogInstall(void) {
         sigaction(s, &sa, &gOld[s]);
     }
     NSSetUncaughtExceptionHandler(&onException);
+
+    NSString *logs = [docs stringByAppendingPathComponent:@"Logs"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:logs withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableArray<NSString *> *sessions = [NSMutableArray array];
+    for (NSString *n in [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:logs error:nil] sortedArrayUsingSelector:@selector(compare:)])
+        if ([n hasPrefix:@"session-"]) [sessions addObject:n];
+    while (sessions.count > 5) {          // with this run's file: the newest 6
+        [[NSFileManager defaultManager] removeItemAtPath:[logs stringByAppendingPathComponent:sessions.firstObject] error:nil];
+        [sessions removeObjectAtIndex:0];
+    }
+    char ts[32]; stamp(ts, time(nullptr));
+    snprintf(gSessionPath, sizeof gSessionPath, "%s/session-%s.txt", logs.fileSystemRepresentation, ts);
+    gSessionFd = open(gSessionPath, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    char head[512];
+    snprintf(head, sizeof head, "PS2 Mobile session log\nstarted (UTC): %s\nbuild: %s (%s)\niOS: %s\n\n", ts,
+             [info[@"CFBundleShortVersionString"] UTF8String] ?: "?", [info[@"CFBundleVersion"] UTF8String] ?: "?",
+             NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
+    CrashLogAppend(head);
+    // App events worth seeing next to the emulator's lines.
+    NSDictionary<NSString *, NSString *> *events = @{
+        @"UIApplicationDidReceiveMemoryWarningNotification": @"[app] iOS memory warning\n",
+        @"UIApplicationDidEnterBackgroundNotification": @"[app] went to the background\n",
+        @"UIApplicationWillEnterForegroundNotification": @"[app] back in the foreground\n",
+        @"UIApplicationWillTerminateNotification": @"[app] closing\n",
+    };
+    for (NSString *name in events) {
+        NSString *text = events[name];
+        [[NSNotificationCenter defaultCenter] addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note;
+            CrashLogAppend(text.UTF8String);
+            CrashLogWriteSession();
+        }];
+    }
     strlcpy(gStatus[0], "(the emulator hasn't started)", kStatusLen);
     CrashLogNote("app started");
 }
+
+void CrashLogAppend(const char *text) {
+    if (gSessionFd < 0 || !text) return;
+    const size_t n = strlen(text);
+    if (gSessionBytes.load() > kSessionCap) return;
+    pthread_mutex_lock(&gSessionLock);
+    if (gSessionBytes.fetch_add(n) + n > kSessionCap) put(gSessionFd, "\n[log] session log is full: later lines are not kept\n");
+    else { ssize_t r = write(gSessionFd, text, n); (void)r; }
+    pthread_mutex_unlock(&gSessionLock);
+}
+
+const char *CrashLogSessionPath(void) { return gSessionPath; }
 
 void CrashLogNote(const char *line) {
     if (!line) return;

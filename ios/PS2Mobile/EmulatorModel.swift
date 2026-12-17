@@ -175,6 +175,9 @@ final class EmulatorModel: ObservableObject {
         discURL = nil
     }
 
+    /// This run's full session log (Documents/Logs), for the Share button.
+    var sessionLogURL: URL { URL(fileURLWithPath: String(cString: CrashLogSessionPath())) }
+
     /// Everything useful for a bug report, as plain text.
     var reportText: String {
         ([status] + logLines).joined(separator: "\n")

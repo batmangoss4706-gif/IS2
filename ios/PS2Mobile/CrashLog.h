@@ -16,6 +16,12 @@ void CrashLogSetStatus(const char *status);
 // memory kills, which leave no crash signal). Cheap enough to call every few seconds.
 void CrashLogWriteSession(void);
 
+// The full log of this run: every emulator log line plus a status line each
+// second, in Documents/Logs/session-<time>.txt (the newest 6 runs are kept).
+void CrashLogAppend(const char *text);
+// Path of this run's session log, for the in-app Share button.
+const char *CrashLogSessionPath(void);
+
 #ifdef __cplusplus
 }
 #endif
