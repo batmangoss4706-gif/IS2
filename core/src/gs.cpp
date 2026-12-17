@@ -128,6 +128,9 @@ GS::~GS() {
 }
 
 void GS::reset() {
+    // The render thread and its helpers may still be drawing queued batches with
+    // cached textures: let them finish before anything is wiped or freed.
+    waitIdle(kSyncOther);
     std::fill(vram.begin(), vram.end(), 0);
     inPacket_ = false;
     nloop_ = nreg_ = regIndex_ = flg_ = 0;
@@ -1871,6 +1874,7 @@ void GS::saveState(std::string& o) const {
 }
 
 bool GS::loadState(const char*& p, const char* end) {
+    waitIdle(kSyncOther);                                // nothing may be drawing while state is replaced
     const size_t vb = vram.size() * 4;
     if (static_cast<size_t>(end - p) < vb) return false;
     std::memcpy(vram.data(), p, vb); p += vb;
