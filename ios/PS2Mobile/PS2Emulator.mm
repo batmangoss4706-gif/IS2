@@ -1,4 +1,5 @@
 #import "PS2Emulator.h"
+#import "CrashLog.h"
 #import <AVFoundation/AVFoundation.h>
 #include "ps2core/system.h"
 #include <algorithm>
@@ -95,6 +96,7 @@ struct AudioRing {
         self.eeBlocks = NO;
         __weak PS2Emulator *weakSelf = self;
         _sys->onLog = [weakSelf](const std::string &s) {
+            CrashLogNote(s.c_str());
             NSString *text = ToNSString(s);
             dispatch_async(dispatch_get_main_queue(), ^{
                 PS2Emulator *strongSelf = weakSelf;
@@ -216,6 +218,7 @@ struct AudioRing {
     uint64_t shownFrames = _sys->framesPresented();
     uint64_t statFrames = shownFrames, statVblanks = _sys->vblankCount();
     auto statHost = _sys->hostTimes();
+    unsigned sessionTick = 0;
     double busy = 0;                                   // seconds spent emulating (not sleeping) since the last report
 
     while (!_stopFlag) {
@@ -285,6 +288,15 @@ struct AudioRing {
                 _pEe = std::max(0.0, 100 * eeOnly / secs);
                 statHost = ht;
                 busy = 0;
+                // What the crash and session logs report (Documents/CrashLogs).
+                char status[2048];
+                snprintf(status, sizeof status,
+                         "game %s | vblank %llu | frames %llu | %.1f fps | speed %.0f%% | EE pc %08x | GPU %s | EE blocks %s | EE %.0f%% VU1 %.0f%% GS %.0f%% IOP %.0f%%\n%s",
+                         _sys->bootInfo().gameId.c_str(), (unsigned long long)vbl, (unsigned long long)frames, _fps.load(), _speed.load(),
+                         _sys->cpu().pc, _sys->gpuOn() ? "on" : "off", _sys->eeBlocks() ? "on" : "off",
+                         _pEe.load(), _pVu.load(), _pGs.load(), _pIop.load(), _sys->dmaSummary().c_str());
+                CrashLogSetStatus(status);
+                if (++sessionTick % 2 == 0) CrashLogWriteSession();
             }
 
             // Keep to real time: pace on the program's own frames if it presents them,
