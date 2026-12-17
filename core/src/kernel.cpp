@@ -272,7 +272,11 @@ bool System::ioRead(uint32_t addr, uint64_t& v) {
     case 0x1000F230: v = sifSmflg_; return true;
     case 0x1000F000: v = intcStat_; return true;       // INTC_STAT
     case 0x1000F010: v = intcMask_; return true;       // INTC_MASK
-    case 0x12001000: vuSync(kVsCsr); v = gsCsr_ | (0x1Bull << 16) | (0x55ull << 24); return true;  // GS_CSR (+ FIFO empty, revision/id)
+    case 0x12001000:                                     // GS_CSR (+ FIFO empty, revision/id)
+        // With the one-frame slack, a read takes the events the VU1/GS threads have posted
+        // so far instead of draining them: a game polling for FINISH sees it when it happens.
+        if (vuLag_ && vuThreadOn_) { ++vuSyncs[kVsCsr]; applyVuEvents(); } else vuSync(kVsCsr);
+        v = gsCsr_ | (0x1Bull << 16) | (0x55ull << 24); return true;  // GS_CSR (+ FIFO empty, revision/id)
     case 0x12001010: v = gsImr_; return true;          // GS_IMR
     default: return false;
     }
@@ -350,7 +354,7 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
         intcMask_ ^= static_cast<uint32_t>(v) & 0x7FFF;
         deliverPendingIntc();
         return true;
-    case 0x12001000: gsCsr_ &= ~(v & 0x1F); return true;                     // write 1 to clear events
+    case 0x12001000: if (vuLag_ && vuThreadOn_) applyVuEvents(); gsCsr_ &= ~(v & 0x1F); return true;                     // write 1 to clear events
     case 0x12001010: gsImr_ = v; return true;
     default: return false;
     }
