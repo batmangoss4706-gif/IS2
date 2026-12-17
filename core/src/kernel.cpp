@@ -310,12 +310,12 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
         return true;
     }
     if (int ch = dmaChannelFor(addr); ch >= 0) return dmaWrite(ch, addr & 0xF0, static_cast<uint32_t>(v));
-    if ((addr & 0xFFFFFF00u) == 0x10002000) { ipu_.write(addr, v); ipuSync(); return true; }   // IPU registers
+    if ((addr & 0xFFFFFF00u) == 0x10002000) { ipuDumpCmd(addr, v); ipu_.write(addr, v); ipuSync(); return true; }   // IPU registers
     if (addr >= 0x10007010 && addr < 0x10007020) {                          // IPU input FIFO
         const uint32_t off = (addr & 0xF) >> 2;
         ipuInBuf_[off] = static_cast<uint32_t>(v);
         if (off < 3) ipuInBuf_[off + 1] = static_cast<uint32_t>(v >> 32);
-        if (off >= 2) { ipu_.inputQword(reinterpret_cast<const uint8_t*>(ipuInBuf_)); ipuSync(); }
+        if (off >= 2) { ipuDumpQword(reinterpret_cast<const uint8_t*>(ipuInBuf_)); ipu_.inputQword(reinterpret_cast<const uint8_t*>(ipuInBuf_)); ipuSync(); }
         return true;
     }
     if (addr >= 0x10004000 && addr < 0x10007000) {                          // VIF0 / VIF1 / GIF FIFO

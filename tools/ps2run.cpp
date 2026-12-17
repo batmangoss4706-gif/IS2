@@ -356,6 +356,11 @@ int main(int argc, char** argv) {
     };
     uint64_t nextShot = shotEvery;
     uint64_t movieLog = 0;
+    for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--dump-ipu") {   // --dump-ipu FILE[:FROM_FRAME]
+        std::string a = argv[i + 1]; uint64_t from = 0;
+        if (auto c = a.rfind(':'); c != std::string::npos && c > 1) { from = std::strtoull(a.c_str() + c + 1, nullptr, 10); a.resize(c); }
+        sys.dumpIpuInput(a, from);
+    }
     for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--movie-log") movieLog = std::strtoull(argv[i + 1], nullptr, 10);
     while (sys.vblankCount() < frames && !sys.halted()) {
         if (!presses.empty()) {

@@ -231,6 +231,8 @@ bool System::ipuPull(uint8_t* qw) {
         if (c.qwc) {
             const uint8_t* p = dmaPointer(c.madr, 16);
             if (p) std::memcpy(qw, p, 16); else std::memset(qw, 0, 16);
+            if (!p && ipuDumpLog_) std::fprintf(ipuDumpLog_, "null-read madr=%08x fed=%llu\n", c.madr, (unsigned long long)ipuFed_);
+            ipuDumpQword(qw);
             c.madr += 16; --c.qwc;
             ++dmaStats_.qwords[4];
             return true;
@@ -253,6 +255,22 @@ bool System::ipuPull(uint8_t* qw) {
         if (((tag >> 31) & 1) && ((c.chcr >> 7) & 1)) ipuChainEnded_ = true;         // IRQ + TIE
     }
     return false;
+}
+
+void System::dumpIpuInput(const std::string& path, uint64_t fromVblank) {
+    ipuDumpFrom_ = fromVblank;
+    ipuDump_ = std::fopen(path.c_str(), "wb");
+    ipuDumpLog_ = std::fopen((path + ".log").c_str(), "w");
+}
+
+void System::ipuDumpCmd(uint32_t addr, uint64_t v) {
+    if (!ipuDumpLog_) return;
+    const uint32_t a = addr & 0xF0;
+    if (a == 0x00 && (v >> 28 & 15) == 0)
+        std::fprintf(ipuDumpLog_, "bclr bp=%u fed=%llu held=%zu oldbp=%u vblank=%llu\n", static_cast<uint32_t>(v & 0x7F), (unsigned long long)ipuFed_,
+                     ipu_.heldQwords(), ipu_.bitPos(), (unsigned long long)vblanks_);
+    else if (a == 0x10 && (v & 0x40000000u))
+        std::fprintf(ipuDumpLog_, "reset fed=%llu held=%zu vblank=%llu\n", (unsigned long long)ipuFed_, ipu_.heldQwords(), (unsigned long long)vblanks_);
 }
 
 // Moves data between the IPU and its two DMA channels and raises completions.

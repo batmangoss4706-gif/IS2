@@ -133,6 +133,9 @@ public:
     uint64_t gpuCpuRuns() const { return gs_.cpuRuns; }
     // One line on drawing: GPU runs, setup/GPU time, and why the GS front end waited for drawing.
     std::string gsTimingSummary() const;
+    // Debugging: every quadword fed to the IPU input goes to `path`, and BCLR/reset
+    // events (with how many quadwords had been fed) to `path`.log.
+    void dumpIpuInput(const std::string& path, uint64_t fromVblank = 0);
     // Records every GS draw during one frame (vblank number `frame`) to `out`.
     void traceGsFrame(uint64_t frame, std::function<void(const std::string&)> out) { gsTraceFrame_ = frame; gs_.traceOut = std::move(out); }
 
@@ -224,6 +227,9 @@ private:
     bool ipuChainEnded_ = false;
     uint32_t ipuInBuf_[4] = {}, ipuOutBuf_[4] = {};
     bool ipuPull(uint8_t* qw);
+    std::FILE* ipuDump_ = nullptr; std::FILE* ipuDumpLog_ = nullptr; uint64_t ipuFed_ = 0, ipuDumpFrom_ = 0;
+    void ipuDumpQword(const uint8_t* q) { if (ipuDump_) { if (vblanks_ >= ipuDumpFrom_) std::fwrite(q, 1, 16, ipuDump_); ++ipuFed_; } }
+    void ipuDumpCmd(uint32_t addr, uint64_t v);
     void ipuSync();
     void ipuDmaStart(int ch);
     void xgkick(uint32_t addr);
