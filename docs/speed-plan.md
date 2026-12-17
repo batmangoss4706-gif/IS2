@@ -169,3 +169,11 @@ EE block engine (core/src/ee.cpp, "Block engine" section; tests/ee_block_unit.cp
 - Menu/customization background videos decode fine. 9000-frame run with the usual presses: no crash; ended on Buy Vehicles (no mission reached by the script).
 - So the phone's intro freeze and mission crash are not reproduced by the core on PC. Suspects: phone build is older than these fixes, app-side pacing/audio, or iOS memory kill. Next: fresh iPhone build (needs the user's OK) and a run to the first mission.
 - In menus the EE thread waits on the VU thread 42% of the time; VU1 is the speed bottleneck there.
+
+## Speed work, 2026-12-17 (before the next iPhone build)
+
+- VU1 interpreter: data addresses wrap with a mask instead of `%` (a division per load/store), and the per-op result struct is no longer zeroed. Replay of rec.gfx: VU1 4.3 s -> 3.5 s, pictures byte-identical.
+- Callgrind: ~213 host instructions per VU1 instruction pair, spread over decode, flag/delay bookkeeping and odd-operand checks; no single hotspot. Next VU1 step: decode each microprogram pair once (cache keyed by pc, checked against the raw words) and cut per-pair pipeline bookkeeping.
+- One-frame slack between the EE and the VU1/GS threads (`PS2_VU_LAG=1`, app button Overlap/Lockstep, default on): vblank waits only for the previous frame's display marker (handled in order on the GS thread); GS_CSR reads take posted events instead of draining. MC3 4760-frame menu run on PC: 103.1 s -> 94.7 s, frames presented 2201 -> 2189, same screenshots.
+- On PC the VU thread is now limited by the software rasterizer (GS thread waits for drawing ~44%); the phone uses Metal, so the phone numbers decide what's next.
+- Phone diagnostics: full session log per run in Documents/Logs (Share log button), crash files in Documents/CrashLogs, disc reads retried and failures logged.
