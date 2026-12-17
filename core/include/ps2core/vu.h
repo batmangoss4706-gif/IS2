@@ -69,7 +69,7 @@ private:
         int reg = -1;            // vf register written (or -1)
         bool toAcc = false;
         uint32_t mask = 0;       // xyzw mask (bit 3 = x ... bit 0 = w)
-        float v[4] = {0, 0, 0, 0};
+        float v[4];              // filled by every op that writes a register or ACC (not zeroed: hot path)
         bool setsFlags = false;
         bool clipWrite = false;
         uint32_t clipValue = 0;
@@ -78,8 +78,9 @@ private:
     void upper(uint32_t op, Pending& out);
     void lower(uint32_t op, uint32_t& nextPc, bool& branched);
     void commit(const Pending& p);
-    float* mem(uint32_t qwordAddr) { return reinterpret_cast<float*>(data_ + (qwordAddr * 16) % dataSize_); }
-    uint32_t* memw(uint32_t qwordAddr) { return reinterpret_cast<uint32_t*>(data_ + (qwordAddr * 16) % dataSize_); }
+    // Data memory sizes are powers of two (4 KB VU0, 16 KB VU1): addresses wrap with a mask.
+    float* mem(uint32_t qwordAddr) { return reinterpret_cast<float*>(data_ + ((qwordAddr * 16) & (dataSize_ - 1))); }
+    uint32_t* memw(uint32_t qwordAddr) { return reinterpret_cast<uint32_t*>(data_ + ((qwordAddr * 16) & (dataSize_ - 1))); }
     void tickDelays();
     // FMAC flag results (MAC, status, clip) become visible 4 cycles after issue;
     // microcode is scheduled around that, so FC*/FM*/FS* must see the older values.

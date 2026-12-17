@@ -340,6 +340,11 @@ public:
     void setEeCycleRate(double cpi) { cpu_.cycleRate8 = static_cast<uint32_t>(std::max(1.0, cpi) * 8 + 0.5); }
     double eeCycleRate() const { return cpu_.cycleRate8 / 8.0; }
     bool vuThreadOn() const { return vuThreadOn_; }
+    // One frame of slack: at vblank the EE waits only for the previous frame's drawing,
+    // so the EE and the VU1/GS threads overlap across frames (the picture shown is the
+    // one finished a frame earlier). Waits on GS_CSR, VU1 memory etc. stay exact.
+    void setVuLag(bool on) { if (on != vuLag_) { vuSync(); dispSent_ = dispDone_.load(); vuLag_ = on; } }
+    bool vuLag() const { return vuLag_; }
     // Let the VU1 thread finish everything queued. Reasons are counted for profiling.
     enum VuSyncReason { kVsOther, kVsVblank, kVsCsr, kVsSiglbl, kVsGifReset, kVsVu1Mem, kVsReset, kVsDmaRead, kVsCount };
     void vuSync(int reason = kVsOther);
@@ -355,6 +360,13 @@ private:
     static void addTime(std::atomic<double>& a, double d) { a.store(a.load(std::memory_order_relaxed) + d, std::memory_order_relaxed); }
     bool vuThreadOn_ = false;
     bool frameSkip_ = false;
+    bool vuLag_ = false;
+    // Display markers: queued at vblank, handled in order on the GS thread.
+    uint64_t dispSent_ = 0;
+    std::atomic<uint64_t> dispDone_{0};
+    std::mutex dispMutex_;
+    std::condition_variable dispCv_;
+    void gsDisplayMarker(const uint64_t* priv);
     std::thread vuThread_;
     std::mutex vqMutex_;
     std::condition_variable vqWake_, vqDone_;

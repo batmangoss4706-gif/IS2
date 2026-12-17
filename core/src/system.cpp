@@ -26,6 +26,7 @@ System::System() : cpu_(bus_) {
     if (const char* c = std::getenv("PS2_EE_CPI")) cpu_.cycleRate8 = static_cast<uint32_t>(std::max(8.0, std::atof(c) * 8));
     if (const char* fs = std::getenv("PS2_FRAMESKIP")) frameSkip_ = fs[0] == '1';
     if (const char* eb = std::getenv("PS2_EE_BLOCKS")) cpu_.blockEngine = eb[0] == '1';
+    if (const char* vl = std::getenv("PS2_VU_LAG")) vuLag_ = vl[0] == '1';
     if (const char* g = std::getenv("PS2_GPU"); g && g[0] == '1') {
         std::string why;
         if (!gs_.setGpu(true, &why)) std::fprintf(stderr, "GPU drawing unavailable: %s\n", why.c_str());
@@ -198,7 +199,26 @@ StopReason System::runFrame() {
             // Otherwise the readout is queued to the VU1 thread and the EE goes on.
             // Games expect the frame drawn before vblank to be finished by then (they pace on it),
             // so the VU1 thread always catches up here.
-            const bool syncVblank = true;
+            const bool lag = vuLag_ && vuThreadOn_ && !gs_.tracing && gsTraceFrame_ == ~0ull && gfxRecPath_.empty();
+            if (lag) {
+                // Queue this vblank's readout behind the drawing; wait only for the previous one.
+                vqPush(3, gsPriv_, 0x80, sizeof gsPriv_);
+                vqPublish();
+                ++dispSent_;
+                if (dispDone_.load(std::memory_order_acquire) + 1 < dispSent_) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    std::unique_lock<std::mutex> lk(dispMutex_);
+                    dispCv_.wait(lk, [&] { return dispDone_.load(std::memory_order_acquire) + 1 >= dispSent_; });
+                    lk.unlock();
+                    const double w = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    addTime(hostWait_, w);
+                    vuSyncWait[kVsVblank] += w;
+                }
+                ++vuSyncs[kVsVblank];
+                applyVuEvents();
+                takeAsyncFrame();
+            }
+            const bool syncVblank = !lag;
             if (syncVblank) vuSync(kVsVblank);
             if (syncVblank && gs_.tracing) {
                 gs_.flushTrace();
@@ -213,7 +233,9 @@ StopReason System::runFrame() {
             if (syncVblank) showGsFrame();
             // Frame skip: alternate drawn/skipped over the frames the game actually draws.
             // The worker threads are idle here, so the GS flag can change safely.
-            if (gs_.primAttempts) {
+            if (lag) {
+                // frame skip is decided on the GS thread at the display marker
+            } else if (gs_.primAttempts) {
                 gs_.skipDraw = frameSkip_ && !gs_.skipDraw;
                 gs_.primAttempts = 0;
             } else if (!frameSkip_) gs_.skipDraw = false;

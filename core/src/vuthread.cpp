@@ -13,7 +13,10 @@
 
 namespace ps2 {
 
-namespace { thread_local bool tOnVuThread = false, tOnGsThread = false; }
+namespace {
+thread_local bool tOnVuThread = false, tOnGsThread = false;
+constexpr int kDisplayMarker = 0x10;                 // gq "path" for a vblank display marker
+}
 
 bool System::onWorkerThread() { return tOnVuThread || tOnGsThread; }
 bool System::onGsThread() { return tOnGsThread; }
@@ -85,7 +88,8 @@ void System::gsThreadLoop() {
         while (p + 5 <= chunk.size()) {
             const int path = chunk[p];
             uint32_t count; std::memcpy(&count, &chunk[p + 1], 4);
-            gifPath(reinterpret_cast<const uint64_t*>(&chunk[p + 5]), count, path);
+            if (path == kDisplayMarker) gsDisplayMarker(reinterpret_cast<const uint64_t*>(&chunk[p + 5]));
+            else gifPath(reinterpret_cast<const uint64_t*>(&chunk[p + 5]), count, path);
             p += 5 + count * 16ull;
         }
         lk.lock();
@@ -152,6 +156,16 @@ void System::vuShowFrame(const uint64_t* priv) {
     gs_.queueDisplay(priv);
 }
 
+// A vblank, in drawing order: everything the game sent before it has reached the GS.
+void System::gsDisplayMarker(const uint64_t* priv) {
+    // Frame skip over the frames the game actually draws (as at vblank without the slack).
+    if (gs_.primAttempts) { gs_.skipDraw = frameSkip_ && !gs_.skipDraw; gs_.primAttempts = 0; }
+    else if (!frameSkip_) gs_.skipDraw = false;
+    vuShowFrame(priv);
+    { std::lock_guard<std::mutex> lk(dispMutex_); dispDone_.fetch_add(1); }
+    dispCv_.notify_all();
+}
+
 void System::takeAsyncFrame() {
     if (!fbNextReady_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(fbMutex_);
@@ -186,7 +200,11 @@ void System::vuThreadLoop() {
             const uint8_t* d = &chunk[p + 5];
             if (kind == 1) { vifData(1, reinterpret_cast<const uint32_t*>(d), count); p += 5 + count * 4ull; }
             else if (kind == 2) { gifPath(reinterpret_cast<const uint64_t*>(d), count, 3); p += 5 + count * 16ull; }
-            else { uint64_t priv[0x80]; std::memcpy(priv, d, sizeof priv); vuShowFrame(priv); p += 5 + sizeof priv; }
+            else {                                       // display marker: handled on the GS thread, in order
+                uint64_t priv[0x80]; std::memcpy(priv, d, sizeof priv);
+                gqPush(kDisplayMarker, priv, sizeof priv / 16);
+                p += 5 + sizeof priv;
+            }
         }
         gqPublish();                                     // hand this chunk's GIF packets on
         lk.lock();
