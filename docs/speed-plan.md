@@ -160,3 +160,12 @@ EE block engine (core/src/ee.cpp, "Block engine" section; tests/ee_block_unit.cp
   new build, e9deffc), read log_blocks.txt ("EE blocks:" lines, "EE interpreter" time),
   compare with 44.8 s interpreter. If still no gain: profile on the PC (per-block
   overhead vs memory ops), then move on to VU1 (stage 2).
+
+## Video check on PC (2026-12-17, build bca6482)
+
+- EE block engine is now off by default (52.8 s vs 44.8 s interpreter on MC3). Turn on with PS2_EE_BLOCKS=1 or the app button.
+- `ps2run --movie-log N` prints EE pc + IPU/DMA state every N frames.
+- Intro, no input, 2400 frames: plays correctly start to end of the run (Rockstar logos, title cards, car footage). No freeze. CSC runs 30/s, so the movie keeps real-time pace in emulated time. Host 42 s for 40 s of game.
+- Menu/customization background videos decode fine. 9000-frame run with the usual presses: no crash; ended on Buy Vehicles (no mission reached by the script).
+- So the phone's intro freeze and mission crash are not reproduced by the core on PC. Suspects: phone build is older than these fixes, app-side pacing/audio, or iOS memory kill. Next: fresh iPhone build (needs the user's OK) and a run to the first mission.
+- In menus the EE thread waits on the VU thread 42% of the time; VU1 is the speed bottleneck there.
