@@ -253,6 +253,10 @@ void IPU::cmdVdec() {
         break; }
     }
     if (data_ == 0) ctrl_ |= 0x4000u; // ECD
+    // The upper half of a VDEC result is what the game sees as the code's length. Games'
+    // MPEG players only need it non-zero (zero makes them skip pictures), and PCSX2,
+    // which plays them, reports 1 for every table: macroblock types here had 0.
+    data_ = (data_ & 0xFFFFu) | 0x10000u;
     try { top_ = peek(32); } catch (NeedData&) { top_ = 0; }
 }
 

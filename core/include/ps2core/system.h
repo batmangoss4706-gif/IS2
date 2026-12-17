@@ -131,6 +131,8 @@ public:
     bool gpuOn() const { return gs_.gpuOn(); }
     uint64_t gpuRuns() const { return gs_.gpuRuns; }
     uint64_t gpuCpuRuns() const { return gs_.cpuRuns; }
+    // One line on drawing: GPU runs, setup/GPU time, and why the GS front end waited for drawing.
+    std::string gsTimingSummary() const;
     // Records every GS draw during one frame (vblank number `frame`) to `out`.
     void traceGsFrame(uint64_t frame, std::function<void(const std::string&)> out) { gsTraceFrame_ = frame; gs_.traceOut = std::move(out); }
 

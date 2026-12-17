@@ -676,6 +676,17 @@ void System::collectGsFrame(bool wait) {
     ++gsFramesShown_;
 }
 
+std::string System::gsTimingSummary() const {
+    static const char* names[8] = {"queue-full/other", "clut", "readback", "upload", "vram-texel", "local-copy", "texture", "display"};
+    char b[160];
+    std::snprintf(b, sizeof b, "gs-timing: gpu runs=%llu cpu runs=%llu prims=%llu setup=%.2fs gpu-wait=%.2fs | waits for drawing:",
+                  (unsigned long long)gs_.gpuRuns, (unsigned long long)gs_.cpuRuns, (unsigned long long)gs_.gpuPrims, gs_.gpuSetupSecs, gs_.gpuWaitSecs);
+    std::string out = b;
+    for (int i = 0; i < 8; ++i)
+        if (gs_.stats.syncs[i]) { std::snprintf(b, sizeof b, " %s %llux %.2fs", names[i], (unsigned long long)gs_.stats.syncs[i], gs_.stats.syncWait[i]); out += b; }
+    return out;
+}
+
 std::string System::dmaSummary() {
     vuSync();
     std::string out = "dma:";

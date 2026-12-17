@@ -1943,6 +1943,7 @@ bool GS::setGpu(bool on, std::string* why) {
 // read straight from VRAM (not in the texture cache) and frame/depth formats other than
 // 32/24/16-bit. Textures are the decoded ones the CPU path samples.
 bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
+    const auto gpuT0 = std::chrono::steady_clock::now();
     gpuStates_.clear(); gpuPrims_.clear(); gpuPals_.clear();
     std::vector<int> stateMap(b.states.size(), -1);
     std::vector<const uint32_t*> palPtrs;
@@ -2067,7 +2068,12 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
     GpuRun run{gpuStates_.data(), static_cast<uint32_t>(gpuStates_.size()), gpuPrims_.data(), static_cast<uint32_t>(gpuPrims_.size()),
                gpuPals_.data(), static_cast<uint32_t>(gpuPals_.size() / 256),
                gpuTexels_.empty() ? gpuPals_.data() : gpuTexels_.data(), static_cast<uint32_t>(gpuTexels_.size()), left, top, right, bottom};
-    return gpu_->draw(run);
+    const auto gpuT1 = std::chrono::steady_clock::now();
+    const bool drawn = gpu_->draw(run);
+    gpuSetupSecs += std::chrono::duration<double>(gpuT1 - gpuT0).count();
+    gpuWaitSecs += std::chrono::duration<double>(std::chrono::steady_clock::now() - gpuT1).count();
+    gpuPrims += to - from;
+    return drawn;
 }
 
 } // namespace ps2

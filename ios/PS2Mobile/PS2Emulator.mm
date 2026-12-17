@@ -320,7 +320,7 @@ struct AudioRing {
                 task_vm_info_data_t vm{}; mach_msg_type_number_t vmCount = TASK_VM_INFO_COUNT;
                 const double footMb = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vmCount) == KERN_SUCCESS
                     ? vm.phys_footprint / 1048576.0 : -1.0;
-                const std::string dbg = _sys->debugState();
+                const std::string dbg = _sys->debugState() + "\n" + _sys->gsTimingSummary();
                 char mem[64]; snprintf(mem, sizeof mem, " | memory %.0f MB", footMb);
                 std::string full = std::string(status) + "\nstate: " + dbg + mem;
                 CrashLogSetStatus(full.c_str());
