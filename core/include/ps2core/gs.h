@@ -118,7 +118,7 @@ public:
     bool gpuOn() const { return useGpu_; }
     uint64_t gpuRuns = 0, cpuRuns = 0;            // runs drawn on each
     // GPU runs: primitives sent, host seconds setting them up, seconds waiting for the GPU.
-    uint64_t gpuPrims = 0;
+    uint64_t gpuPrims = 0, gpuSplits = 0;
     double gpuSetupSecs = 0, gpuWaitSecs = 0;
 
     // Complete drawing state, for graphics recordings (ps2run --record-gfx / --replay).

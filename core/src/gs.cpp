@@ -1950,6 +1950,12 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
     std::vector<const TexEntry*> texPtrs; std::vector<uint32_t> texOffs;
     gpuTexels_.clear();
     int left = 2048, top = 2048, right = 0, bottom = 0;
+    // Each run carries copies of the textures it samples. A run that uses many big
+    // textures (MC3's open world) used to copy gigabytes; past this budget the run is
+    // drawn and the rest goes in another one.
+    static const size_t kTexelBudget = std::getenv("PS2_GPU_TEXELS") ? std::strtoull(std::getenv("PS2_GPU_TEXELS"), nullptr, 10)
+                                                                     : (6u << 20);   // 6M texels (24 MB) per run
+    size_t splitAt = to;
     for (size_t k = from; k < to; ++k) {
         const PrimJob& j = b.jobs[k];
         if (j.type < 3 || j.type > 6) return false;           // lines: CPU
@@ -1977,6 +1983,8 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
             if (st.tex) {
                 auto it = std::find(texPtrs.begin(), texPtrs.end(), st.tex);
                 if (it == texPtrs.end()) {
+                    const size_t n = st.tex->indexed ? st.tex->idx.size() : st.tex->rgba.size();
+                    if (!gpuPrims_.empty() && gpuTexels_.size() + n > kTexelBudget) { splitAt = k; break; }
                     texPtrs.push_back(st.tex); texOffs.push_back(static_cast<uint32_t>(gpuTexels_.size()));
                     if (st.tex->indexed) gpuTexels_.insert(gpuTexels_.end(), st.tex->idx.begin(), st.tex->idx.end());
                     else gpuTexels_.insert(gpuTexels_.end(), st.tex->rgba.begin(), st.tex->rgba.end());
@@ -2063,6 +2071,7 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
         gpuPrims_.push_back(g);
     }
     if (gpuPrims_.empty()) return true;
+    if (splitAt < to) ++gpuSplits;
     gpuPals_.resize(std::max<size_t>(1, palPtrs.size()) * 256);
     for (size_t i = 0; i < palPtrs.size(); ++i) std::memcpy(&gpuPals_[i * 256], palPtrs[i], 256 * 4);
     GpuRun run{gpuStates_.data(), static_cast<uint32_t>(gpuStates_.size()), gpuPrims_.data(), static_cast<uint32_t>(gpuPrims_.size()),
@@ -2072,7 +2081,8 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
     const bool drawn = gpu_->draw(run);
     gpuSetupSecs += std::chrono::duration<double>(gpuT1 - gpuT0).count();
     gpuWaitSecs += std::chrono::duration<double>(std::chrono::steady_clock::now() - gpuT1).count();
-    gpuPrims += to - from;
+    gpuPrims += splitAt - from;
+    if (drawn && splitAt < to) renderJobs(b, splitAt, to);    // the rest: GPU again, or CPU
     return drawn;
 }
 

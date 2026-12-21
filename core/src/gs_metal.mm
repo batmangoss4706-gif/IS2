@@ -67,7 +67,9 @@ public:
         RunInfo info{run.left, run.top, run.right, run.bottom, tilesX, {0, 0, 0}};
         auto put = [&](id<MTLBuffer> __strong& buf, const void* data, size_t bytes) {
             const size_t room = std::max<size_t>(bytes, 16);
-            if (!buf || buf.length < room) buf = [dev_ newBufferWithLength:room * 2 options:MTLResourceStorageModeShared];
+            // Grow with headroom; give back a buffer left huge by one big run.
+            if (!buf || buf.length < room || (buf.length > (32u << 20) && buf.length > room * 8))
+                buf = [dev_ newBufferWithLength:room * 2 options:MTLResourceStorageModeShared];
             if (data && bytes) std::memcpy(buf.contents, data, bytes);
         };
         put(states_, run.states, run.nStates * sizeof(GpuState));
