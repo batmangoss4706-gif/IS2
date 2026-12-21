@@ -130,6 +130,7 @@ void System::dmaStart(int ch) {
         const bool ring = mfifoChannel() >= 0;
         auto copyOut = [&](uint32_t n) {
             dmaStats_.qwords[8] += n;
+            dmaWatch("fromSPR", c.madr, n * 16, c.sadr);
             while (n--) {
                 if (ring) c.madr = ringAddr(c.madr);
                 if (uint8_t* dst = dmaPointer(c.madr, 16)) std::memcpy(dst, bus_.scratch.data() + (c.sadr & 0x3FF0), 16);
@@ -310,6 +311,7 @@ void System::ipuSync() {
         uint32_t w[4];
         while (o.qwc && ipu_.outputQword(w)) {
             if (uint8_t* p = dmaPointer(o.madr, 16)) std::memcpy(p, w, 16);
+            dmaWatch("fromIPU", o.madr, 16, 0);
             o.madr += 16; --o.qwc;
             ++dmaStats_.qwords[3];
         }

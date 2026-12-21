@@ -238,6 +238,16 @@ private:
         ++ipuFed_;
     }
     void ipuDumpCmd(uint32_t addr, uint64_t v);
+    // Debugging: DMA/HLE writes into the bus watch range (--watch-write) are reported too.
+    uint64_t dmaWatchLines_ = 0;
+    void dmaWatch(const char* what, uint32_t addr, uint32_t bytes, uint32_t src) {
+        if (!bus_.watchHi) return;
+        const uint32_t a = addr & 0x01FFFFF0u;
+        if (a + bytes <= bus_.watchLo || a >= bus_.watchHi || ++dmaWatchLines_ > 4000) return;
+        char b[200];
+        std::snprintf(b, sizeof b, "[dma-write f%llu] %s -> %08X (%u bytes) from %08X\n", (unsigned long long)vblanks_, what, addr, bytes, src);
+        emit(b);
+    }
     void ipuSync();
     void ipuDmaStart(int ch);
     void xgkick(uint32_t addr);

@@ -779,7 +779,7 @@ void System::setupIopKernel() {
     iopk_->dmaLogLimit = spuDmaLogLimit;
     iopk_->trace = [this](const std::string& m) { if (rpcTracing()) emit("[rpc f" + std::to_string(vblanks_) + "] " + m + "\n"); };
     iopk_->log = [this](const std::string& s) { emit(s); };
-    iopk_->eeMemory = [this](uint32_t addr, uint32_t n) { return bus_.hostPointer(addr & 0x1FFFFFFF, n); };
+    iopk_->eeMemory = [this](uint32_t addr, uint32_t n) { dmaWatch("IOP access", addr, n, 0); return bus_.hostPointer(addr & 0x1FFFFFFF, n); };
     iopk_->readSectors = [this](uint32_t lsn, uint32_t n, uint8_t* out) { return disc_ && disc_->readSectors(lsn, n, out); };
     iopk_->dualLayer = iso_ && iso_->dualLayer();
     iopk_->layer1Start = iso_ ? iso_->layer1Start() : 0;
@@ -1029,6 +1029,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
                 const uint32_t off = ef.pos + done, lba = ef.lba + off / Disc::kSectorSize, in = off % Disc::kSectorSize;
                 if (!disc_->readSectors(lba, 1, sector.data())) break;
                 const uint32_t n = std::min(size - done, Disc::kSectorSize - in);
+                dmaWatch("file read", ptr + done, n, lba);
                 if (uint8_t* p = bus_.hostPointer(ptr + done, n)) std::memcpy(p, sector.data() + in, n);
                 else for (uint32_t k = 0; k < n; ++k) bus_.write8(ptr + done + k, sector[in + k]);
                 done += n;
@@ -1064,6 +1065,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             for (uint32_t i = 0; ok && i < count; ++i) {
                 if (!disc_->readSectors(lsn + i, 1, sector.data())) { ok = false; break; }
                 const uint32_t at = dest + i * sectorSize;
+                dmaWatch("sceCdRead", at, Disc::kSectorSize, lsn + i);
                 if (uint8_t* p = bus_.hostPointer(at, Disc::kSectorSize)) std::memcpy(p, sector.data(), Disc::kSectorSize);
                 else for (uint32_t k = 0; k < Disc::kSectorSize; ++k) bus_.write8(at + k, sector[k]);
                 for (uint32_t k = Disc::kSectorSize; k < sectorSize; ++k) bus_.write8(at + k, 0);
