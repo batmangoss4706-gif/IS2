@@ -238,6 +238,7 @@ void System::dmaStart(int ch) {
 // ---------------------------------------------------------------- IPU DMA
 
 void System::ipuDmaStart(int ch) {
+    if (ch == 4) ipuRefPending_ = ((dma_[4].chcr >> 2) & 3) == 1 && dma_[4].qwc && ((dma_[4].chcr >> 28) & 7) >= 3 && ((dma_[4].chcr >> 28) & 7) <= 4;
     if (ch == 4 && ipuDumpLog_ && ipuChainEnded_) std::fprintf(ipuDumpLog_, "toIPU restart after a chain end\n");
     if (ch == 4) ipuChainEnded_ = false;
     if (ch == 4 && ipuDumpLog_)
@@ -270,6 +271,8 @@ bool System::ipuPull(uint8_t* qw) {
             return true;
         }
         if (!chain || ipuChainEnded_) return false;
+        // A ref/refs tag's data is done: only now does TADR move on to the next tag.
+        if (ipuRefPending_) { c.tadr += 16; ipuRefPending_ = false; }
         const uint8_t* tp = dmaPointer(c.tadr, 16);
         if (!tp) { ipuChainEnded_ = true; return false; }
         uint64_t tag; std::memcpy(&tag, tp, 8);
@@ -283,7 +286,8 @@ bool System::ipuPull(uint8_t* qw) {
         case 0: c.madr = addr; ipuChainEnded_ = true; break;                         // refe
         case 1: c.madr = c.tadr + 16; c.tadr = c.madr + qwc * 16; break;              // cnt
         case 2: c.madr = c.tadr + 16; c.tadr = addr; break;                           // next
-        case 3: case 4: c.madr = addr; c.tadr += 16; break;                           // ref / refs
+        case 3: case 4: c.madr = addr; ipuRefPending_ = true; break;                  // ref / refs: TADR stays on the tag while its data goes
+
         default: c.madr = c.tadr + 16; ipuChainEnded_ = true; break;                  // end (call/ret unsupported)
         }
         c.qwc = qwc;
