@@ -30,6 +30,10 @@ uint8_t* System::dmaPointer(uint32_t addr, uint32_t bytes) {
 
 bool System::dmaRead(int ch, uint32_t reg, uint64_t& v) {
     const DmaChannel& c = dma_[ch];
+    if (ch == 4 && ipuDumpLog_ && reg <= 0x30 && vblanks_ >= ipuDumpFrom_)
+        std::fprintf(ipuDumpLog_, "game reads D4 %s (chcr %08x madr %08x qwc %u tadr %08x) fed=%llu held=%zu pc=%08x vblank=%llu\n",
+                     reg == 0 ? "CHCR" : reg == 0x10 ? "MADR" : reg == 0x20 ? "QWC" : "TADR", c.chcr, c.madr, c.qwc, c.tadr,
+                     (unsigned long long)ipuFed_, ipu_.heldQwords(), cpu_.currentPc(), (unsigned long long)vblanks_);
     switch (reg) {
     case 0x00: v = c.chcr; return true;
     case 0x10: v = c.madr; return true;
