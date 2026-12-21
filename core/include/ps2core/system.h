@@ -131,6 +131,7 @@ public:
     bool gpuOn() const { return gs_.gpuOn(); }
     uint64_t gpuRuns() const { return gs_.gpuRuns; }
     uint64_t gpuCpuRuns() const { return gs_.cpuRuns; }
+    uint64_t gpuWaits() const { return gs_.gpuFinishes; }
     // One line on drawing: GPU runs, setup/GPU time, and why the GS front end waited for drawing.
     std::string gsTimingSummary() const;
     // Debugging: every quadword fed to the IPU input goes to `path`, and BCLR/reset

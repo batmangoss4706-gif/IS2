@@ -86,7 +86,7 @@ public:
     struct Stats {
         uint64_t packets = 0, prims = 0, pixels = 0, uploads = 0, uploadQwords = 0;
         uint64_t primsByType[8] = {};
-        uint64_t texHits = 0, texBuilds = 0, texelsDecoded = 0, texReuses = 0, texPatches = 0;
+        uint64_t texHits = 0, texBuilds = 0, texelsDecoded = 0, texReuses = 0, texPatches = 0, texVram = 0;
         // Times the emulator thread had to wait for drawing, by reason, and seconds waited.
         uint64_t syncs[8] = {};
         double syncWait[8] = {};
@@ -118,7 +118,7 @@ public:
     bool gpuOn() const { return useGpu_; }
     uint64_t gpuRuns = 0, cpuRuns = 0;            // runs drawn on each
     // GPU runs: primitives sent, host seconds setting them up, seconds waiting for the GPU.
-    uint64_t gpuPrims = 0, gpuSplits = 0;
+    uint64_t gpuPrims = 0, gpuSplits = 0, gpuFinishes = 0;
     double gpuSetupSecs = 0, gpuWaitSecs = 0;
 
     // Complete drawing state, for graphics recordings (ps2run --record-gfx / --replay).
@@ -242,13 +242,15 @@ private:
     };
     std::unordered_map<uint64_t, std::unique_ptr<TexEntry>> texCache_;
     uint32_t pageGen_[512] = {};
+    bool pageDrawn_[512] = {};                    // last change to the page was drawing (not an upload)
     uint64_t texUse_ = 0;
     size_t texCacheBytes_ = 0;
     const TexEntry* tex_ = nullptr;               // texture of the current primitive, if cached
     uint32_t pal_[256] = {};                      // its palette, already converted to 32-bit
     uint64_t palKey_ = ~0ull;
     uint32_t clutVersion_ = 0;
-    void markPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, bool drawn = true);   // [x0,x1) x [y0,y1)
+    void markPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, bool drawn = true, bool byUpload = false);   // [x0,x1) x [y0,y1)
+    void protectPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1);   // read by queued drawing: not to be overwritten yet
     bool rectDirty(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) const;   // drawn by queued prims?
     std::vector<std::unique_ptr<TexEntry>> retired_;
     // Decoded textures kept by content: games re-upload the same textures every frame
@@ -256,6 +258,8 @@ private:
     // pages hold exactly what they held when it was decoded is reused, not decoded again.
     std::unordered_map<uint64_t, std::unique_ptr<TexEntry>> texStore_;   // key mixed with content
     size_t texStoreBytes_ = 0;
+    std::unordered_map<uint64_t, uint32_t> rtCount_;   // textures rebuilt because drawn into
+    bool rtOff_ = std::getenv("PS2_NO_VRAM_TEX") != nullptr;
     uint64_t pageHash_[512] = {}; uint32_t pageHashGen_[512] = {}; bool pageHashOk_[512] = {};
     uint64_t contentOf(const std::vector<uint16_t>& pages);
     void storeTexture(uint64_t key, std::unique_ptr<TexEntry> e);   // replaced textures queued primitives may still use
@@ -350,9 +354,13 @@ private:
     void renderLoop();
     uint64_t renderBatch(const Batch& b);
     uint64_t renderJobs(const Batch& b, size_t from, size_t to);
+    size_t vramTexHazard(const Batch& b, size_t from, size_t to) const;
     std::unique_ptr<GpuRenderer> gpu_;
     bool useGpu_ = false;
     std::vector<GpuState> gpuStates_; std::vector<GpuPrim> gpuPrims_; std::vector<uint32_t> gpuPals_, gpuTexels_;
+    void gpuFinish() const;                          // wait for queued GPU runs
+    bool gpuQueued_ = false;                         // GPU runs queued and not waited for
+    uint64_t gpuBusy_[8] = {};                       // pages those runs may still draw into
     bool drawOnGpu(const Batch& b, size_t from, size_t to);
     uint64_t renderBatchGpu(const Batch& b);
     void submit();                                // hand the queue to the render thread

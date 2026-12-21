@@ -5,6 +5,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cstring>
 #include <vector>
 
@@ -21,6 +23,10 @@ struct RunInfo { int32_t left, top, right, bottom; uint32_t tilesX; uint32_t pad
 
 class MetalRenderer : public GpuRenderer {
 public:
+    ~MetalRenderer() override {
+        finish();                                        // completion handlers point at this
+        while (inFlight_.load() > 0) std::this_thread::yield();
+    }
     bool init(uint32_t* vram, size_t bytes, std::string* why) {
         dev_ = MTLCreateSystemDefaultDevice();
         if (!dev_) { if (why) *why = "no Metal device"; return false; }
@@ -39,9 +45,19 @@ public:
     }
 
     bool draw(const GpuRun& run) override {
-        @autoreleasepool { return drawRun(run); }        // called on the GS render thread, which has no pool
+        const bool ok = submit(run);
+        finish();
+        return ok && !failed_;
     }
-    bool drawRun(const GpuRun& run) {
+    bool submit(const GpuRun& run) override {
+        @autoreleasepool { return submitRun(run); }      // called on the GS render thread, which has no pool
+    }
+    void finish() override {
+        @autoreleasepool {
+            if (last_) { [last_ waitUntilCompleted]; last_ = nil; }
+        }
+    }
+    bool submitRun(const GpuRun& run) {
         if (!run.nPrims) return true;
         const int w = run.right - run.left, h = run.bottom - run.top;
         if (w <= 0 || h <= 0) return true;
@@ -65,37 +81,47 @@ public:
             for (int ty = ty0; ty <= ty1; ++ty) for (int tx = tx0; tx <= tx1; ++tx) list_[fill_[ty * tilesX + tx]++] = i;
         }
         RunInfo info{run.left, run.top, run.right, run.bottom, tilesX, {0, 0, 0}};
-        auto put = [&](id<MTLBuffer> __strong& buf, const void* data, size_t bytes) {
-            const size_t room = std::max<size_t>(bytes, 16);
-            // Grow with headroom; give back a buffer left huge by one big run.
-            if (!buf || buf.length < room || (buf.length > (32u << 20) && buf.length > room * 8))
-                buf = [dev_ newBufferWithLength:room * 2 options:MTLResourceStorageModeShared];
-            if (data && bytes) std::memcpy(buf.contents, data, bytes);
+        // Each queued run gets buffers of its own (the GPU may still read the last ones);
+        // Metal frees them when the run's command buffer is done.
+        auto make = [&](const void* data, size_t bytes) -> id<MTLBuffer> {
+            const size_t len = std::max<size_t>(bytes, 16);
+            if (data && bytes) return [dev_ newBufferWithBytes:data length:len options:MTLResourceStorageModeShared];
+            return [dev_ newBufferWithLength:len options:MTLResourceStorageModeShared];
         };
-        put(states_, run.states, run.nStates * sizeof(GpuState));
-        put(prims_, run.prims, run.nPrims * sizeof(GpuPrim));
-        put(pals_, run.pals, std::max<uint32_t>(1, run.nPals) * 256 * 4);
-        put(tileStart_, counts_.data(), counts_.size() * 4);
-        put(tileList_, list_.data(), list_.size() * 4);
-        put(texels_, run.texels, static_cast<size_t>(run.nTexels) * 4);
+        id<MTLBuffer> states = make(run.states, run.nStates * sizeof(GpuState));
+        id<MTLBuffer> prims = make(run.prims, run.nPrims * sizeof(GpuPrim));
+        id<MTLBuffer> pals = make(run.pals, std::max<uint32_t>(1, run.nPals) * 256 * 4);
+        id<MTLBuffer> tileStart = make(counts_.data(), counts_.size() * 4);
+        id<MTLBuffer> tileList = make(list_.data(), list_.size() * 4);
+        id<MTLBuffer> texels = make(run.texels, static_cast<size_t>(run.nTexels) * 4);
+        if (!states || !prims || !pals || !tileStart || !tileList || !texels) return false;
+        // Keep the amount queued bounded (memory): past a few runs, wait for the oldest.
+        if (inFlight_.load() >= 8 && last_) [last_ waitUntilCompleted];
         id<MTLCommandBuffer> cb = [queue_ commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         [e setComputePipelineState:pipe_];
         [e setBuffer:vram_ offset:0 atIndex:0];
         [e setBuffer:vram_ offset:0 atIndex:1];
         [e setBytes:&info length:sizeof info atIndex:2];
-        [e setBuffer:states_ offset:0 atIndex:3];
-        [e setBuffer:prims_ offset:0 atIndex:4];
-        [e setBuffer:pals_ offset:0 atIndex:5];
-        [e setBuffer:tileStart_ offset:0 atIndex:6];
-        [e setBuffer:tileList_ offset:0 atIndex:7];
-        [e setBuffer:texels_ offset:0 atIndex:8];
+        [e setBuffer:states offset:0 atIndex:3];
+        [e setBuffer:prims offset:0 atIndex:4];
+        [e setBuffer:pals offset:0 atIndex:5];
+        [e setBuffer:tileStart offset:0 atIndex:6];
+        [e setBuffer:tileList offset:0 atIndex:7];
+        [e setBuffer:texels offset:0 atIndex:8];
         [e dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(w), static_cast<NSUInteger>(h), 1)
             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [e endEncoding];
+        inFlight_.fetch_add(1);
+        std::atomic<int>* inFlight = &inFlight_;
+        std::atomic<bool>* failed = &failed_;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status != MTLCommandBufferStatusCompleted) failed->store(true);
+            inFlight->fetch_sub(1);
+        }];
         [cb commit];
-        [cb waitUntilCompleted];
-        return cb.status == MTLCommandBufferStatusCompleted;
+        last_ = cb;                                      // a queue runs its command buffers in order
+        return true;
     }
     const char* name() const override { return name_.c_str(); }
     std::string name_;
@@ -104,7 +130,10 @@ private:
     id<MTLDevice> dev_ = nil;
     id<MTLComputePipelineState> pipe_ = nil;
     id<MTLCommandQueue> queue_ = nil;
-    id<MTLBuffer> vram_ = nil, texels_ = nil, states_ = nil, prims_ = nil, pals_ = nil, tileStart_ = nil, tileList_ = nil;
+    id<MTLBuffer> vram_ = nil;
+    id<MTLCommandBuffer> last_ = nil;                    // the newest queued run
+    std::atomic<int> inFlight_{0};
+    std::atomic<bool> failed_{false};
     std::vector<uint32_t> counts_, fill_, list_;
 };
 

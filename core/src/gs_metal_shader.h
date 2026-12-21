@@ -30,7 +30,7 @@ struct RunInfo { int left, top, right, bottom; uint tilesX; uint pad[3]; };
 
 constant uint kTme = 1u, kFst = 2u, kFge = 4u, kAbe = 8u, kLinear = 16u, kTcc = 32u, kAem = 64u, kPabe = 128u,
               kFba = 256u, kColclamp = 512u, kAte = 1024u, kDate = 2048u, kDatm = 4096u, kZte = 8192u,
-              kZmsk = 16384u, kFb16 = 32768u, kGouraud = 65536u;
+              kZmsk = 16384u, kFb16 = 32768u, kGouraud = 65536u, kTexVram = 131072u;
 constant uint PSMCT32 = 0x00, PSMCT24 = 0x01, PSMCT16 = 0x02, PSMCT16S = 0x0A, PSMT8 = 0x13, PSMT4 = 0x14,
               PSMT8H = 0x1B, PSMT4HL = 0x24, PSMT4HH = 0x2C, PSMZ32 = 0x30, PSMZ24 = 0x31, PSMZ16 = 0x32, PSMZ16S = 0x3A;
 constant uint kVramWords = 1u << 20;
@@ -165,10 +165,20 @@ inline int wrapCoord(int c, uint mode, int size, int mn, int mx) {
     default: return (c & mn) | mx;
     }
 }
-// A texel from the decoded texture (GS::texelFast), indexed formats through the palette.
-inline uint texel(device const uint* texels, device const GpuState& p, device const uint* pal, int u, int v) {
+// A texel from the decoded texture (GS::texelFast), indexed formats through the palette;
+// or, for kTexVram, straight from VRAM (GS::texelVram: textures the game keeps drawing into).
+inline uint texel(device const uint* vram, device const uint* texels, device const GpuState& p, device const uint* pal, int u, int v) {
     u = wrapCoord(u, p.wmS, p.tw, p.minU, p.maxU);
     v = wrapCoord(v, p.wmT, p.th, p.minV, p.maxV);
+    if (p.flags & kTexVram) {
+        const uint ux = uint(u) & 2047u, vy = uint(v) & 2047u;
+        const uint raw = readPixel(vram, p.tpsm, p.tbp, p.tbw, ux, vy);
+        switch (p.tpsm) {
+        case PSMCT32: case PSMZ32: return raw;
+        case PSMCT24: case PSMZ24: return raw | ((((p.flags & kAem) != 0) && raw == 0u) ? 0u : (p.ta0 << 24));
+        default: return expand16(raw, p.texaLo, p.texaHi, true);   // 16-bit (no indexed formats here)
+        }
+    }
     u = min(u, p.tw - 1); v = min(v, p.th - 1);              // a region clamp can reach past the texture
     const uint t = texels[p.texOff + uint(v) * p.texW + uint(u)];
     if (!p.texIndexed) return t;
@@ -176,15 +186,15 @@ inline uint texel(device const uint* texels, device const GpuState& p, device co
     if (p.tpsm == PSMT4 || p.tpsm == PSMT4HL || p.tpsm == PSMT4HH) idx = (p.csa * 16 + idx) & 255u;
     return pal[idx];
 }
-inline uint sampleTex(device const uint* texels, device const GpuState& p, device const uint* pal, float u, float v) {
-    if (!(p.flags & kLinear)) return texel(texels, p, pal, int(floor(u)), int(floor(v)));
+inline uint sampleTex(device const uint* vram, device const uint* texels, device const GpuState& p, device const uint* pal, float u, float v) {
+    if (!(p.flags & kLinear)) return texel(vram, texels, p, pal, int(floor(u)), int(floor(v)));
     u -= 0.5f; v -= 0.5f;
     const int iu = int(floor(u)), iv = int(floor(v));
     const int fu = int((u - float(iu)) * 256.0f), fv = int((v - float(iv)) * 256.0f);
-    const uint4 t00 = uint4(as_type<uchar4>(texel(texels, p, pal, iu, iv)));
-    const uint4 t10 = uint4(as_type<uchar4>(texel(texels, p, pal, iu + 1, iv)));
-    const uint4 t01 = uint4(as_type<uchar4>(texel(texels, p, pal, iu, iv + 1)));
-    const uint4 t11 = uint4(as_type<uchar4>(texel(texels, p, pal, iu + 1, iv + 1)));
+    const uint4 t00 = uint4(as_type<uchar4>(texel(vram, texels, p, pal, iu, iv)));
+    const uint4 t10 = uint4(as_type<uchar4>(texel(vram, texels, p, pal, iu + 1, iv)));
+    const uint4 t01 = uint4(as_type<uchar4>(texel(vram, texels, p, pal, iu, iv + 1)));
+    const uint4 t11 = uint4(as_type<uchar4>(texel(vram, texels, p, pal, iu + 1, iv + 1)));
     const uint wu0 = uint(256 - fu), wu1 = uint(fu), wv0 = uint(256 - fv), wv1 = uint(fv);
     const uint4 A = t00 * wu0 + t10 * wu1, B = t01 * wu0 + t11 * wu1;
     const uint4 c = (A * wv0 + B * wv1 + 32768u) >> 16;
@@ -221,7 +231,7 @@ inline void drawPixel(device uint* vram, device atomic_uint* va, device const Gp
             u = s * iq * p.scaleU;
             v = t * iq * p.scaleV;
         }
-        const uint tx = sampleTex(texels, p, pal, u, v);
+        const uint tx = sampleTex(vram, texels, p, pal, u, v);
         const int tr = int(tx & 255u), tg = int((tx >> 8) & 255u), tb = int((tx >> 16) & 255u), ta = int(tx >> 24);
         const bool tcc = (p.flags & kTcc) != 0;
         switch (p.tfx) {

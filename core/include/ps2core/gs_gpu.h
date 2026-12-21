@@ -40,6 +40,7 @@ enum : uint32_t {
     kGsTcc = 1u << 5, kGsAem = 1u << 6, kGsPabe = 1u << 7, kGsFba = 1u << 8, kGsColclamp = 1u << 9,
     kGsAte = 1u << 10, kGsDate = 1u << 11, kGsDatm = 1u << 12, kGsZte = 1u << 13, kGsZmsk = 1u << 14,
     kGsFb16 = 1u << 15, kGsGouraud = 1u << 16,
+    kGsTexVram = 1u << 17,                        // sample the texture straight from VRAM (no decoded copy)
 };
 
 // One primitive (triangle or sprite), set up on the CPU.
@@ -75,6 +76,12 @@ public:
     // Draws the run into VRAM and waits for it. False if the GPU couldn't (the caller
     // then draws on the CPU).
     virtual bool draw(const GpuRun& run) = 0;
+    // Queues the run and returns without waiting (runs are drawn in the order queued).
+    // The run's data is copied, so the caller may reuse it at once. VRAM may only be
+    // touched again by the CPU after finish(). By default the same as draw().
+    virtual bool submit(const GpuRun& run) { return draw(run); }
+    // Waits until every queued run has been drawn into VRAM.
+    virtual void finish() {}
     virtual const char* name() const = 0;
     // vram must stay valid and page aligned, bytes a multiple of the page size.
     static std::unique_ptr<GpuRenderer> create(uint32_t* vram, size_t bytes, std::string* why);

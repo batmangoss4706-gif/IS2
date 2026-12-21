@@ -4,6 +4,7 @@
 #include "ps2core/gs_gpu.h"
 #include "gs_kernel_emu.h"
 #include <vector>
+#include <cstdlib>
 
 namespace ps2 {
 namespace {
@@ -33,9 +34,33 @@ public:
                 gpuemu::drawRun(vram_, vram_, info, st, pr, run.pals, counts.data(), list.data(), run.texels, gpuemu::uint2{x, y});
         return true;
     }
+    // PS2_GPU_EMU_DEFER=1: queued runs are only drawn at finish(), like a GPU that is
+    // still busy. Any CPU use of VRAM the caller forgets to wait for then shows up as a
+    // difference in the pictures.
+    bool submit(const GpuRun& run) override {
+        static const bool defer = std::getenv("PS2_GPU_EMU_DEFER") != nullptr;
+        if (!defer) return draw(run);
+        Saved sv;
+        sv.states.assign(run.states, run.states + run.nStates); sv.prims.assign(run.prims, run.prims + run.nPrims);
+        sv.pals.assign(run.pals, run.pals + std::max<uint32_t>(1, run.nPals) * 256);
+        sv.texels.assign(run.texels, run.texels + run.nTexels);
+        sv.run = run;
+        queue_.push_back(std::move(sv));
+        return true;
+    }
+    void finish() override {
+        for (Saved& sv : queue_) {
+            GpuRun r = sv.run;
+            r.states = sv.states.data(); r.prims = sv.prims.data(); r.pals = sv.pals.data(); r.texels = sv.texels.data();
+            draw(r);
+        }
+        queue_.clear();
+    }
     const char* name() const override { return "Metal kernel (emulated)"; }
 private:
     uint32_t* vram_;
+    struct Saved { GpuRun run; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels; };
+    std::vector<Saved> queue_;
 };
 std::unique_ptr<GpuRenderer> makeEmu(uint32_t* vram, size_t, std::string*) { return std::make_unique<EmuRenderer>(vram); }
 struct Install { Install() { gpuFactoryOverride = &makeEmu; } } install;
