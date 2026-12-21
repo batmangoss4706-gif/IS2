@@ -196,11 +196,14 @@ void System::dmaStart(int ch) {
 
     // Source chain: follow DMA tags.
     const bool tte = (c.chcr >> 6) & 1, tie = (c.chcr >> 7) & 1;
-    // A chain started with QWC != 0 first sends the remaining data at MADR.
+    // A chain started with QWC != 0 first sends the remaining data at MADR; if that data
+    // belonged to a refe/end tag (still in CHCR), the chain ends there.
     if (c.qwc) {
         if (const uint8_t* p = dmaPointer(c.madr, c.qwc * 16)) dmaDeliver(ch, p, c.qwc);
         c.madr += c.qwc * 16;
         c.qwc = 0;
+        const uint32_t lastId = (c.chcr >> 28) & 7;
+        if (lastId == 0 || lastId == 7 || ((c.chcr >> 31) & 1 && tie)) { dmaFinish(ch); return; }
     }
     for (int guard = 0; guard < 1 << 20; ++guard) {
         const uint8_t* tp = dmaPointer(c.tadr, 16);
@@ -249,7 +252,15 @@ void System::dmaStart(int ch) {
 
 void System::ipuDmaStart(int ch) {
     if (ch == 4 && ipuDumpLog_ && ipuChainEnded_) std::fprintf(ipuDumpLog_, "toIPU restart after a chain end\n");
-    if (ch == 4) ipuChainEnded_ = false;
+    if (ch == 4) {
+        // A chain restarted part-way through a refe/end tag's data (QWC left, the tag in
+        // CHCR) stops once that data is sent instead of reading TADR again. (Reading the
+        // same refe again made Midnight Club 3's logo movie start over forever.)
+        const DmaChannel& c = dma_[4];
+        const uint32_t id = (c.chcr >> 28) & 7;
+        const bool irqStop = ((c.chcr >> 31) & 1) && ((c.chcr >> 7) & 1);
+        ipuChainEnded_ = ((c.chcr >> 2) & 3) == 1 && c.qwc && (id == 0 || id == 7 || irqStop);
+    }
     if (ch == 4 && ipuDumpLog_)
         std::fprintf(ipuDumpLog_, "toIPU start madr=%08x qwc=%u chcr=%08x tadr=%08x fed=%llu held=%zu vblank=%llu\n", dma_[4].madr, dma_[4].qwc,
                      dma_[4].chcr, dma_[4].tadr, (unsigned long long)ipuFed_, ipu_.heldQwords(), (unsigned long long)vblanks_);
