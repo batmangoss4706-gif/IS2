@@ -44,6 +44,10 @@ bool System::dmaRead(int ch, uint32_t reg, uint64_t& v) {
 
 bool System::dmaWrite(int ch, uint32_t reg, uint32_t v) {
     DmaChannel& c = dma_[ch];
+    if (ch == 4 && ipuDumpLog_ && reg <= 0x30)
+        std::fprintf(ipuDumpLog_, "game writes D4 %s=%08x (chcr %08x madr %08x qwc %u tadr %08x) fed=%llu vblank=%llu\n",
+                     reg == 0 ? "CHCR" : reg == 0x10 ? "MADR" : reg == 0x20 ? "QWC" : "TADR", v, c.chcr, c.madr, c.qwc, c.tadr,
+                     (unsigned long long)ipuFed_, (unsigned long long)vblanks_);
     switch (reg) {
     case 0x00: {
         const bool start = (v & 0x100) && !(c.chcr & 0x100);
@@ -231,6 +235,7 @@ void System::dmaStart(int ch) {
 // ---------------------------------------------------------------- IPU DMA
 
 void System::ipuDmaStart(int ch) {
+    if (ch == 4 && ipuDumpLog_ && ipuChainEnded_) std::fprintf(ipuDumpLog_, "toIPU restart after a chain end\n");
     if (ch == 4) ipuChainEnded_ = false;
     if (ch == 4 && ipuDumpLog_)
         std::fprintf(ipuDumpLog_, "toIPU start madr=%08x qwc=%u chcr=%08x tadr=%08x fed=%llu held=%zu vblank=%llu\n", dma_[4].madr, dma_[4].qwc,
@@ -268,6 +273,9 @@ bool System::ipuPull(uint8_t* qw) {
         const uint32_t qwc = tag & 0xFFFF, id = (tag >> 28) & 7;
         const uint32_t addr = static_cast<uint32_t>(tag >> 32) & 0xFFFFFFF0u;
         c.chcr = (c.chcr & 0xFFFF) | (static_cast<uint32_t>(tag) & 0xFFFF0000u);
+        if (ipuDumpLog_)
+            std::fprintf(ipuDumpLog_, "toIPU tag at %08x: %016llx (id %u qwc %u addr %08x) madr was %08x fed=%llu vblank=%llu\n", c.tadr,
+                         (unsigned long long)tag, id, qwc, addr, c.madr, (unsigned long long)ipuFed_, (unsigned long long)vblanks_);
         switch (id) {
         case 0: c.madr = addr; ipuChainEnded_ = true; break;                         // refe
         case 1: c.madr = c.tadr + 16; c.tadr = c.madr + qwc * 16; break;              // cnt
