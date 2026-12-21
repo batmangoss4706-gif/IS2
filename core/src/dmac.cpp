@@ -51,7 +51,10 @@ bool System::dmaWrite(int ch, uint32_t reg, uint32_t v) {
     switch (reg) {
     case 0x00: {
         const bool start = (v & 0x100) && !(c.chcr & 0x100);
-        c.chcr = v;
+        // Bits 16-31 (TAG) hold the last DMAtag the channel read; CPU writes don't change
+        // them. MPEG players read TAG to see how far a paused chain got: clearing it made
+        // Midnight Club 3 think its REFE part was done and skip that video data.
+        c.chcr = (v & 0xFFFFu) | (c.chcr & 0xFFFF0000u);
         if (start) dmaStart(ch);
         return true; }
     case 0x10: c.madr = v; return true;
