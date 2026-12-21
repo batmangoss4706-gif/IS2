@@ -144,7 +144,7 @@ void GS::reset() {
     vcount_ = 0;
     std::memset(clut_, 0, sizeof clut_);
     batch_.clear(); states_.clear(); batchPals_.clear(); batchArea_ = 0; std::memset(batchDirty_, 0, sizeof batchDirty_);
-    texCache_.clear(); texCacheBytes_ = 0; tex_ = nullptr; palKey_ = ~0ull; ++clutVersion_;
+    texCache_.clear(); texCacheBytes_ = 0; texStore_.clear(); texStoreBytes_ = 0; std::fill(std::begin(pageHashOk_), std::end(pageHashOk_), false); tex_ = nullptr; palKey_ = ~0ull; ++clutVersion_;
     for (uint32_t& g : pageGen_) ++g;
     stats = Stats{};
     drewSinceRead = false;
@@ -974,7 +974,7 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
         } else if (d.clut == 2) {
             for (int k = 0; k < 256; ++k) d.pal[k] = d.cpsm == 0 ? clut_[k] : expand16(clut_[k], d.texa, true);
         } else {
-            decodeTexture(*d.e, d.p, d.texa);
+            applyDecode(d);
         }
     }
     return total + renderJobs(b, start, b.jobs.size());
@@ -999,7 +999,7 @@ uint64_t GS::renderBatch(const Batch& b) {
         } else if (d.clut == 2) {
             for (int k = 0; k < 256; ++k) d.pal[k] = d.cpsm == 0 ? clut_[k] : expand16(clut_[k], d.texa, true);
         } else {
-            decodeTexture(*d.e, d.p, d.texa);
+            applyDecode(d);
         }
         start = d.at;
     }
@@ -1301,15 +1301,63 @@ const GS::TexEntry* GS::cachedTexture() {
     if (texaDep) key |= (texa_ & 0x1FFFFull) << 34 | ((texa_ >> 32) & 0xFFull) << 51;
     auto it = texCache_.find(key);
     TexEntry* e = it == texCache_.end() ? nullptr : it->second.get();
+    const TexEntry* prev = nullptr;                          // the version being replaced
+    std::unique_ptr<TexEntry> prevOwned;
+    // Queued primitives may still use the old version: it is kept until the next flush
+    // (pushed after any flush below, so it also outlives this function's own use of it).
+    struct Retire { GS* gs; std::unique_ptr<TexEntry>& p; ~Retire() { if (p) gs->retired_.push_back(std::move(p)); } } retire{this, prevOwned};
     if (e) {
         bool valid = true;
         for (size_t k = 0; k < e->pages.size(); ++k) if (pageGen_[e->pages[k]] != e->gens[k]) { valid = false; break; }
         if (valid) { e->lastUse = ++texUse_; ++stats.texHits; return e; }
-        // Queued primitives may still use the old contents: keep them until the next flush.
-        texCacheBytes_ -= e->rgba.size() * 4 + e->idx.size();
-        retired_.push_back(std::move(it->second));
-        it->second = std::make_unique<TexEntry>();
-        e = it->second.get();
+        auto bytesOf = [](const TexEntry& t) { return t.rgba.size() * 4 + t.idx.size(); };
+        if (e->content && !pagesDirtyInBatch(e->pages)) {
+            // Its pages were written: if they hold what they held when it was decoded (the
+            // same texture uploaded again), or a version decoded earlier, reuse that.
+            const uint64_t h = contentOf(e->pages);
+            if (h == e->content) {
+                for (size_t k = 0; k < e->pages.size(); ++k) e->gens[k] = pageGen_[e->pages[k]];
+                e->lastUse = ++texUse_; ++stats.texHits; ++stats.texReuses; return e;
+            }
+            auto sit = texStore_.find(key ^ (h * 0x9E3779B97F4A7C15ull));
+            std::unique_ptr<TexEntry> found;
+            if (sit != texStore_.end() && sit->second->key == key && sit->second->content == h) {
+                found = std::move(sit->second); texStore_.erase(sit);
+                texStoreBytes_ -= bytesOf(*found);
+            }
+            texCacheBytes_ -= bytesOf(*e);
+            std::unique_ptr<TexEntry> fresh;
+            if (!found) { fresh = std::make_unique<TexEntry>(*e); }   // copy before it moves
+            storeTexture(key, std::move(it->second));        // the old version, for later
+            if (found) {
+                it->second = std::move(found); e = it->second.get();
+                texCacheBytes_ += bytesOf(*e);
+                for (size_t k = 0; k < e->pages.size(); ++k) e->gens[k] = pageGen_[e->pages[k]];
+                e->lastUse = ++texUse_; ++stats.texHits; ++stats.texReuses; return e;
+            }
+            // Not seen before: copy the old version and decode again only the parts of it
+            // whose pages changed (MC3 redraws a small part of a big texture many times a
+            // frame; decoding all of it every time cost most of the GS time in the city).
+            fresh->content = 0;
+            TexEntry* ne = fresh.get();
+            std::vector<int> rects; size_t done = 0;
+            changedRects(p, ne->pages, ne->gens, rects, done);
+            for (size_t r = 0; r + 3 < rects.size(); r += 4) decodeRect(*ne, p, texa_, rects[r], rects[r + 1], rects[r + 2], rects[r + 3]);
+            for (size_t k = 0; k < ne->pages.size(); ++k) ne->gens[k] = pageGen_[ne->pages[k]];
+            ne->content = h;
+            it->second = std::move(fresh); e = ne;
+            texCacheBytes_ += bytesOf(*e);
+            ++stats.texBuilds; ++stats.texPatches; stats.texelsDecoded += done;
+            e->lastUse = ++texUse_;
+            return e;
+        } else {
+            // Queued primitives may still use the old contents: keep them until the next flush.
+            texCacheBytes_ -= bytesOf(*e);
+            prev = e;
+            prevOwned = std::move(it->second);               // goes to retired_ on the way out
+            it->second = std::make_unique<TexEntry>();
+            e = it->second.get();
+        }
     } else {
         if (texCacheBytes_ > (96u << 20)) {                  // drop the least recently used half
             flush(kSyncOther);
@@ -1327,7 +1375,7 @@ const GS::TexEntry* GS::cachedTexture() {
         texCache_[key] = std::move(fresh);
     }
     texCacheBytes_ -= e->rgba.size() * 4 + e->idx.size();
-    e->w = p.tw; e->h = p.th; e->indexed = indexed;
+    e->w = p.tw; e->h = p.th; e->indexed = indexed; e->key = key; e->content = 0;
     e->pages.clear(); e->gens.clear();
     {
         int pw, ph, perBw; pageGeom(psm, pw, ph, perBw);
@@ -1347,7 +1395,17 @@ const GS::TexEntry* GS::cachedTexture() {
             // Decode it on the render thread, right after the primitives queued so far.
             if (indexed) { e->rgba.clear(); e->rgba.shrink_to_fit(); e->idx.assign(n, 0); }
             else { e->idx.clear(); e->idx.shrink_to_fit(); e->rgba.assign(n, 0); }
-            decodes_.push_back({batch_.size(), e, p, texa_});
+            Batch::Decode d{batch_.size(), e, p, texa_};
+            // Usually only a little of it was drawn since the last version: start from that
+            // and decode only the pages that changed (it is kept alive in retired_).
+            if (prev && prev->pages == e->pages && prev->w == e->w && prev->h == e->h && prev->indexed == indexed) {
+                d.src = prev;
+                size_t done = 0;
+                changedRects(p, prev->pages, prev->gens, d.rects, done);
+                stats.texelsDecoded += done; ++stats.texPatches;
+                stats.texelsDecoded -= n;                    // added back below as a full build
+            }
+            decodes_.push_back(std::move(d));
             // Its pages must not be overwritten before then: treat them as drawn.
             for (uint16_t pg : e->pages) batchDirty_[pg >> 6] |= 1ull << (pg & 63);
             texCacheBytes_ += e->rgba.size() * 4 + e->idx.size();
@@ -1357,11 +1415,104 @@ const GS::TexEntry* GS::cachedTexture() {
         }
         flush(kSyncTexture);
     }
-    decodeTexture(*e, p, texa_);
+    size_t decoded = n;
+    if (prev && prev->pages == e->pages && prev->w == e->w && prev->h == e->h && prev->indexed == indexed) {
+        // Start from the version it replaces; decode only the pages that changed since.
+        std::vector<int> rects; decoded = 0;
+        changedRects(p, prev->pages, prev->gens, rects, decoded);
+        if (indexed) { e->rgba.clear(); e->idx = prev->idx; } else { e->idx.clear(); e->rgba = prev->rgba; }
+        for (size_t r = 0; r + 3 < rects.size(); r += 4) decodeRect(*e, p, texa_, rects[r], rects[r + 1], rects[r + 2], rects[r + 3]);
+        ++stats.texPatches;
+    } else {
+        decodeTexture(*e, p, texa_);
+    }
+    e->content = contentOf(e->pages);                       // VRAM is final here
     texCacheBytes_ += e->rgba.size() * 4 + e->idx.size();
-    ++stats.texBuilds; stats.texelsDecoded += n;
+    ++stats.texBuilds; stats.texelsDecoded += decoded;
     e->lastUse = ++texUse_;
     return e;
+}
+
+uint64_t GS::contentOf(const std::vector<uint16_t>& pages) {
+    uint64_t h = 0x243F6A8885A308D3ull;
+    for (uint16_t pg : pages) {
+        if (!pageHashOk_[pg] || pageHashGen_[pg] != pageGen_[pg]) {
+            const uint32_t* w = &vram[static_cast<size_t>(pg) * 2048];
+            uint64_t a = 0x9E3779B97F4A7C15ull, b = 0xC2B2AE3D27D4EB4Full;
+            for (int i = 0; i < 2048; i += 4) {
+                uint64_t x, y; std::memcpy(&x, w + i, 8); std::memcpy(&y, w + i + 2, 8);
+                a = (a ^ x) * 0xFF51AFD7ED558CCDull; a ^= a >> 29;
+                b = (b ^ y) * 0xC4CEB9FE1A85EC53ull; b ^= b >> 31;
+            }
+            pageHash_[pg] = a ^ (b * 0x94D049BB133111EBull) ^ pg;
+            pageHashGen_[pg] = pageGen_[pg]; pageHashOk_[pg] = true;
+        }
+        h = (h ^ pageHash_[pg]) * 0x100000001B3ull; h ^= h >> 32;
+    }
+    return h ? h : 1;
+}
+
+void GS::storeTexture(uint64_t key, std::unique_ptr<TexEntry> e) {
+    if (!e) return;
+    if (!e->content) { retired_.push_back(std::move(e)); return; }
+    const size_t bytes = e->rgba.size() * 4 + e->idx.size();
+    const uint64_t k = key ^ (e->content * 0x9E3779B97F4A7C15ull);
+    auto it = texStore_.find(k);
+    if (it != texStore_.end()) {                              // same version kept already
+        texStoreBytes_ -= it->second->rgba.size() * 4 + it->second->idx.size();
+        retired_.push_back(std::move(it->second));
+        texStore_.erase(it);
+    }
+    texStoreBytes_ += bytes;
+    texStore_[k] = std::move(e);
+    if (texStoreBytes_ > (64u << 20)) {                       // drop the least recently used half
+        std::vector<std::pair<uint64_t, uint64_t>> uses;
+        for (auto& kv : texStore_) uses.emplace_back(kv.second->lastUse, kv.first);
+        std::sort(uses.begin(), uses.end());
+        for (size_t i = 0; i < uses.size() / 2; ++i) {
+            auto f = texStore_.find(uses[i].second);
+            texStoreBytes_ -= f->second->rgba.size() * 4 + f->second->idx.size();
+            retired_.push_back(std::move(f->second));         // queued primitives may still use it
+            texStore_.erase(f);
+        }
+    }
+}
+
+// Rectangles of a texture (one per texture page) whose VRAM pages changed since `gens`.
+void GS::changedRects(const PixSetup& p, const std::vector<uint16_t>& pages, const std::vector<uint32_t>& gens,
+                      std::vector<int>& rects, size_t& texels) const {
+    int pw, ph, perBw; pageGeom(p.tpsm, pw, ph, perBw);
+    const int bwPages = std::max<int>(1, static_cast<int>(p.tbw) * perBw / 2);
+    const int base = static_cast<int>(p.tbp / 32);
+    const int extra = (p.tbp & 31) ? 1 : 0;
+    auto changed = [&](int pg) {
+        for (size_t k = 0; k < pages.size(); ++k) if (pages[k] == pg) return pageGen_[pg] != gens[k];
+        return true;
+    };
+    for (int ty = 0; ty * ph < p.th; ++ty)
+        for (int tx = 0; tx * pw < p.tw; ++tx) {
+            const int vp = (base + ty * bwPages + tx) & 511;
+            if (!changed(vp) && !(extra && changed((vp + 1) & 511))) continue;
+            const int u0 = tx * pw, v0 = ty * ph, u1 = std::min(p.tw, u0 + pw), v1 = std::min(p.th, v0 + ph);
+            rects.insert(rects.end(), {u0, v0, u1, v1});
+            texels += static_cast<size_t>(u1 - u0) * (v1 - v0);
+        }
+}
+
+void GS::applyDecode(const Batch::Decode& d) const {
+    if (!d.src) { decodeTexture(*d.e, d.p, d.texa); return; }
+    if (d.e->indexed) d.e->idx = d.src->idx; else d.e->rgba = d.src->rgba;
+    for (size_t r = 0; r + 3 < d.rects.size(); r += 4) decodeRect(*d.e, d.p, d.texa, d.rects[r], d.rects[r + 1], d.rects[r + 2], d.rects[r + 3]);
+}
+
+void GS::decodeRect(TexEntry& e, const PixSetup& p, uint64_t texa, int u0, int v0, int u1, int v1) const {
+    if (e.indexed) {
+        for (int v = v0; v < v1; ++v)
+            for (int u = u0; u < u1; ++u) e.idx[static_cast<size_t>(v) * p.tw + u] = static_cast<uint8_t>(readPixel(p.tpsm, p.tbp, p.tbw, u & 2047, v & 2047));
+    } else {
+        for (int v = v0; v < v1; ++v)
+            for (int u = u0; u < u1; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, u, v);
+    }
 }
 
 void GS::decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa) const {
@@ -1891,7 +2042,7 @@ bool GS::loadState(const char*& p, const char* end) {
         getRaw(p, end, clut_) && getRaw(p, end, curPath_) && getRaw(p, end, curPrim_) && getRaw(p, end, ctxIndex) && getRaw(p, end, ps_);
     cur_ = ctxIndex >= 0 && ctxIndex < 2 ? &ctx_[ctxIndex] : nullptr;
     batch_.clear(); states_.clear(); batchPals_.clear(); batchArea_ = 0; std::memset(batchDirty_, 0, sizeof batchDirty_);
-    texCache_.clear(); texCacheBytes_ = 0; tex_ = nullptr; palKey_ = ~0ull; ++clutVersion_;
+    texCache_.clear(); texCacheBytes_ = 0; texStore_.clear(); texStoreBytes_ = 0; std::fill(std::begin(pageHashOk_), std::end(pageHashOk_), false); tex_ = nullptr; palKey_ = ~0ull; ++clutVersion_;
     if (ok && cur_ && ps_.tme) tex_ = cachedTexture();
     return ok;
 }

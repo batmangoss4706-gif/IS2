@@ -158,9 +158,24 @@ void System::vuShowFrame(const uint64_t* priv) {
 
 // A vblank, in drawing order: everything the game sent before it has reached the GS.
 void System::gsDisplayMarker(const uint64_t* priv) {
-    // Frame skip over the frames the game actually draws (as at vblank without the slack).
-    if (gs_.primAttempts) { gs_.skipDraw = frameSkip_ && !gs_.skipDraw; gs_.primAttempts = 0; }
-    else if (!frameSkip_) gs_.skipDraw = false;
+    // Frame skip, one whole game frame at a time. A game frame spans every vblank between
+    // two display flips (MC3 draws one over two vblanks), so the choice is only made at a
+    // flip; toggling at every vblank skipped half of each frame, which made cars flicker.
+    // While a skipped frame is the one on screen, the display isn't read (it would show a
+    // stale picture); the last good picture stays up instead.
+    const uint32_t fbp = static_cast<uint32_t>(priv[7] & 0x1FF);   // DISPFB1.FBP
+    const bool flip = fbp != skipFbp_;
+    skipFbp_ = fbp;
+    if (!frameSkip_) { gs_.skipDraw = false; skipFrontStale_ = false; skipSince_ = 0; }
+    else if (flip) {
+        skipFrontStale_ = gs_.skipDraw;                // the buffer now shown wasn't drawn
+        gs_.skipDraw = !gs_.skipDraw && gs_.primAttempts != 0;
+        skipSince_ = 0;
+    } else if (gs_.skipDraw && ++skipSince_ > 4) {
+        gs_.skipDraw = false; skipFrontStale_ = false; // no flips (single-buffered screen): stop
+    }
+    gs_.primAttempts = 0;
+    if (skipFrontStale_) gs_.drewSinceRead = false;
     vuShowFrame(priv);
     { std::lock_guard<std::mutex> lk(dispMutex_); dispDone_.fetch_add(1); }
     dispCv_.notify_all();

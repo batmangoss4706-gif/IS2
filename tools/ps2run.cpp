@@ -156,8 +156,8 @@ int main(int argc, char** argv) {
                     frames / secs, ht.gs, ht.vu1, secs - ht.gs - ht.vu1);
         std::printf("%s\n", sys.dmaSummary().c_str());
         if (sys.gpuOn()) std::printf("GPU: %llu runs on the GPU, %llu on the CPU\n", (unsigned long long)sys.gpuRuns(), (unsigned long long)sys.gpuCpuRuns());
-        std::printf("texture cache: %llu hits, %llu builds, %llu texels decoded\n", (unsigned long long)sys.gsStats().texHits,
-                    (unsigned long long)sys.gsStats().texBuilds, (unsigned long long)sys.gsStats().texelsDecoded);
+        std::printf("texture cache: %llu hits (%llu reused by content), %llu builds (%llu patched), %llu texels decoded\n", (unsigned long long)sys.gsStats().texHits, (unsigned long long)sys.gsStats().texReuses, (unsigned long long)sys.gsStats().texBuilds, (unsigned long long)sys.gsStats().texPatches, 
+                    (unsigned long long)sys.gsStats().texelsDecoded);
         {
             static const char* names[8] = {"queue-full/other", "clut", "readback", "upload", "vram-texel", "local-copy", "texture", "display"};
             std::printf("waits for drawing:");

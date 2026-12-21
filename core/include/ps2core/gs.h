@@ -86,7 +86,7 @@ public:
     struct Stats {
         uint64_t packets = 0, prims = 0, pixels = 0, uploads = 0, uploadQwords = 0;
         uint64_t primsByType[8] = {};
-        uint64_t texHits = 0, texBuilds = 0, texelsDecoded = 0;
+        uint64_t texHits = 0, texBuilds = 0, texelsDecoded = 0, texReuses = 0, texPatches = 0;
         // Times the emulator thread had to wait for drawing, by reason, and seconds waited.
         uint64_t syncs[8] = {};
         double syncWait[8] = {};
@@ -237,6 +237,8 @@ private:
         std::vector<uint16_t> pages;
         std::vector<uint32_t> gens;
         uint64_t lastUse = 0;
+        uint64_t content = 0;                     // hash of the source pages when decoded (0: unknown)
+        uint64_t key = 0;
     };
     std::unordered_map<uint64_t, std::unique_ptr<TexEntry>> texCache_;
     uint32_t pageGen_[512] = {};
@@ -248,13 +250,23 @@ private:
     uint32_t clutVersion_ = 0;
     void markPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, bool drawn = true);   // [x0,x1) x [y0,y1)
     bool rectDirty(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) const;   // drawn by queued prims?
-    std::vector<std::unique_ptr<TexEntry>> retired_;   // replaced textures queued primitives may still use
+    std::vector<std::unique_ptr<TexEntry>> retired_;
+    // Decoded textures kept by content: games re-upload the same textures every frame
+    // (MC3 streams hundreds per frame through a small area of VRAM), so a texture whose
+    // pages hold exactly what they held when it was decoded is reused, not decoded again.
+    std::unordered_map<uint64_t, std::unique_ptr<TexEntry>> texStore_;   // key mixed with content
+    size_t texStoreBytes_ = 0;
+    uint64_t pageHash_[512] = {}; uint32_t pageHashGen_[512] = {}; bool pageHashOk_[512] = {};
+    uint64_t contentOf(const std::vector<uint16_t>& pages);
+    void storeTexture(uint64_t key, std::unique_ptr<TexEntry> e);   // replaced textures queued primitives may still use
     void markDrawn(int x0, int y0, int x1, int y1);
     const TexEntry* cachedTexture();
     uint32_t texelVram(const PixSetup& p, int u, int v) const { return texelVram(p, texa_, u, v); }
     uint32_t texelVram(const PixSetup& p, uint64_t texa, int u, int v) const;
     // Fills a cache entry from VRAM (texels, or palette indices for 4/8-bit textures).
     void decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa) const;
+    void changedRects(const PixSetup& p, const std::vector<uint16_t>& pages, const std::vector<uint32_t>& gens, std::vector<int>& rects, size_t& texels) const;
+    void decodeRect(TexEntry& e, const PixSetup& p, uint64_t texa, int u0, int v0, int u1, int v1) const;
 
     // Primitives are queued and drawn in batches: the screen is cut into 8-row bands
     // and each band runs every queued primitive in order, so bands can be drawn on
@@ -305,10 +317,13 @@ private:
             int clut = 0;                      // or: 1 = CLUT load (tex0, texclut), 2 = palette conversion into pal
             uint64_t tex0 = 0, texclut = 0; uint32_t* pal = nullptr; uint32_t cpsm = 0;
             bool display = false;              // or: read the displayed picture out (registers in words)
+            const TexEntry* src = nullptr;     // texture decode: start from this older version and
+            std::vector<int> rects;            // decode only these rectangles (u0 v0 u1 v1 ...)
         };
         int clutOps = 0;
         std::vector<Decode> decodes;
     };
+    void applyDecode(const Batch::Decode& d) const;
     std::vector<Batch::Decode> decodes_;           // for the batch being queued
     std::vector<uint32_t> dispBuf_; uint32_t dispW_ = 0, dispH_ = 0; bool dispOk_ = false, dispPending_ = false;
     std::atomic<bool> dispReady_{false};

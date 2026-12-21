@@ -386,6 +386,8 @@ private:
     static void addTime(std::atomic<double>& a, double d) { a.store(a.load(std::memory_order_relaxed) + d, std::memory_order_relaxed); }
     bool vuThreadOn_ = false;
     bool frameSkip_ = false;
+    uint32_t skipFbp_ = ~0u, skipSince_ = 0;      // frame skip state (GS thread, slack mode)
+    bool skipFrontStale_ = false;
     bool vuLag_ = false;
     // Display markers: queued at vblank, handled in order on the GS thread.
     uint64_t dispSent_ = 0;

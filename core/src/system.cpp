@@ -236,7 +236,7 @@ StopReason System::runFrame() {
             if (lag) {
                 // frame skip is decided on the GS thread at the display marker
             } else if (gs_.primAttempts) {
-                gs_.skipDraw = frameSkip_ && !gs_.skipDraw;
+                gs_.skipDraw = false;          // frame skip needs whole game frames: slack mode only
                 gs_.primAttempts = 0;
             } else if (!frameSkip_) gs_.skipDraw = false;
             else {
