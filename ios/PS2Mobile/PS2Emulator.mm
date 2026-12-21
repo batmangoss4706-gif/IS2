@@ -4,6 +4,7 @@
 #include <mach/mach.h>
 #import <AVFoundation/AVFoundation.h>
 #include "ps2core/system.h"
+#include "ps2core/audio_ring.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -19,51 +20,8 @@ static NSString *ToNSString(const std::string &s) {
     return str ?: @"";
 }
 
-// Sound from the emulated SPU2 (48 kHz stereo) goes through this single-producer /
-// single-consumer ring: the emulator thread writes, the audio render callback reads.
-struct AudioRing {
-    static constexpr size_t kSize = 48000 * 2 * 2;   // ~2 s of interleaved stereo
-    std::vector<int16_t> data = std::vector<int16_t>(kSize);
-    std::atomic<size_t> readPos{0}, writePos{0};
-    void push(const std::vector<int16_t> &in) {
-        size_t w = writePos.load(std::memory_order_relaxed);
-        const size_t r = readPos.load(std::memory_order_acquire);
-        for (int16_t s : in) {
-            if (w - r >= kSize) break;               // full: drop the rest
-            data[w % kSize] = s;
-            ++w;
-        }
-        writePos.store(w, std::memory_order_release);
-    }
-    // Fills `frames` stereo frames. When the emulator runs below full speed the ring
-    // drains; rather than alternating sound and silence (a harsh flicker), playback slows
-    // down in proportion to how much is buffered, and fades out gently if it runs dry.
-    double frac = 0.0;           // fractional read position between two stereo frames
-    float lastL = 0, lastR = 0;  // for a short fade instead of a click on underrun
-    void pull(float *left, float *right, size_t frames) {
-        size_t r = readPos.load(std::memory_order_relaxed);
-        const size_t w = writePos.load(std::memory_order_acquire);
-        const double target = 48000 * 2 * 0.10;           // aim to keep ~100 ms queued
-        double avail = static_cast<double>(w - r);
-        double rate = avail >= target ? (avail > 4 * target ? 1.03 : 1.0)   // too far behind: catch up gently
-                                      : std::max(0.35, avail / target);
-        for (size_t i = 0; i < frames; ++i) {
-            if (w - r >= 4) {
-                const float l0 = data[r % kSize] / 32768.0f, r0 = data[(r + 1) % kSize] / 32768.0f;
-                const float l1 = data[(r + 2) % kSize] / 32768.0f, r1 = data[(r + 3) % kSize] / 32768.0f;
-                const float t = static_cast<float>(frac);
-                lastL = left[i] = l0 + (l1 - l0) * t;
-                lastR = right[i] = r0 + (r1 - r0) * t;
-                frac += rate;
-                while (frac >= 1.0 && w - r >= 4) { frac -= 1.0; r += 2; }
-            } else {
-                lastL *= 0.995f; lastR *= 0.995f;            // ~5 ms fade to silence
-                left[i] = lastL; right[i] = lastR;
-            }
-        }
-        readPos.store(r, std::memory_order_release);
-    }
-};
+// Sound ring buffer with smooth playback-rate control: see ps2core/audio_ring.h.
+using ps2::AudioRing;
 
 @implementation PS2Emulator {
     std::unique_ptr<ps2::System> _sys;
