@@ -177,3 +177,24 @@ EE block engine (core/src/ee.cpp, "Block engine" section; tests/ee_block_unit.cp
 - One-frame slack between the EE and the VU1/GS threads (`PS2_VU_LAG=1`, app button Overlap/Lockstep, default on): vblank waits only for the previous frame's display marker (handled in order on the GS thread); GS_CSR reads take posted events instead of draining. MC3 4760-frame menu run on PC: 103.1 s -> 94.7 s, frames presented 2201 -> 2189, same screenshots.
 - On PC the VU thread is now limited by the software rasterizer (GS thread waits for drawing ~44%); the phone uses Metal, so the phone numbers decide what's next.
 - Phone diagnostics: full session log per run in Documents/Logs (Share log button), crash files in Documents/CrashLogs, disc reads retried and failures logged.
+
+## Video fix, audio, city (2026-12-21)
+
+- Movie freeze/blocks fixed (DMA: CHCR writes to a running channel only change STR; a chain
+  restarted mid REFE/END ends after that data). Intro plays to frame 4500 on PC; phone confirmed.
+- Phone audio: WSOLA time stretch (ps2core/audio_ring.h) keeps the pitch when the game runs
+  slow. Frame skip now skips whole game frames (MC3 has one display buffer, so it skips nothing).
+- City (first race, PC script open-world2.bat): ~30k prims, 5.5 M pixels, ~4 M VU1 pairs
+  per game frame. PC runs it at ~25% speed. Recording: city.gfx on the user's PC (not in git).
+- Texture cache: textures reused by content hash; a redrawn texture is copied and only its
+  changed pages decoded; textures drawn into again and again (MC3 redraws a 512x256 16-bit
+  one in ~40 strips per frame) are sampled straight from VRAM (CPU and GPU). City replay:
+  27.4 k -> 8.5 k builds, 759 M -> 142 M texels decoded, GS 19.5 s -> 15.4 s. Same pictures.
+- GPU path: runs are queued without waiting; the CPU waits only before touching VRAM the
+  GPU is still drawing (decodes, uploads, CLUT, display, CPU draws) and when the render
+  thread runs out of batches. Each run's textures are capped at 6 M texels (was unbounded:
+  the phone hit 2.6 GB). Checked on PC with the Metal kernel run on the CPU and runs
+  deferred until the wait (PS2_GPU_EMU_DEFER=1, tools/gpu_emu): same pictures. Not yet
+  built or run on a real Metal device.
+- VU1 callgrind (garage): ~97 host instructions per pair, spread evenly (decode, flag ring,
+  odd-operand checks, branch bookkeeping). Next: pre-decoded microprograms.

@@ -90,7 +90,7 @@ __attribute__((always_inline)) inline void VU::tickDelays() {
         }
     }
     if (f.clip) clip = f.clipValue;
-    f = FlagSlot{};
+    f.used = f.mac = f.clip = f.raw = false;          // the other fields are written before they are read
     --pendingFlags_;
 }
 
@@ -492,6 +492,7 @@ uint64_t VU::run(uint32_t start, uint64_t maxInstr) {
     bool ending = false;          // E bit seen: run one more pair, then stop
     uint32_t delayedTarget = 0;
     bool branchPending = false;
+    const bool trace = static_cast<bool>(traceOut);
     while (count < maxInstr) {
         uint32_t lo, hi;
         std::memcpy(&lo, code_ + pc_, 4);
@@ -502,7 +503,7 @@ uint64_t VU::run(uint32_t start, uint64_t maxInstr) {
 
         if (viBackupAge_ > 0) --viBackupAge_;
         float vfBefore[32][4]; uint16_t viBefore[16];
-        if (traceOut) { std::memcpy(vfBefore, vf, sizeof vf); std::memcpy(viBefore, vi, sizeof vi); }
+        if (__builtin_expect(trace, 0)) { std::memcpy(vfBefore, vf, sizeof vf); std::memcpy(viBefore, vi, sizeof vi); }
         // NOPs are common (latency filler): skip them outright.
         const bool upperNop = (hi & 0x7FFu) == 0x2FFu;
         Pending up;
@@ -517,7 +518,7 @@ uint64_t VU::run(uint32_t start, uint64_t maxInstr) {
         if (!upperNop) commit(up);
         tickDelays();
         ++count;
-        if (traceOut) {
+        if (__builtin_expect(trace, 0)) {
             char line[1200];
             int n = std::snprintf(line, sizeof line, "  %04X: %08X %08X", pc_, hi, lo);
             for (int r = 1; r < 32; ++r)
