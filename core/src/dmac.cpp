@@ -231,6 +231,9 @@ void System::dmaStart(int ch) {
 
 void System::ipuDmaStart(int ch) {
     if (ch == 4) ipuChainEnded_ = false;
+    if (ch == 4 && ipuDumpLog_)
+        std::fprintf(ipuDumpLog_, "toIPU start madr=%08x qwc=%u chcr=%08x tadr=%08x fed=%llu held=%zu vblank=%llu\n", dma_[4].madr, dma_[4].qwc,
+                     dma_[4].chcr, dma_[4].tadr, (unsigned long long)ipuFed_, ipu_.heldQwords(), (unsigned long long)vblanks_);
     if (rpcTracing()) {
         const DmaChannel& c = dma_[ch];
         char b[200];

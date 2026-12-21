@@ -246,7 +246,13 @@ bool System::ioRead(uint32_t addr, uint64_t& v) {
         return true;
     }
     if (int ch = dmaChannelFor(addr); ch >= 0) return dmaRead(ch, addr & 0xF0, v);
-    if ((addr & 0xFFFFFF00u) == 0x10002000) { v = ipu_.read(addr & ~7u); if (addr & 4) v >>= 32; return true; }   // IPU registers
+    if ((addr & 0xFFFFFF00u) == 0x10002000) {                                              // IPU registers
+        v = ipu_.read(addr & ~7u); if (addr & 4) v >>= 32;
+        if (ipuDumpLog_ && (addr & 0xF0) == 0x20)
+            std::fprintf(ipuDumpLog_, "read BP=%08llx fed=%llu held=%zu d4 madr=%08x qwc=%u chcr=%08x vblank=%llu\n", (unsigned long long)v,
+                         (unsigned long long)ipuFed_, ipu_.heldQwords(), dma_[4].madr, dma_[4].qwc, dma_[4].chcr, (unsigned long long)vblanks_);
+        return true;
+    }
     if (addr == 0x10007000 || addr == 0x10007008) {                                   // IPU output FIFO
         if (addr == 0x10007000) { if (!ipu_.outputQword(ipuOutBuf_)) std::memset(ipuOutBuf_, 0, 16); ipuSync(); }
         v = addr == 0x10007000 ? (ipuOutBuf_[0] | (static_cast<uint64_t>(ipuOutBuf_[1]) << 32))

@@ -228,7 +228,15 @@ private:
     uint32_t ipuInBuf_[4] = {}, ipuOutBuf_[4] = {};
     bool ipuPull(uint8_t* qw);
     std::FILE* ipuDump_ = nullptr; std::FILE* ipuDumpLog_ = nullptr; uint64_t ipuFed_ = 0, ipuDumpFrom_ = 0;
-    void ipuDumpQword(const uint8_t* q) { if (ipuDump_) { if (vblanks_ >= ipuDumpFrom_) std::fwrite(q, 1, 16, ipuDump_); ++ipuFed_; } }
+    bool ipuDumpStarted_ = false;
+    void ipuDumpQword(const uint8_t* q) {
+        if (!ipuDump_) return;
+        if (vblanks_ >= ipuDumpFrom_) {
+            if (!ipuDumpStarted_) { ipuDumpStarted_ = true; std::fprintf(ipuDumpLog_, "dump starts fed=%llu\n", (unsigned long long)ipuFed_); }
+            std::fwrite(q, 1, 16, ipuDump_);
+        }
+        ++ipuFed_;
+    }
     void ipuDumpCmd(uint32_t addr, uint64_t v);
     void ipuSync();
     void ipuDmaStart(int ch);
