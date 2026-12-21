@@ -126,16 +126,36 @@ void System::dmaStart(int ch) {
     const uint32_t mode = (c.chcr >> 2) & 3;
     const bool toDevice = (c.chcr & 1) || ch == 9 || ch == 0;    // VIF0 only goes to the VIF (its DIR bit is ignored)
 
-    if (ch == 8) {                                                 // scratchpad -> RAM (normal mode)
+    if (ch == 8) {                                                 // scratchpad -> RAM
         const bool ring = mfifoChannel() >= 0;
-        uint32_t n = c.qwc;
-        while (n--) {
-            if (ring) c.madr = ringAddr(c.madr);
-            if (uint8_t* dst = dmaPointer(c.madr, 16)) std::memcpy(dst, bus_.scratch.data() + (c.sadr & 0x3FF0), 16);
-            c.madr += 16; c.sadr = (c.sadr + 16) & 0x3FF0;
+        auto copyOut = [&](uint32_t n) {
+            dmaStats_.qwords[8] += n;
+            while (n--) {
+                if (ring) c.madr = ringAddr(c.madr);
+                if (uint8_t* dst = dmaPointer(c.madr, 16)) std::memcpy(dst, bus_.scratch.data() + (c.sadr & 0x3FF0), 16);
+                c.madr += 16; c.sadr = (c.sadr + 16) & 0x3FF0;
+            }
+        };
+        copyOut(c.qwc);
+        c.qwc = 0;
+        if (mode == 1) {
+            // Destination chain: tags in the scratchpad say where the data after them goes.
+            // CNTS (0) also moves the stall address, CNT (1) doesn't, END (7) stops.
+            ++dmaStats_.fromSprChains;
+            const bool tie = (c.chcr >> 7) & 1;
+            for (int guard = 0; guard < 4096; ++guard) {
+                uint64_t tag; std::memcpy(&tag, bus_.scratch.data() + (c.sadr & 0x3FF0), 8);
+                c.sadr = (c.sadr + 16) & 0x3FF0;
+                const uint32_t qwc = tag & 0xFFFF, id = (tag >> 28) & 7;
+                const bool irq = (tag >> 31) & 1;
+                c.chcr = (c.chcr & 0xFFFF) | (static_cast<uint32_t>(tag) & 0xFFFF0000u);
+                c.madr = static_cast<uint32_t>(tag >> 32) & 0x7FFFFFF0u;
+                copyOut(qwc);
+                if (id == 0 && ((dmaCtrl_ >> 4) & 3) == 2) dmaStadr_ = c.madr;
+                if (id == 7 || (irq && tie)) break;
+            }
         }
         if (ring) c.madr = ringAddr(c.madr);
-        c.qwc = 0;
         if (((dmaCtrl_ >> 4) & 3) == 2) dmaStadr_ = c.madr;      // stall address follows the source
         dmaFinish(ch);
         if (ring) {
@@ -715,6 +735,10 @@ std::string System::dmaSummary() {
         out += buf;
         if (rs.failed) { std::snprintf(buf, sizeof buf, " last=lsn %u errno %d", rs.lastFailedLba, rs.lastErrno); out += buf; }
         out += "]";
+    }
+    if (dmaStats_.fromSprChains) {
+        std::snprintf(buf, sizeof buf, " fromSPR-chains=%llu", (unsigned long long)dmaStats_.fromSprChains);
+        out += buf;
     }
     for (int i = 0; i < 10; ++i) {
         if (!dmaStats_.starts[i]) continue;

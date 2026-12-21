@@ -247,7 +247,7 @@ private:
     Vif vif_[2];
     uint32_t fifoBuf_[3][4] = {};          // VIF0/VIF1/GIF FIFO quadword being assembled
     struct DmaStats {
-        uint64_t starts[10] = {}, qwords[10] = {};
+        uint64_t starts[10] = {}, qwords[10] = {}, fromSprChains = 0;
         uint64_t vifCmds[2] = {}, unpacks[2] = {}, mpg[2] = {}, mscal[2] = {};
         bool mscalNoticed[2] = {false, false};
         bool badVif = false;
