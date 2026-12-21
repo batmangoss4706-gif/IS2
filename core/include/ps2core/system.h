@@ -229,7 +229,6 @@ private:
     bool ipuPull(uint8_t* qw);
     std::FILE* ipuDump_ = nullptr; std::FILE* ipuDumpLog_ = nullptr; uint64_t ipuFed_ = 0, ipuDumpFrom_ = 0;
     bool ipuDumpStarted_ = false;
-    bool ipuRefPending_ = false;          // toIPU is sending a ref/refs tag's data (TADR still on that tag)
     void ipuDumpQword(const uint8_t* q) {
         if (!ipuDump_) return;
         if (vblanks_ >= ipuDumpFrom_) {

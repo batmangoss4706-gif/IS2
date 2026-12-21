@@ -54,11 +54,17 @@ bool System::dmaWrite(int ch, uint32_t reg, uint32_t v) {
                      (unsigned long long)ipuFed_, (unsigned long long)vblanks_);
     switch (reg) {
     case 0x00: {
-        const bool start = (v & 0x100) && !(c.chcr & 0x100);
-        // Bits 16-31 (TAG) hold the last DMAtag the channel read; CPU writes don't change
-        // them. MPEG players read TAG to see how far a paused chain got: clearing it made
-        // Midnight Club 3 think its REFE part was done and skip that video data.
-        c.chcr = (v & 0xFFFFu) | (c.chcr & 0xFFFF0000u);
+        // While a channel runs, only STR can be written ("fields other than STR can only be
+        // written to when the DMA is stopped"): writing 0 stops it and keeps the mode, tag
+        // and the rest. Games pause a chain this way, read CHCR back and later restart with
+        // it; turning a paused chain into normal mode made Midnight Club 3's movie player
+        // lose the chain's next tag (skipped video data: blocky pictures, then a freeze).
+        if (c.chcr & 0x100) {
+            if (!(v & 0x100)) c.chcr &= ~0x100u;
+            return true;
+        }
+        const bool start = (v & 0x100) != 0;
+        c.chcr = v;
         if (start) dmaStart(ch);
         return true; }
     case 0x10: c.madr = v; return true;
@@ -242,7 +248,6 @@ void System::dmaStart(int ch) {
 // ---------------------------------------------------------------- IPU DMA
 
 void System::ipuDmaStart(int ch) {
-    if (ch == 4) ipuRefPending_ = ((dma_[4].chcr >> 2) & 3) == 1 && dma_[4].qwc && ((dma_[4].chcr >> 28) & 7) >= 3 && ((dma_[4].chcr >> 28) & 7) <= 4;
     if (ch == 4 && ipuDumpLog_ && ipuChainEnded_) std::fprintf(ipuDumpLog_, "toIPU restart after a chain end\n");
     if (ch == 4) ipuChainEnded_ = false;
     if (ch == 4 && ipuDumpLog_)
@@ -275,8 +280,6 @@ bool System::ipuPull(uint8_t* qw) {
             return true;
         }
         if (!chain || ipuChainEnded_) return false;
-        // A ref/refs tag's data is done: only now does TADR move on to the next tag.
-        if (ipuRefPending_) { c.tadr += 16; ipuRefPending_ = false; }
         const uint8_t* tp = dmaPointer(c.tadr, 16);
         if (!tp) { ipuChainEnded_ = true; return false; }
         uint64_t tag; std::memcpy(&tag, tp, 8);
@@ -290,8 +293,7 @@ bool System::ipuPull(uint8_t* qw) {
         case 0: c.madr = addr; ipuChainEnded_ = true; break;                         // refe
         case 1: c.madr = c.tadr + 16; c.tadr = c.madr + qwc * 16; break;              // cnt
         case 2: c.madr = c.tadr + 16; c.tadr = addr; break;                           // next
-        case 3: case 4: c.madr = addr; ipuRefPending_ = true; break;                  // ref / refs: TADR stays on the tag while its data goes
-
+        case 3: case 4: c.madr = addr; c.tadr += 16; break;                           // ref / refs
         default: c.madr = c.tadr + 16; ipuChainEnded_ = true; break;                  // end (call/ret unsupported)
         }
         c.qwc = qwc;
