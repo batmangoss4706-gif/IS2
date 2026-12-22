@@ -38,6 +38,11 @@ jobs:
           ./build/ps2run tests/bin/gstest.elf --frames 5 --ppm gs.ppm
           python3 tests/check_gs.py gs.ppm
 
+      - name: Compile the GPU shader (the app compiles it on the phone)
+        run: |
+          python3 tools/metal/check_shader.py --extract gs.metal
+          if xcrun -sdk iphoneos -f metal; then xcrun -sdk iphoneos metal -std=ios-metal2.4 -c gs.metal -o gs.air; else echo "no Metal compiler here"; fi
+
       - name: Generate Xcode project
         run: |
           brew install xcodegen

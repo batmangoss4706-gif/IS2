@@ -18,22 +18,19 @@ namespace ps2 {
 // Drawing state, one per DrawState in the run. 4-byte fields only (shared with Metal).
 struct GpuState {
     uint32_t flags;                               // kGs* bits below
-    int32_t scx0, scx1, scy0, scy1;
-    uint32_t tbp, tbw, tpsm, cpsm, csa, tfx;
+    uint32_t mode;                                // atst | afail<<3 | ztst<<5 | tfx<<7 | A<<9 | B<<11 | C<<13 | D<<15 | wmS<<17 | wmT<<19
+    uint32_t target;                              // numbers the frame/depth buffer pair (and formats) within the run
+    uint32_t pal;                                 // index of this state's 256-entry palette
+    uint32_t fbp, fbw, zbp, fbmsk;
+    uint32_t texOff, texW;                        // the decoded texture (CPU texture cache) in GpuRun::texels
     int32_t tw, th;
-    uint32_t wmS, wmT;
     int32_t minU, maxU, minV, maxV;
     float scaleU, scaleV;
-    uint32_t ta0, ta1;
-    uint32_t atst, afail;
-    int32_t aref;
-    uint32_t ztst;
-    uint32_t fbp, fbw, fpsm, fbmsk, zbp, zpsm;
-    uint32_t A, B, C, D;
-    int32_t fix, fogR, fogG, fogB;
-    uint32_t pal;                                 // index of this state's 256-entry palette
+    uint32_t fmt;                                 // fpsm | zpsm<<8 | tpsm<<16 | csa<<24
+    uint32_t misc;                                // aref | fix<<8 | ta0<<16
+    uint32_t fog, tbp, tbw;                       // fog colour; texture in VRAM
     uint32_t texaLo, texaHi;                      // TEXA, for 16-bit texels
-    uint32_t texOff, texW, texIndexed;            // the decoded texture (CPU texture cache) in GpuRun::texels
+    uint32_t pad[3];
 };
 enum : uint32_t {
     kGsTme = 1u << 0, kGsFst = 1u << 1, kGsFge = 1u << 2, kGsAbe = 1u << 3, kGsLinear = 1u << 4,
@@ -41,25 +38,26 @@ enum : uint32_t {
     kGsAte = 1u << 10, kGsDate = 1u << 11, kGsDatm = 1u << 12, kGsZte = 1u << 13, kGsZmsk = 1u << 14,
     kGsFb16 = 1u << 15, kGsGouraud = 1u << 16,
     kGsTexVram = 1u << 17,                        // sample the texture straight from VRAM (no decoded copy)
+    kGsTexSnap = 1u << 18,                        // ... from the copy of the run's snapPages made before it
+    kGsTexIndexed = 1u << 19,                     // decoded texels are palette indices
+    kGsAlias = 1u << 20,                          // frame and depth buffer are the same memory
 };
 
 // One primitive (triangle or sprite), set up on the CPU.
 struct GpuPrim {
+    int32_t x0, y0, x1, y1;                       // pixels [x0,x1) x [y0,y1) it may touch (scissored)
     uint32_t type;                                // 0 triangle, 1 sprite
     uint32_t state;
-    int32_t x0, y0, x1, y1;                       // pixels [x0,x1) x [y0,y1) it may touch
-    // Triangle: edge functions w = dx*(py-ay) - dy*(px-ax), top-left flags in tl.
+    uint32_t tl;                                  // triangle: which edges are top/left
+    uint32_t flatRgba;                            // flat colour (non-gouraud) / sprite colour
+    // Triangle: edge functions w = dx*(py-ay) - dy*(px-ax), as {ax, ay, dx, dy}.
+    // Sprite: {left, top, 1/width, 1/height}, {S or U left, right, T or V top, bottom}, {Q}.
     float e[3][4];
-    uint32_t tl;
-    // Attribute planes: base + ddx*px + ddy*py.
-    float pr[3], pg[3], pb[3], pa[3], ps[3], pt[3], pq[3], pu[3], pv[3], pf[3];
-    // Depth: (zb + zx*px + zy*py) >> 16 in 64-bit fixed point (as hi/lo words).
+    // Depth: (zb + zx*px + zy*py) >> 16 in 64-bit fixed point (as lo/hi words).
     uint32_t zbLo, zbHi, zxLo, zxHi, zyLo, zyHi;
-    uint32_t flatRgba, flatFog;                   // flat colour (non-gouraud) / sprite colour
-    // Sprite: interpolation from the corner vertices.
-    float sLx, sTy, sInvX, sInvY, sLu, sRu, sTv, sDv, sLs, sRs, sTt, sDt, sQ;
-    uint32_t sZ;
-    uint32_t pad[2];
+    uint32_t flatFog, sZ;
+    // Attribute planes: base + ddx*px + ddy*py. ps/pt hold U/V when the state uses those.
+    float pr[3], pg[3], pb[3], pa[3], ps[3], pt[3], pq[3], pf[3];
 };
 
 struct GpuRun {
@@ -68,6 +66,9 @@ struct GpuRun {
     const uint32_t* pals; uint32_t nPals;         // nPals x 256 colours
     const uint32_t* texels; uint32_t nTexels;     // decoded textures (colours, or palette indices)
     int32_t left, top, right, bottom;             // pixels covered by the run
+    // 8 KB VRAM pages the run samples while it also draws over them: copied before the run
+    // starts, and states with kGsTexSnap sample the copy.
+    const uint16_t* snapPages = nullptr; uint32_t nSnap = 0;
 };
 
 class GpuRenderer {
@@ -85,6 +86,8 @@ public:
     // returns false if there was nothing to wait for.
     virtual uint64_t lastSeq() const { return 0; }
     virtual bool finish(uint64_t seq = ~0ull) { (void)seq; return false; }
+    // Seconds the GPU itself has spent drawing (0 where it can't be told).
+    virtual double busySeconds() const { return 0; }
     virtual const char* name() const = 0;
     // vram must stay valid and page aligned, bytes a multiple of the page size.
     static std::unique_ptr<GpuRenderer> create(uint32_t* vram, size_t bytes, std::string* why);

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <deque>
 #include <vector>
 #include <unordered_map>
 #include <memory>
@@ -120,6 +121,7 @@ public:
     // GPU runs: primitives sent, host seconds setting them up, seconds waiting for the GPU.
     uint64_t gpuPrims = 0, gpuSplits = 0, gpuFinishes = 0;
     double gpuSetupSecs = 0, gpuWaitSecs = 0;
+    double gpuBusySeconds() const { return gpu_ ? gpu_->busySeconds() : 0; }
 
     // Complete drawing state, for graphics recordings (ps2run --record-gfx / --replay).
     void saveState(std::string& out) const;
@@ -356,12 +358,18 @@ private:
     uint64_t renderBatch(const Batch& b);
     uint64_t renderJobs(const Batch& b, size_t from, size_t to);
     uint64_t renderRange(const Batch& b, size_t from, size_t to);   // no render-to-texture hazard inside
-    size_t vramTexHazard(const Batch& b, size_t from, size_t to) const;
+    size_t vramTexHazard(const Batch& b, size_t from, size_t to, std::vector<uint16_t>* snap) const;
+    std::vector<uint16_t> gpuSnap_;               // pages the next GPU run samples from a copy
+    uint64_t renderRangeCpu(const Batch& b, size_t from, size_t to);
     std::unique_ptr<GpuRenderer> gpu_;
     bool useGpu_ = false;
     std::vector<GpuState> gpuStates_; std::vector<GpuPrim> gpuPrims_; std::vector<uint32_t> gpuPals_, gpuTexels_;
     void gpuFinish(uint64_t seq = ~0ull) const;                          // wait for queued GPU runs
     bool gpuQueued_ = false;                         // GPU runs queued and not waited for
+    struct Surf { uint32_t psm, bp, bw; int x0, y0, x1, y1; };   // a rectangle of VRAM
+    struct RunSurfs { uint64_t seq; std::vector<Surf> drawn, read; };
+    std::deque<RunSurfs> gpuSurfs_;               // what each queued run draws into / samples
+    static bool surfOverlap(const Surf& small, const Surf& big);
     uint64_t gpuWrSeq_[512] = {}, gpuRdSeq_[512] = {};   // newest queued run drawing into / sampling each page
     bool drawOnGpu(const Batch& b, size_t from, size_t to);
     uint64_t renderBatchGpu(const Batch& b);

@@ -12,14 +12,14 @@
 
 namespace ps2 {
 
-static_assert(sizeof(GpuState) == 47 * 4, "GpuState layout is shared with the shader");
-static_assert(sizeof(GpuPrim) % 4 == 0, "GpuPrim layout is shared with the shader");
+static_assert(sizeof(GpuState) == 28 * 4, "GpuState layout is shared with the shader");
+static_assert(sizeof(GpuPrim) == 52 * 4, "GpuPrim layout is shared with the shader");
 
 namespace {
 
 
 
-struct RunInfo { int32_t left, top, right, bottom; uint32_t tilesX; uint32_t pad[3]; };
+struct RunInfo { int32_t left, top; uint32_t tilesX, tilesY; };
 
 class MetalRenderer : public GpuRenderer {
 public:
@@ -35,6 +35,12 @@ public:
         if (!lib) { if (why) *why = std::string("shader: ") + err.localizedDescription.UTF8String; return false; }
         pipe_ = [dev_ newComputePipelineStateWithFunction:[lib newFunctionWithName:@"drawRun"] error:&err];
         if (!pipe_) { if (why) *why = std::string("pipeline: ") + err.localizedDescription.UTF8String; return false; }
+        copyPipe_ = [dev_ newComputePipelineStateWithFunction:[lib newFunctionWithName:@"copyPages"] error:&err];
+        if (!copyPipe_) { if (why) *why = std::string("pipeline: ") + err.localizedDescription.UTF8String; return false; }
+        // The kernel is written for 8x8 groups; every Apple GPU since the A11 allows them.
+        if (pipe_.maxTotalThreadsPerThreadgroup < 64) { if (why) *why = "threadgroups too small"; return false; }
+        snap_ = [dev_ newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!snap_) { if (why) *why = "no memory for the VRAM copy"; return false; }
         vram_ = [dev_ newBufferWithBytesNoCopy:vram length:bytes options:MTLResourceStorageModeShared deallocator:nil];
         if (!vram_) { if (why) *why = "VRAM can't be shared with the GPU"; return false; }
         queue_ = [dev_ newCommandQueue];
@@ -64,15 +70,17 @@ public:
     }
     bool submitRun(const GpuRun& run) {
         if (!run.nPrims) return true;
-        const int w = run.right - run.left, h = run.bottom - run.top;
-        if (w <= 0 || h <= 0) return true;
-        // Bin the primitives into 32x32 tiles, keeping their order.
+        if (run.right <= run.left || run.bottom <= run.top) return true;
+        // Bin the primitives into 32x32 tiles, keeping their order. The grid starts on a
+        // multiple of 8, so an 8x8 threadgroup never shares a VRAM word with another.
+        const int left = run.left & ~7, top = run.top & ~7;
+        const int w = run.right - left, h = run.bottom - top;
         const uint32_t tilesX = static_cast<uint32_t>((w + 31) / 32), tilesY = static_cast<uint32_t>((h + 31) / 32);
         counts_.assign(tilesX * tilesY + 1, 0);
         for (uint32_t i = 0; i < run.nPrims; ++i) {
             const GpuPrim& p = run.prims[i];
-            const int tx0 = std::max(0, (p.x0 - run.left) / 32), tx1 = std::min<int>(tilesX - 1, (p.x1 - 1 - run.left) / 32);
-            const int ty0 = std::max(0, (p.y0 - run.top) / 32), ty1 = std::min<int>(tilesY - 1, (p.y1 - 1 - run.top) / 32);
+            const int tx0 = std::max(0, (p.x0 - left) / 32), tx1 = std::min<int>(tilesX - 1, (p.x1 - 1 - left) / 32);
+            const int ty0 = std::max(0, (p.y0 - top) / 32), ty1 = std::min<int>(tilesY - 1, (p.y1 - 1 - top) / 32);
             for (int ty = ty0; ty <= ty1; ++ty) for (int tx = tx0; tx <= tx1; ++tx) ++counts_[ty * tilesX + tx + 1];
         }
         for (size_t t = 1; t < counts_.size(); ++t) counts_[t] += counts_[t - 1];
@@ -81,11 +89,11 @@ public:
         list_.resize(std::max<uint32_t>(1, total));
         for (uint32_t i = 0; i < run.nPrims; ++i) {
             const GpuPrim& p = run.prims[i];
-            const int tx0 = std::max(0, (p.x0 - run.left) / 32), tx1 = std::min<int>(tilesX - 1, (p.x1 - 1 - run.left) / 32);
-            const int ty0 = std::max(0, (p.y0 - run.top) / 32), ty1 = std::min<int>(tilesY - 1, (p.y1 - 1 - run.top) / 32);
+            const int tx0 = std::max(0, (p.x0 - left) / 32), tx1 = std::min<int>(tilesX - 1, (p.x1 - 1 - left) / 32);
+            const int ty0 = std::max(0, (p.y0 - top) / 32), ty1 = std::min<int>(tilesY - 1, (p.y1 - 1 - top) / 32);
             for (int ty = ty0; ty <= ty1; ++ty) for (int tx = tx0; tx <= tx1; ++tx) list_[fill_[ty * tilesX + tx]++] = i;
         }
-        RunInfo info{run.left, run.top, run.right, run.bottom, tilesX, {0, 0, 0}};
+        RunInfo info{left, top, tilesX, tilesY};
         // The run's data goes into memory chunks owned by the command buffer being filled;
         // they are reused once it is done.
         Slice states, prims, pals, tileStart, tileList, texels;
@@ -99,7 +107,20 @@ public:
             [enc_ setComputePipelineState:pipe_];
             [enc_ setBuffer:vram_ offset:0 atIndex:0];
             [enc_ setBuffer:vram_ offset:0 atIndex:1];
+            [enc_ setBuffer:snap_ offset:0 atIndex:9];
+            [enc_ setThreadgroupMemoryLength:16 atIndex:0];  // one bit for each of 128 primitives
             openFirst_ = seq_ + 1; openRuns_ = 0;
+        }
+        if (run.nSnap) {                                     // copy what the run samples and draws over
+            uint32_t pages[512];
+            const uint32_t n = std::min<uint32_t>(run.nSnap, 512);
+            for (uint32_t k = 0; k < n; ++k) pages[k] = run.snapPages[k];
+            [enc_ setComputePipelineState:copyPipe_];
+            [enc_ setBuffer:snap_ offset:0 atIndex:1];       // buffer 0 is VRAM already
+            [enc_ setBytes:pages length:n * 4 atIndex:2];
+            [enc_ dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(n) * 512, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc_ setComputePipelineState:pipe_];
+            [enc_ setBuffer:vram_ offset:0 atIndex:1];
         }
         [enc_ setBytes:&info length:sizeof info atIndex:2];
         [enc_ setBuffer:states.buf offset:states.off atIndex:3];
@@ -108,8 +129,8 @@ public:
         [enc_ setBuffer:tileStart.buf offset:tileStart.off atIndex:6];
         [enc_ setBuffer:tileList.buf offset:tileList.off atIndex:7];
         [enc_ setBuffer:texels.buf offset:texels.off atIndex:8];
-        [enc_ dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(w), static_cast<NSUInteger>(h), 1)
-            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [enc_ dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((w + 7) / 8), static_cast<NSUInteger>((h + 7) / 8), 1)
+             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         ++seq_; ++openRuns_;
         while (!flights_.empty() && flights_.front().cb.status >= MTLCommandBufferStatusCompleted) retire();
         // Send it when the GPU has nothing to do, or enough has piled up.
@@ -118,14 +139,16 @@ public:
         while (flights_.size() > 6) { [flights_.front().cb waitUntilCompleted]; retire(); }
         return true;
     }
+    double busySeconds() const override { return busy_; }
     const char* name() const override { return name_.c_str(); }
     std::string name_;
 
 private:
     id<MTLDevice> dev_ = nil;
-    id<MTLComputePipelineState> pipe_ = nil;
+    id<MTLComputePipelineState> pipe_ = nil, copyPipe_ = nil;
     id<MTLCommandQueue> queue_ = nil;
-    id<MTLBuffer> vram_ = nil;
+    id<MTLBuffer> vram_ = nil, snap_ = nil;              // snap_: copies of pages a run samples while drawing over them
+    double busy_ = 0;                                    // seconds the GPU spent on finished command buffers
     static constexpr size_t kChunk = 4u << 20;
     struct Slice { id<MTLBuffer> buf = nil; size_t off = 0; };
     struct Flight { id<MTLCommandBuffer> cb = nil; uint64_t first = 0; std::vector<id<MTLBuffer>> chunks; };   // first: its first run
@@ -163,6 +186,7 @@ private:
     void retire() {                                      // the oldest one is done
         Flight& f = flights_.front();
         if (f.cb.status != MTLCommandBufferStatusCompleted) failed_ = true;
+        else busy_ += f.cb.GPUEndTime - f.cb.GPUStartTime;
         for (id<MTLBuffer> c : f.chunks) if (c.length == kChunk && free_.size() < 12) free_.push_back(c);
         flights_.pop_front();
     }

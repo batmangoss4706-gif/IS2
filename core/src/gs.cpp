@@ -907,11 +907,67 @@ uint64_t GS::drawJob(const std::vector<DrawState>& states, const PrimJob& j, int
 // primitives ahead of it are drawn, when it can't change what they draw: it doesn't touch
 // the pages they draw to, doesn't re-decode a texture they use, and they don't read
 // textures straight from VRAM.
+namespace {
+// Block layout of a format: page and block size in pixels, and which block of the page
+// sits at each place.
+struct BlockGeom { int pw, ph, bw, bh; const uint8_t* table; int cols; };
+BlockGeom blockGeom(uint32_t psm) {
+    switch (psm) {
+    case PSMCT16: return {64, 64, 16, 8, &kBlock16[0][0][0], 4};
+    case PSMCT16S: return {64, 64, 16, 8, &kBlock16[1][0][0], 4};
+    case PSMZ16: return {64, 64, 16, 8, &kBlock16[2][0][0], 4};
+    case PSMZ16S: return {64, 64, 16, 8, &kBlock16[3][0][0], 4};
+    case PSMT8: return {128, 64, 16, 16, &kBlock32[0][0], 8};
+    case PSMT4: return {128, 128, 32, 16, &kBlock16[0][0][0], 4};
+    case PSMZ32: case PSMZ24: return {64, 32, 8, 8, &kBlockZ32[0][0], 8};
+    default: return {64, 32, 8, 8, &kBlock32[0][0], 8};
+    }
+}
+}
+// Do two rectangles of VRAM (each in its own format) share a 256-byte block? `small` is
+// walked block by block. Says yes when it can't tell.
+bool GS::surfOverlap(const Surf& small, const Surf& big) {
+    const BlockGeom a = blockGeom(small.psm), g = blockGeom(big.psm);
+    int d0, d1, perBw;
+    pageGeom(small.psm, d0, d1, perBw); const int aw = std::max<int>(1, static_cast<int>(small.bw) * perBw / 2);
+    pageGeom(big.psm, d0, d1, perBw); const int gw = std::max<int>(1, static_cast<int>(big.bw) * perBw / 2);
+    if (big.x1 > gw * g.pw || static_cast<int64_t>((big.y1 + g.ph - 1) / g.ph) * gw > 512) return true;    // wraps onto itself
+    if (static_cast<int64_t>(small.x1 - small.x0) * (small.y1 - small.y0) > 256 * 256 * 4) return true;    // big: not worth it
+    int8_t where[32];                                        // block number in the page -> its place
+    const int rows = g.ph / g.bh;
+    for (int r = 0; r < rows; ++r) for (int c = 0; c < g.cols; ++c) where[g.table[r * g.cols + c]] = static_cast<int8_t>(r * g.cols + c);
+    for (int by = small.y0 / a.bh; by <= (small.y1 - 1) / a.bh; ++by)
+        for (int bx = small.x0 / a.bw; bx <= (small.x1 - 1) / a.bw; ++bx) {
+            const int x = bx * a.bw, y = by * a.bh;
+            const int page = x / a.pw + (y / a.ph) * aw;
+            const uint32_t blk = small.bp + page * 32 + a.table[((y % a.ph) / a.bh) * a.cols + (x % a.pw) / a.bw];
+            const uint32_t off = (blk - big.bp) & 16383;
+            const int pg = static_cast<int>(off >> 5), at = where[off & 31];
+            const int gx = (pg % gw) * g.pw + (at % g.cols) * g.bw, gy = (pg / gw) * g.ph + (at / g.cols) * g.bh;
+            if (gx < big.x1 && gx + g.bw > big.x0 && gy < big.y1 && gy + g.bh > big.y0) return true;
+        }
+    return false;
+}
+
 uint64_t GS::renderBatchGpu(const Batch& b) {
     // Pages the pending primitives draw into, and pages they read textures from.
     uint64_t total = 0, pages[8] = {}, reads[8] = {};
     size_t start = 0, seen = 0;
     std::vector<const void*> used;                           // textures and palettes the pending primitives use
+    // Pages are a quick first test. What shares a page often doesn't share memory (small
+    // palettes sit in the gaps next to pictures), so a hit is checked again against the
+    // rectangles themselves, one per surface.
+    std::vector<Surf> drawn, read;
+    auto note = [](std::vector<Surf>& v, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
+        x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
+        if (x1 <= x0 || y1 <= y0) return;
+        for (size_t k = v.size(); k-- > 0;) {
+            Surf& s = v[k];
+            if (s.bp == bp && s.bw == bw && s.psm == psm) { s.x0 = std::min(s.x0, x0); s.y0 = std::min(s.y0, y0); s.x1 = std::max(s.x1, x1); s.y1 = std::max(s.y1, y1); return; }
+        }
+        v.push_back({psm, bp, bw, x0, y0, x1, y1});
+    };
+    auto hits = [](const Surf& u, const std::vector<Surf>& v) { for (const Surf& s : v) if (surfOverlap(u, s)) return true; return false; };
     auto markRange = [&](uint64_t* m, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
         x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
         if (x1 <= x0 || y1 <= y0) return;
@@ -938,11 +994,13 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
             x0 = std::max(x0, ps.scx0); x1 = std::min(x1, ps.scx1 + 1);
             y0 = std::max(y0, std::max(ps.scy0, j.y0)); y1 = std::min(y1, std::min(ps.scy1 + 1, j.y1));
             markRange(pages, ps.fpsm, ps.fbp, ps.fbw, x0, y0, x1, y1);
-            if (ps.zte) markRange(pages, ps.zpsm, ps.zbp, ps.fbw, x0, y0, x1, y1);
+            note(drawn, ps.fpsm, ps.fbp, ps.fbw, x0, y0, x1, y1);
+            if (ps.zte) { markRange(pages, ps.zpsm, ps.zbp, ps.fbw, x0, y0, x1, y1); note(drawn, ps.zpsm, ps.zbp, ps.fbw, x0, y0, x1, y1); }
             if (ps.tme && !st.tex) {
                 // The texture is read from VRAM when drawn: CPU steps must not change it before.
                 int u0, v0, u1, v1; texRegion(ps, j.type, j.v, u0, v0, u1, v1);
                 markRange(reads, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);
+                note(read, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);
             }
             if (st.tex && (used.empty() || used.back() != st.tex)) used.push_back(st.tex);
             if (st.pal && (used.empty() || used.back() != st.pal)) used.push_back(st.pal);
@@ -957,7 +1015,9 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
                 if ((pages[pg >> 6] >> (pg & 63)) & 1) self->gpuWrSeq_[pg] = seq;
                 if ((reads[pg >> 6] >> (pg & 63)) & 1) self->gpuRdSeq_[pg] = seq;
             }
+            self->gpuSurfs_.push_back({seq, std::move(drawn), std::move(read)});
         }
+        drawn.clear(); read.clear();
         start = seen = to; used.clear(); std::memset(pages, 0, sizeof pages); std::memset(reads, 0, sizeof reads);
     };
     auto inMask = [&](const uint64_t* m, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
@@ -979,6 +1039,25 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
         for (int pg = 0; pg < 512; ++pg) if ((m[pg >> 6] >> (pg & 63)) & 1) r = std::max(r, seqs[pg]);
         return r;
     };
+    // The newest queued run at or before `seq` that really touches the rectangle.
+    auto exact = [&](uint64_t seq, const Surf& u, bool reads2) -> uint64_t {
+        if (!seq) return 0;
+        for (size_t k = gpuSurfs_.size(); k-- > 0;) {
+            const RunSurfs& r = gpuSurfs_[k];
+            if (r.seq <= seq && (hits(u, r.drawn) || (reads2 && hits(u, r.read)))) return r.seq;
+        }
+        return 0;
+    };
+    auto clutSurf = [](uint64_t tex0) {
+        const uint32_t cpsm = bits(tex0, 51, 4);
+        return Surf{static_cast<uint32_t>(cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16), bits(tex0, 37, 14), 1, 0, 0, 16, 16};
+    };
+    auto uploadSurf = [](const Trx& t) {
+        const uint64_t bb = t.bitbltbuf, tp = t.trxpos, tr = t.trxreg;
+        const int dx = static_cast<int>(bits(tp, 32, 11)), dy = static_cast<int>(bits(tp, 48, 11));
+        return Surf{bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, std::min(2048, dx + static_cast<int>(bits(tr, 0, 12))),
+                    std::min(2048, dy + static_cast<int>(bits(tr, 32, 12)))};
+    };
     // The newest queued GPU run whose drawing this CPU step must see (or not overtake); 0: none.
     auto dependsOn = [&](const Batch::Decode& d) -> uint64_t {
         if (!gpuQueued_ || d.clut == 2) return 0;
@@ -986,14 +1065,15 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
         if (d.clut == 1) {
             const uint32_t cpsm = bits(d.tex0, 51, 4);
             if (bits(d.tex0, 55, 1) != 0) return ~0ull;
-            return newest(gpuWrSeq_, cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16, bits(d.tex0, 37, 14), 1, 0, 0, 16, 16);
+            return exact(newest(gpuWrSeq_, cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16, bits(d.tex0, 37, 14), 1, 0, 0, 16, 16),
+                         clutSurf(d.tex0), false);
         }
         if (d.upload) {
             const uint64_t bb = d.trx.bitbltbuf, tp = d.trx.trxpos, tr = d.trx.trxreg;
             const int dx = static_cast<int>(bits(tp, 32, 11)), dy = static_cast<int>(bits(tp, 48, 11));
             const int ex = dx + static_cast<int>(bits(tr, 0, 12)), ey = dy + static_cast<int>(bits(tr, 32, 12));
-            return std::max(newest(gpuWrSeq_, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey),
-                            newest(gpuRdSeq_, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey));
+            return exact(std::max(newest(gpuWrSeq_, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey),
+                                  newest(gpuRdSeq_, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey)), uploadSurf(d.trx), true);
         }
         uint64_t r = 0;
         for (uint16_t pg : d.e->pages) r = std::max(r, gpuWrSeq_[pg]);
@@ -1006,13 +1086,15 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
             if (!conflict && d.clut == 1) {
                 // CLUT load: reads 16x16 (8-bit) or 8x2 (4-bit) colours at CBP.
                 const uint32_t cpsm = bits(d.tex0, 51, 4), csm2 = bits(d.tex0, 55, 1);
-                conflict = csm2 || inMask(pages, cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16, bits(d.tex0, 37, 14), 1, 0, 0, 16, 16);
+                conflict = csm2 || (inMask(pages, cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16, bits(d.tex0, 37, 14), 1, 0, 0, 16, 16) &&
+                                    hits(clutSurf(d.tex0), drawn));
             } else if (!conflict && d.upload) {
                 const uint64_t bb = d.trx.bitbltbuf, tp = d.trx.trxpos, tr = d.trx.trxreg;
                 const int dx = static_cast<int>(bits(tp, 32, 11)), dy = static_cast<int>(bits(tp, 48, 11));
                 const int ex = dx + static_cast<int>(bits(tr, 0, 12)), ey = dy + static_cast<int>(bits(tr, 32, 12));
                 conflict = inMask(pages, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey) ||
                            inMask(reads, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey);
+                if (conflict) { const Surf u = uploadSurf(d.trx); conflict = hits(u, drawn) || hits(u, read); }
             } else if (!conflict && d.clut == 2) {
                 conflict = std::find(used.begin(), used.end(), static_cast<const void*>(d.pal)) != used.end();
             } else if (!conflict) {
@@ -1050,8 +1132,12 @@ void GS::gpuFinish(uint64_t seq) const {
     const bool waited = gpu_->finish(seq);
     self->gpuWaitSecs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (waited) ++self->gpuFinishes;
-    if (seq != ~0ull) return;                                // older runs only: the rest is still queued
+    if (seq != ~0ull) {                                      // older runs only: the rest is still queued
+        while (!gpuSurfs_.empty() && gpuSurfs_.front().seq <= seq) self->gpuSurfs_.pop_front();
+        return;
+    }
     self->gpuQueued_ = false;
+    self->gpuSurfs_.clear();
     std::memset(self->gpuWrSeq_, 0, sizeof gpuWrSeq_); std::memset(self->gpuRdSeq_, 0, sizeof gpuRdSeq_);
 }
 
@@ -1084,11 +1170,17 @@ uint64_t GS::renderBatch(const Batch& b) {
 // First primitive in [from, to) that samples VRAM pages drawn by an earlier one in the
 // range (render to texture, then draw with it). Both renderers draw a range in parallel
 // (bands, GPU threads), so such a range is drawn in two parts, in order.
-size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to) const {
+// Drawing over what an earlier one still samples is a hazard too. The CPU splits there as
+// well; for the GPU (`snap` given) the pages sampled are listed instead: every sample in
+// the range is of VRAM as it was before the range, so the GPU copies those pages first
+// and samples the copy. (MC3 shifts a picture sideways strip by strip that way.)
+size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to, std::vector<uint16_t>* snap) const {
+    if (snap) snap->clear();
     bool any = false;
     for (size_t k = from; k < to && !any; ++k) { const DrawState& st = b.states[b.jobs[k].state]; any = st.ps.tme && !st.tex; }
     if (!any) return to;
     uint64_t drawn[8] = {}, read[8] = {};
+    bool over = false;
     auto pages = [&](uint64_t* m, bool test, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
         x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
         if (x1 <= x0 || y1 <= y0) return false;
@@ -1103,37 +1195,47 @@ size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to) const {
             }
         return false;
     };
+    auto done = [&](size_t k) {
+        if (snap && over)
+            for (int pg = 0; pg < 512; ++pg) if ((read[pg >> 6] >> (pg & 63)) & 1) snap->push_back(static_cast<uint16_t>(pg));
+        return k;
+    };
     for (size_t k = from; k < to; ++k) {
         const PrimJob& j = b.jobs[k];
         const PixSetup& ps = b.states[j.state].ps;
         const bool vt = ps.tme && !b.states[j.state].tex;
         int u0 = 0, v0 = 0, u1 = 0, v1 = 0;
         if (vt) texRegion(ps, j.type, j.v, u0, v0, u1, v1);
-        if (k > from && vt && pages(drawn, true, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1)) return k;
+        if (k > from && vt && pages(drawn, true, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1)) return done(k);
         const int nv = j.type <= 0 ? 1 : (j.type <= 2 || j.type == 6) ? 2 : 3;
         int x0 = 4096, x1 = -1;
         for (int i = 0; i < nv; ++i) { x0 = std::min(x0, (j.v[i].x >> 4) - 1); x1 = std::max(x1, (j.v[i].x >> 4) + 2); }
         x0 = std::max(x0, ps.scx0); x1 = std::min(x1, ps.scx1 + 1);
         const bool wz = ps.zte && !ps.zmsk;
+        if (!over && vt && snap) pages(read, false, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);   // GPU: its own pixels count as well
         // ... or that draws over pages an earlier one still samples.
-        if (k > from && (pages(read, true, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) ||
-                         (wz && pages(read, true, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1)))) return k;
+        if ((k > from || snap) && !over && (pages(read, true, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) ||
+                         (wz && pages(read, true, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1)))) {
+            if (!snap) return k;
+            over = true;
+        }
         pages(drawn, false, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1);
         if (wz) pages(drawn, false, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1);
         if (vt) pages(read, false, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);
     }
-    return to;
+    return done(to);
 }
 
 uint64_t GS::renderJobs(const Batch& b, size_t from, size_t to) {
     if (from >= to) return 0;
-    const size_t cut = vramTexHazard(b, from, to);
-    if (cut < to) {                                          // the GPU keeps the order
-        uint64_t n = 0;
-        for (size_t at = from, end = cut; at < to; at = end, end = vramTexHazard(b, at, to)) n += renderRange(b, at, end);
-        return n;
+    std::vector<uint16_t>* snap = useGpu_ ? &gpuSnap_ : nullptr;
+    uint64_t n = 0;
+    for (size_t at = from; at < to;) {
+        const size_t end = vramTexHazard(b, at, to, snap);   // the GPU keeps the order
+        n += renderRange(b, at, end);
+        at = end;
     }
-    return renderRange(b, from, to);
+    return n;
 }
 
 uint64_t GS::renderRange(const Batch& b, size_t from, size_t to) {
@@ -1164,9 +1266,19 @@ uint64_t GS::renderRange(const Batch& b, size_t from, size_t to) {
         useGpu_ = false; const uint64_t n = renderJobs(b, from, to); useGpu_ = true;
         return n;
     }
-    if (useGpu_ && drawOnGpu(b, from, to)) { ++gpuRuns; return 0; }
-    if (useGpu_) ++cpuRuns;
-    gpuFinish();                                             // the CPU draws into VRAM below
+    if (useGpu_) {
+        if (drawOnGpu(b, from, to)) { ++gpuRuns; return 0; }
+        ++cpuRuns;
+        gpuFinish();                                         // the CPU draws into VRAM below
+        uint64_t n = 0;                                      // and splits at more places than the GPU
+        for (size_t at = from; at < to;) { const size_t end = vramTexHazard(b, at, to, nullptr); n += renderRangeCpu(b, at, end); at = end; }
+        return n;
+    }
+    return renderRangeCpu(b, from, to);
+}
+
+uint64_t GS::renderRangeCpu(const Batch& b, size_t from, size_t to) {
+    gpuFinish();
     WorkPool& pool = WorkPool::get();
     uint64_t area = 0;
     if (b.decodes.empty()) area = b.area;
@@ -1411,16 +1523,21 @@ void GS::texRegion(const PixSetup& p, uint32_t type, const Vertex* v, int& x0, i
         u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, w); v1 = std::max(v1, w);
     }
     const float half = p.linear ? 0.5f : 0.0f; const int extra = p.linear ? 2 : 1;
-    auto axis = [&](float lo, float hi, uint32_t mode, int size, int mn, int mx, int& a, int& b) {
-        int l = static_cast<int>(std::floor(lo - half)), h = static_cast<int>(std::floor(hi - half)) + extra;
-        if (mode == 0) { if (l < 0 || h > size) return; l = std::max(l - 1, 0); h = std::min(h + 1, size); }   // wraps: all of it
-        else if (mode == 1) { l = std::clamp(l - 1, 0, size - 1); h = std::clamp(h + 1, 1, size); }
-        else if (mode == 2) { mx = std::max(mn, mx); l = std::clamp(l - 1, mn, mx); h = std::clamp(h + 1, mn + 1, mx + 1); }
+    // A sprite with unfiltered pixel coordinates (screen copies): the first pixel is at the
+    // low corner or after it, the last one before the high corner, so no margin is needed.
+    const bool plain = type == 6 && p.fst && !p.linear;
+    auto axis = [&](float lo, float hi, uint32_t mode, int size, int mn, int mx, int span, int& a, int& b) {
+        int l = static_cast<int>(std::floor(lo - half)), h = static_cast<int>(std::floor(hi - half)) + extra, m = 1;
+        if (plain && (hi - lo) * 128.0f >= static_cast<float>(span)) { h = std::max(l + 1, static_cast<int>(std::ceil(hi))); m = 0; }
+        if (mode == 0) { if (l < 0 || h > size) return; l = std::max(l - m, 0); h = std::min(h + m, size); }   // wraps: all of it
+        else if (mode == 1) { l = std::clamp(l - m, 0, size - 1); h = std::clamp(h + m, 1, size); }
+        else if (mode == 2) { mx = std::max(mn, mx); l = std::clamp(l - m, mn, mx); h = std::clamp(h + m, mn + 1, mx + 1); }
         else return;
         a = l; b = std::max(l + 1, h);
     };
-    axis(u0, u1, p.wmS, p.tw, p.minU, p.maxU, x0, x1);
-    axis(v0, v1, p.wmT, p.th, p.minV, p.maxV, y0, y1);
+    const int sx = type == 6 ? std::abs(v[1].x - v[0].x) : 0, sy = type == 6 ? std::abs(v[1].y - v[0].y) : 0;
+    axis(u0, u1, p.wmS, p.tw, p.minU, p.maxU, sx, x0, x1);
+    axis(v0, v1, p.wmT, p.th, p.minV, p.maxV, sy, y0, y1);
 }
 
 void GS::protectPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
@@ -2299,6 +2416,7 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
     std::vector<const uint32_t*> palPtrs;
     std::vector<const TexEntry*> texPtrs; std::vector<uint32_t> texOffs;
     gpuTexels_.clear();
+    std::vector<std::array<uint32_t, 5>> targets;
     int left = 2048, top = 2048, right = 0, bottom = 0;
     // Each run carries copies of the textures it samples. A run that uses many big
     // textures (MC3's open world) used to copy gigabytes; past this budget the run is
@@ -2323,14 +2441,27 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
                       (ps.linear ? uint32_t(kGsLinear) : 0u) | (ps.tcc ? uint32_t(kGsTcc) : 0u) | (ps.aem ? uint32_t(kGsAem) : 0u) | (ps.pabe ? uint32_t(kGsPabe) : 0u) |
                       (ps.fba ? uint32_t(kGsFba) : 0u) | (ps.colclamp ? uint32_t(kGsColclamp) : 0u) | (ps.ate ? uint32_t(kGsAte) : 0u) | (ps.date ? uint32_t(kGsDate) : 0u) |
                       (ps.datm ? uint32_t(kGsDatm) : 0u) | (ps.zte ? uint32_t(kGsZte) : 0u) | (ps.zmsk ? uint32_t(kGsZmsk) : 0u) | (ps.fb16 ? uint32_t(kGsFb16) : 0u) |
-                      (st.gouraud ? uint32_t(kGsGouraud) : 0u) | (vramTex ? uint32_t(kGsTexVram) : 0u);
-            g.scx0 = ps.scx0; g.scx1 = ps.scx1; g.scy0 = ps.scy0; g.scy1 = ps.scy1;
-            g.tbp = ps.tbp; g.tbw = ps.tbw; g.tpsm = ps.tpsm; g.cpsm = ps.cpsm; g.csa = ps.csa; g.tfx = ps.tfx;
-            g.tw = ps.tw; g.th = ps.th; g.wmS = ps.wmS; g.wmT = ps.wmT; g.minU = ps.minU; g.maxU = ps.maxU; g.minV = ps.minV; g.maxV = ps.maxV;
-            g.scaleU = ps.scaleU; g.scaleV = ps.scaleV; g.ta0 = ps.ta0; g.ta1 = ps.ta1; g.atst = ps.atst; g.afail = ps.afail; g.aref = ps.aref;
-            g.ztst = ps.ztst; g.fbp = ps.fbp; g.fbw = ps.fbw; g.fpsm = ps.fpsm; g.fbmsk = ps.fbmsk; g.zbp = ps.zbp; g.zpsm = ps.zpsm;
-            g.A = ps.A; g.B = ps.B; g.C = ps.C; g.D = ps.D; g.fix = ps.fix; g.fogR = ps.fogR; g.fogG = ps.fogG; g.fogB = ps.fogB;
+                      (st.gouraud ? uint32_t(kGsGouraud) : 0u) | (vramTex ? uint32_t(kGsTexVram) | (gpuSnap_.empty() ? 0u : uint32_t(kGsTexSnap)) : 0u);
+            g.mode = ps.atst | (ps.afail << 3) | (ps.ztst << 5) | (ps.tfx << 7) | (ps.A << 9) | (ps.B << 11) | (ps.C << 13) | (ps.D << 15) |
+                     (ps.wmS << 17) | (ps.wmT << 19);
+            g.fbp = ps.fbp; g.fbw = ps.fbw; g.zbp = ps.zbp; g.fbmsk = ps.fbmsk;
+            g.tw = ps.tw; g.th = ps.th; g.minU = ps.minU; g.maxU = ps.maxU; g.minV = ps.minV; g.maxV = ps.maxV;
+            g.scaleU = ps.scaleU; g.scaleV = ps.scaleV;
+            g.fmt = ps.fpsm | (ps.zpsm << 8) | (ps.tpsm << 16) | (static_cast<uint32_t>(ps.csa) << 24);
+            g.misc = (static_cast<uint32_t>(ps.aref) & 255u) | ((static_cast<uint32_t>(ps.fix) & 255u) << 8) | ((ps.ta0 & 255u) << 16);
+            g.fog = (static_cast<uint32_t>(ps.fogR) & 255u) | ((static_cast<uint32_t>(ps.fogG) & 255u) << 8) | ((static_cast<uint32_t>(ps.fogB) & 255u) << 16);
+            g.tbp = ps.tbp; g.tbw = ps.tbw;
             g.texaLo = static_cast<uint32_t>(st.texa); g.texaHi = static_cast<uint32_t>(st.texa >> 32);
+            // Primitives drawing into the same buffers share a number, so a pixel can hold on
+            // to its values from one to the next.
+            const std::array<uint32_t, 5> buf{ps.fbp, ps.fbw, ps.zbp, ps.fpsm, ps.zpsm};
+            const auto bt = std::find(targets.begin(), targets.end(), buf);
+            g.target = static_cast<uint32_t>(bt - targets.begin());
+            if (bt == targets.end()) targets.push_back(buf);
+            if (ps.atst == 1) g.flags &= ~uint32_t(kGsAte);            // "always": no test
+            // (Cs - 0) * 128/128 + 0 is no blending at all.
+            if (ps.A == 0 && ps.B >= 2 && ps.C >= 2 && (ps.fix & 255) == 128 && ps.D >= 2) g.flags &= ~uint32_t(kGsAbe);
+            if (ps.zte && ps.fbp == ps.zbp && (ps.ztst >= 2 || !ps.zmsk)) g.flags |= kGsAlias;
             if (st.tex) {
                 auto it = std::find(texPtrs.begin(), texPtrs.end(), st.tex);
                 if (it == texPtrs.end()) {
@@ -2341,7 +2472,8 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
                     else gpuTexels_.insert(gpuTexels_.end(), st.tex->rgba.begin(), st.tex->rgba.end());
                     it = texPtrs.end() - 1;
                 }
-                g.texOff = texOffs[it - texPtrs.begin()]; g.texW = static_cast<uint32_t>(st.tex->w); g.texIndexed = st.tex->indexed;
+                g.texOff = texOffs[it - texPtrs.begin()]; g.texW = static_cast<uint32_t>(st.tex->w);
+                if (st.tex->indexed) g.flags |= kGsTexIndexed;
             }
             g.pal = 0;
             if (st.pal) {
@@ -2366,10 +2498,11 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
             if (x1 <= x0 || y1 <= y0) continue;
             const float spanX = static_cast<float>(r.x - l.x), spanY = static_cast<float>(d.y - t.y);
             g.type = 1; g.x0 = x0; g.x1 = x1; g.y0 = y0; g.y1 = y1;
-            g.sLx = static_cast<float>(l.x); g.sTy = static_cast<float>(t.y);
-            g.sInvX = spanX > 0 ? 1.0f / spanX : 0.0f; g.sInvY = spanY > 0 ? 1.0f / spanY : 0.0f;
-            g.sLu = static_cast<float>(l.u); g.sRu = static_cast<float>(r.u); g.sTv = static_cast<float>(t.v); g.sDv = static_cast<float>(d.v);
-            g.sLs = l.s; g.sRs = r.s; g.sTt = t.t; g.sDt = d.t; g.sQ = bb.q; g.sZ = bb.z;
+            const float ep[4] = {static_cast<float>(l.x), static_cast<float>(t.y), spanX > 0 ? 1.0f / spanX : 0.0f, spanY > 0 ? 1.0f / spanY : 0.0f};
+            const float uv[4] = {static_cast<float>(l.u), static_cast<float>(r.u), static_cast<float>(t.v), static_cast<float>(d.v)};
+            const float stc[4] = {l.s, r.s, t.t, d.t};
+            std::memcpy(g.e[0], ep, 16); std::memcpy(g.e[1], ps.fst ? uv : stc, 16);
+            g.e[2][0] = bb.q; g.sZ = bb.z;
             g.flatRgba = bb.r | (bb.g << 8) | (bb.b << 16) | (static_cast<uint32_t>(bb.a) << 24); g.flatFog = bb.f;
         } else {
             // drawTriangleT's set-up.
@@ -2411,7 +2544,7 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
             g.zyLo = static_cast<uint32_t>(zy); g.zyHi = static_cast<uint32_t>(zy >> 32);
             if (st.gouraud) { plane(g.pr, v0.r, v1.r, v2.r); plane(g.pg, v0.g, v1.g, v2.g); plane(g.pb, v0.b, v1.b, v2.b); plane(g.pa, v0.a, v1.a, v2.a); }
             if (ps.tme) {
-                if (ps.fst) { plane(g.pu, v0.u / 16.0f, v1.u / 16.0f, v2.u / 16.0f); plane(g.pv, v0.v / 16.0f, v1.v / 16.0f, v2.v / 16.0f); }
+                if (ps.fst) { plane(g.ps, v0.u / 16.0f, v1.u / 16.0f, v2.u / 16.0f); plane(g.pt, v0.v / 16.0f, v1.v / 16.0f, v2.v / 16.0f); }
                 else { plane(g.ps, v0.s, v1.s, v2.s); plane(g.pt, v0.t, v1.t, v2.t); plane(g.pq, v0.q, v1.q, v2.q); }
             }
             if (ps.fge) plane(g.pf, v0.f, v1.f, v2.f);
@@ -2433,6 +2566,7 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
     // CPU work on VRAM the GPU is busy with waits for it (gpuFinish). The debug check
     // compares at once, so it draws and waits.
     static const bool gpuCheck = std::getenv("PS2_GPU_CHECK") != nullptr;
+    run.snapPages = gpuSnap_.data(); run.nSnap = static_cast<uint32_t>(gpuSnap_.size());
     const bool drawn = gpuCheck ? gpu_->draw(run) : gpu_->submit(run);
     if (drawn && !gpuCheck) gpuQueued_ = true;
     gpuSetupSecs += std::chrono::duration<double>(gpuT1 - gpuT0).count();

@@ -12,13 +12,14 @@ class EmuRenderer : public GpuRenderer {
 public:
     explicit EmuRenderer(uint32_t* vram) : vram_(vram) {}
     bool draw(const GpuRun& run) override {
-        const int w = run.right - run.left, h = run.bottom - run.top;
-        if (!run.nPrims || w <= 0 || h <= 0) return true;
+        if (!run.nPrims || run.right <= run.left || run.bottom <= run.top) return true;
+        const int left = run.left & ~7, top = run.top & ~7;
+        const int w = run.right - left, h = run.bottom - top;
         const uint32_t tilesX = (w + 31) / 32, tilesY = (h + 31) / 32;
         std::vector<uint32_t> counts(tilesX * tilesY + 1, 0), fill, list;
         auto each = [&](const GpuPrim& p, auto fn) {
-            const int tx0 = std::max(0, (p.x0 - run.left) / 32), tx1 = std::min<int>(tilesX - 1, (p.x1 - 1 - run.left) / 32);
-            const int ty0 = std::max(0, (p.y0 - run.top) / 32), ty1 = std::min<int>(tilesY - 1, (p.y1 - 1 - run.top) / 32);
+            const int tx0 = std::max(0, (p.x0 - left) / 32), tx1 = std::min<int>(tilesX - 1, (p.x1 - 1 - left) / 32);
+            const int ty0 = std::max(0, (p.y0 - top) / 32), ty1 = std::min<int>(tilesY - 1, (p.y1 - 1 - top) / 32);
             for (int ty = ty0; ty <= ty1; ++ty) for (int tx = tx0; tx <= tx1; ++tx) fn(ty * tilesX + tx);
         };
         for (uint32_t i = 0; i < run.nPrims; ++i) each(run.prims[i], [&](uint32_t t) { ++counts[t + 1]; });
@@ -26,12 +27,25 @@ public:
         fill.assign(counts.begin(), counts.end() - 1);
         list.resize(std::max<uint32_t>(1, counts.back()));
         for (uint32_t i = 0; i < run.nPrims; ++i) each(run.prims[i], [&](uint32_t t) { list[fill[t]++] = i; });
-        gpuemu::RunInfo info{run.left, run.top, run.right, run.bottom, tilesX, {0, 0, 0}};
+        for (uint32_t k = 0; k < run.nSnap; ++k) std::memcpy(&snap_[run.snapPages[k] * 2048u], &vram_[run.snapPages[k] * 2048u], 8192);
         auto* st = reinterpret_cast<const gpuemu::GpuState*>(run.states);
         auto* pr = reinterpret_cast<const gpuemu::GpuPrim*>(run.prims);
-        for (uint32_t y = 0; y < uint32_t(h); ++y)
-            for (uint32_t x = 0; x < uint32_t(w); ++x)
-                gpuemu::drawRun(vram_, vram_, info, st, pr, run.pals, counts.data(), list.data(), run.texels, gpuemu::uint2{x, y});
+        // As drawRun does it, one 8x8 group after the other.
+        std::vector<uint32_t> hit;
+        for (int gy = 0; gy < (h + 7) / 8; ++gy)
+            for (int gx = 0; gx < (w + 7) / 8; ++gx) {
+                const int bx = left + gx * 8, by = top + gy * 8;
+                const uint32_t tile = (gy >> 2) * tilesX + (gx >> 2);
+                hit.clear();
+                for (uint32_t k = counts[tile]; k < counts[tile + 1]; ++k) if (gpuemu::touches(pr[list[k]], bx, by)) hit.push_back(list[k]);
+                if (hit.empty()) continue;
+                for (int i = 0; i < 64; ++i) {
+                    const int x = bx + (i & 7), y = by + (i >> 3);
+                    gpuemu::Pix q{0xFFFFFFFFu, 0, 0, 0, 0, 0, 0, false, false, false};
+                    for (uint32_t k : hit) gpuemu::drawPrim(q, vram_, vram_, snap_.data(), st, run.pals, run.texels, pr[k], x, y);
+                    gpuemu::pixStore(q, vram_, vram_, uint32_t(x), uint32_t(y));
+                }
+            }
         return true;
     }
     // PS2_GPU_EMU_DEFER=1: queued runs are only drawn at finish(), like a GPU that is
@@ -45,6 +59,7 @@ public:
         sv.states.assign(run.states, run.states + run.nStates); sv.prims.assign(run.prims, run.prims + run.nPrims);
         sv.pals.assign(run.pals, run.pals + std::max<uint32_t>(1, run.nPals) * 256);
         sv.texels.assign(run.texels, run.texels + run.nTexels);
+        sv.snap.assign(run.snapPages, run.snapPages + run.nSnap);
         sv.run = run; sv.seq = seq_;
         queue_.push_back(std::move(sv));
         return true;
@@ -56,7 +71,7 @@ public:
             if (sv.seq > seq) break;
             ++n;
             GpuRun r = sv.run;
-            r.states = sv.states.data(); r.prims = sv.prims.data(); r.pals = sv.pals.data(); r.texels = sv.texels.data();
+            r.states = sv.states.data(); r.prims = sv.prims.data(); r.pals = sv.pals.data(); r.texels = sv.texels.data(); r.snapPages = sv.snap.data();
             draw(r);
         }
         queue_.erase(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(n));
@@ -65,8 +80,9 @@ public:
     const char* name() const override { return "Metal kernel (emulated)"; }
 private:
     uint32_t* vram_;
+    std::vector<uint32_t> snap_ = std::vector<uint32_t>(1u << 20);
     uint64_t seq_ = 0;
-    struct Saved { GpuRun run; uint64_t seq = 0; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels; };
+    struct Saved { GpuRun run; uint64_t seq = 0; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels; std::vector<uint16_t> snap; };
     std::vector<Saved> queue_;
 };
 std::unique_ptr<GpuRenderer> makeEmu(uint32_t* vram, size_t, std::string*) { return std::make_unique<EmuRenderer>(vram); }

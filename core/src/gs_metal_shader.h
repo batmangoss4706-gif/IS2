@@ -9,36 +9,34 @@ using namespace metal;
 #pragma METAL fp contract(off)
 #endif
 
+// Layouts shared with gs_gpu.h.
 struct GpuState {
-    uint flags; int scx0, scx1, scy0, scy1;
-    uint tbp, tbw, tpsm, cpsm, csa, tfx; int tw, th; uint wmS, wmT; int minU, maxU, minV, maxV;
-    float scaleU, scaleV; uint ta0, ta1; uint atst, afail; int aref; uint ztst;
-    uint fbp, fbw, fpsm, fbmsk, zbp, zpsm; uint A, B, C, D; int fix, fogR, fogG, fogB;
-    uint pal; uint texaLo, texaHi;
-    uint texOff, texW, texIndexed;
+    uint flags, mode, target, pal;
+    uint fbp, fbw, zbp, fbmsk;
+    uint texOff, texW; int tw, th;
+    int minU, maxU, minV, maxV;
+    float scaleU, scaleV; uint fmt, misc;
+    uint fog, tbp, tbw, texaLo;
+    uint texaHi, pad0, pad1, pad2;
 };
 struct GpuPrim {
-    uint type, state; int x0, y0, x1, y1;
-    float e[3][4]; uint tl;
-    float pr[3], pg[3], pb[3], pa[3], ps[3], pt[3], pq[3], pu[3], pv[3], pf[3];
-    uint zbLo, zbHi, zxLo, zxHi, zyLo, zyHi;
-    uint flatRgba, flatFog;
-    float sLx, sTy, sInvX, sInvY, sLu, sRu, sTv, sDv, sLs, sRs, sTt, sDt, sQ;
-    uint sZ; uint pad[2];
+    int x0, y0, x1, y1;
+    uint type, state, tl, flatRgba;
+    float e[3][4];
+    uint zbLo, zbHi, zxLo, zxHi, zyLo, zyHi, flatFog, sZ;
+    float pr[3], pg[3], pb[3], pa[3], ps[3], pt[3], pq[3], pf[3];
 };
-struct RunInfo { int left, top, right, bottom; uint tilesX; uint pad[3]; };
+struct RunInfo { int left, top; uint tilesX, tilesY; };
 
 constant uint kTme = 1u, kFst = 2u, kFge = 4u, kAbe = 8u, kLinear = 16u, kTcc = 32u, kAem = 64u, kPabe = 128u,
               kFba = 256u, kColclamp = 512u, kAte = 1024u, kDate = 2048u, kDatm = 4096u, kZte = 8192u,
-              kZmsk = 16384u, kFb16 = 32768u, kGouraud = 65536u, kTexVram = 131072u;
+              kZmsk = 16384u, kFb16 = 32768u, kGouraud = 65536u, kTexVram = 131072u,
+              kTexSnap = 262144u, kTexIndexed = 524288u, kAlias = 1048576u;
 constant uint PSMCT32 = 0x00, PSMCT24 = 0x01, PSMCT16 = 0x02, PSMCT16S = 0x0A, PSMT8 = 0x13, PSMT4 = 0x14,
               PSMT8H = 0x1B, PSMT4HL = 0x24, PSMT4HH = 0x2C, PSMZ32 = 0x30, PSMZ24 = 0x31, PSMZ16 = 0x32, PSMZ16S = 0x3A;
 constant uint kVramWords = 1u << 20;
 
 constant uchar kBlock32[4][8] = {{0,1,4,5,16,17,20,21},{2,3,6,7,18,19,22,23},{8,9,12,13,24,25,28,29},{10,11,14,15,26,27,30,31}};
-constant uchar kBlockZ32[4][8] = {{24,25,28,29,8,9,12,13},{26,27,30,31,10,11,14,15},{16,17,20,21,0,1,4,5},{18,19,22,23,2,3,6,7}};
-constant uchar kColumn32[8][8] = {{0,1,4,5,8,9,12,13},{2,3,6,7,10,11,14,15},{16,17,20,21,24,25,28,29},{18,19,22,23,26,27,30,31},
-                                  {32,33,36,37,40,41,44,45},{34,35,38,39,42,43,46,47},{48,49,52,53,56,57,60,61},{50,51,54,55,58,59,62,63}};
 constant uchar kBlock16[4][8][4] = {
     {{0, 2, 8, 10}, {1, 3, 9, 11}, {4, 6, 12, 14}, {5, 7, 13, 15},
      {16, 18, 24, 26}, {17, 19, 25, 27}, {20, 22, 28, 30}, {21, 23, 29, 31}},       // CT16
@@ -48,11 +46,6 @@ constant uchar kBlock16[4][8][4] = {
      {8, 10, 0, 2}, {9, 11, 1, 3}, {12, 14, 4, 6}, {13, 15, 5, 7}},                 // Z16
     {{24, 26, 8, 10}, {25, 27, 9, 11}, {16, 18, 0, 2}, {17, 19, 1, 3},
      {28, 30, 12, 14}, {29, 31, 13, 15}, {20, 22, 4, 6}, {21, 23, 5, 7}}};
-constant uchar kColumn16[8][16] = {
-    {0,2,8,10,16,18,24,26,1,3,9,11,17,19,25,27},{4,6,12,14,20,22,28,30,5,7,13,15,21,23,29,31},
-    {32,34,40,42,48,50,56,58,33,35,41,43,49,51,57,59},{36,38,44,46,52,54,60,62,37,39,45,47,53,55,61,63},
-    {64,66,72,74,80,82,88,90,65,67,73,75,81,83,89,91},{68,70,76,78,84,86,92,94,69,71,77,79,85,87,93,95},
-    {96,98,104,106,112,114,120,122,97,99,105,107,113,115,121,123},{100,102,108,110,116,118,124,126,101,103,109,111,117,119,125,127}};
 constant uchar kColumn8[8][16] = {
     {0, 4, 16, 20, 32, 36, 48, 52, 2, 6, 18, 22, 34, 38, 50, 54},
     {8, 12, 24, 28, 40, 44, 56, 60, 10, 14, 26, 30, 42, 46, 58, 62},
@@ -72,20 +65,27 @@ constant uchar kColumn4[8][32] = {
     {129,137,161,169,193,201,225,233,131,139,163,171,195,203,227,235,133,141,165,173,197,205,229,237,135,143,167,175,199,207,231,239},
     {145,153,177,185,209,217,241,249,147,155,179,187,211,219,243,251,149,157,181,189,213,221,245,253,151,159,183,191,215,223,247,255}};
 
+// Within a page, blocks and columns are laid out by interleaving coordinate bits (the
+// tables in gs.cpp written as bit moves); the depth formats swap the block's top two bits.
+inline uint swizzle32(uint x, uint y) {
+    return (x & 1u) | ((y & 1u) << 1) | ((x & 6u) << 1) | ((y & 6u) << 3) | ((x & 8u) << 3) | ((y & 8u) << 4) | ((x & 16u) << 4) | ((y & 16u) << 5) | ((x & 32u) << 5);
+}
 inline uint addr32(uint bp, uint bw, uint x, uint y) {
-    if (!bw) bw = 1;
-    const uint page = (x >> 6) + (y >> 5) * bw;
-    return (bp * 64 + page * 2048 + uint(kBlock32[(y >> 3) & 3][(x >> 3) & 7]) * 64 + uint(kColumn32[y & 7][x & 7])) & (kVramWords - 1);
+    const uint page = (x >> 6) + (y >> 5) * max(1u, bw);
+    return (bp * 64 + page * 2048 + swizzle32(x, y)) & (kVramWords - 1);
 }
 inline uint addr32Z(uint bp, uint bw, uint x, uint y) {
-    if (!bw) bw = 1;
-    const uint page = (x >> 6) + (y >> 5) * bw;
-    return (bp * 64 + page * 2048 + uint(kBlockZ32[(y >> 3) & 3][(x >> 3) & 7]) * 64 + uint(kColumn32[y & 7][x & 7])) & (kVramWords - 1);
+    const uint page = (x >> 6) + (y >> 5) * max(1u, bw);
+    return (bp * 64 + page * 2048 + (swizzle32(x, y) ^ 1536u)) & (kVramWords - 1);
 }
 inline uint addr16(uint bp, uint bw, uint x, uint y, int variant) {
-    if (!bw) bw = 1;
-    const uint page = (x >> 6) + (y >> 6) * bw;
-    return (bp * 128 + page * 4096 + uint(kBlock16[variant][(y >> 3) & 7][(x >> 4) & 3]) * 128 + uint(kColumn16[y & 7][x & 15])) & (kVramWords * 2 - 1);
+    const uint page = (x >> 6) + (y >> 6) * max(1u, bw);
+    const uint col = ((x >> 3) & 1u) | ((x & 1u) << 1) | ((y & 1u) << 2) | ((x & 6u) << 2) | ((y & 6u) << 4);
+    uint blk = ((y >> 3) & 1u) | ((x >> 3) & 2u);                                  // y3, x4
+    if ((variant & 1) == 0) blk |= ((y >> 2) & 4u) | ((x >> 2) & 8u) | ((y >> 1) & 16u);       // y4, x5, y5
+    else blk |= ((y >> 3) & 4u) | ((y >> 1) & 8u) | ((x >> 1) & 16u);                          // y5, y4, x5
+    if (variant >= 2) blk ^= 24u;
+    return (bp * 128 + page * 4096 + blk * 128 + col) & (kVramWords * 2 - 1);
 }
 inline uint addr8(uint bp, uint bw, uint x, uint y) {
     bw = max(1u, bw >> 1);
@@ -165,103 +165,204 @@ inline int wrapCoord(int c, uint mode, int size, int mn, int mx) {
     default: return (c & mn) | mx;
     }
 }
-// A texel from the decoded texture (GS::texelFast), indexed formats through the palette;
-// or, for kTexVram, straight from VRAM (GS::texelVram: textures the game keeps drawing into).
-inline uint texel(device const uint* vram, device const uint* texels, device const GpuState& p, device const uint* pal, int u, int v) {
-    u = wrapCoord(u, p.wmS, p.tw, p.minU, p.maxU);
-    v = wrapCoord(v, p.wmT, p.th, p.minV, p.maxV);
-    if (p.flags & kTexVram) {
-        const uint ux = uint(u) & 2047u, vy = uint(v) & 2047u;
-        const uint raw = readPixel(vram, p.tpsm, p.tbp, p.tbw, ux, vy);
-        switch (p.tpsm) {
-        case PSMCT32: case PSMZ32: return raw;
-        case PSMCT24: case PSMZ24: return raw | ((((p.flags & kAem) != 0) && raw == 0u) ? 0u : (p.ta0 << 24));
-        case PSMT8: case PSMT8H: return pal[raw];
-        case PSMT4: case PSMT4HL: case PSMT4HH: return pal[(p.csa * 16 + raw) & 255u];
-        default: return expand16(raw, p.texaLo, p.texaHi, true);   // 16-bit
-        }
+
+// Straight from VRAM (kTexVram: textures the game keeps drawing into) or from the copy
+// made before the run. u, v are wrapped already.
+inline uint texelVram(device const uint* mem, device const GpuState& p, device const uint* pal, int u, int v) {
+    const uint tpsm = (p.fmt >> 16) & 255u;
+    const uint raw = readPixel(mem, tpsm, p.tbp, p.tbw, uint(u) & 2047u, uint(v) & 2047u);
+    switch (tpsm) {
+    case PSMCT32: case PSMZ32: return raw;
+    case PSMCT24: case PSMZ24: return raw | ((((p.flags & kAem) != 0) && raw == 0u) ? 0u : (((p.misc >> 16) & 255u) << 24));
+    case PSMT8: case PSMT8H: return pal[raw];
+    case PSMT4: case PSMT4HL: case PSMT4HH: return pal[((p.fmt >> 24) * 16 + raw) & 255u];
+    default: return expand16(raw, p.texaLo, p.texaHi, true);   // 16-bit
     }
-    u = min(u, p.tw - 1); v = min(v, p.th - 1);              // a region clamp can reach past the texture
-    const uint t = texels[p.texOff + uint(v) * p.texW + uint(u)];
-    if (!p.texIndexed) return t;
-    uint idx = t;
-    if (p.tpsm == PSMT4 || p.tpsm == PSMT4HL || p.tpsm == PSMT4HH) idx = (p.csa * 16 + idx) & 255u;
-    return pal[idx];
 }
-inline uint sampleTex(device const uint* vram, device const uint* texels, device const GpuState& p, device const uint* pal, float u, float v) {
-    if (!(p.flags & kLinear)) return texel(vram, texels, p, pal, int(floor(u)), int(floor(v)));
-    u -= 0.5f; v -= 0.5f;
-    const int iu = int(floor(u)), iv = int(floor(v));
-    const int fu = int((u - float(iu)) * 256.0f), fv = int((v - float(iv)) * 256.0f);
-    const uint4 t00 = uint4(as_type<uchar4>(texel(vram, texels, p, pal, iu, iv)));
-    const uint4 t10 = uint4(as_type<uchar4>(texel(vram, texels, p, pal, iu + 1, iv)));
-    const uint4 t01 = uint4(as_type<uchar4>(texel(vram, texels, p, pal, iu, iv + 1)));
-    const uint4 t11 = uint4(as_type<uchar4>(texel(vram, texels, p, pal, iu + 1, iv + 1)));
+// A decoded texel (GS::texelFast); indexed formats go through the palette.
+inline uint texelDecoded(device const uint* texels, device const GpuState& p, device const uint* pal, int u, int v) {
+    const uint t = texels[p.texOff + uint(min(v, p.th - 1)) * p.texW + uint(min(u, p.tw - 1))];   // a region clamp can reach past the texture
+    if (!(p.flags & kTexIndexed)) return t;
+    const uint tpsm = (p.fmt >> 16) & 255u;
+    const bool four = tpsm == PSMT4 || tpsm == PSMT4HL || tpsm == PSMT4HH;
+    return pal[four ? (((p.fmt >> 24) * 16 + t) & 255u) : t];
+}
+inline uint sampleTex(device const uint* vram, device const uint* snap, device const uint* texels, device const GpuState& p,
+                      device const uint* pal, float u, float v) {
+    const bool lin = (p.flags & kLinear) != 0;
+    if (lin) { u -= 0.5f; v -= 0.5f; }
+    const float flu = floor(u), flv = floor(v);
+    const int iu = int(flu), iv = int(flv);
+    const uint wmS = (p.mode >> 17) & 3u, wmT = (p.mode >> 19) & 3u;
+    const int u0 = wrapCoord(iu, wmS, p.tw, p.minU, p.maxU), v0 = wrapCoord(iv, wmT, p.th, p.minV, p.maxV);
+    const bool direct = (p.flags & kTexVram) != 0;
+    if (!lin) {
+        if (!direct) return texelDecoded(texels, p, pal, u0, v0);
+        return (p.flags & kTexSnap) ? texelVram(snap, p, pal, u0, v0) : texelVram(vram, p, pal, u0, v0);
+    }
+    const int u1 = wrapCoord(iu + 1, wmS, p.tw, p.minU, p.maxU), v1 = wrapCoord(iv + 1, wmT, p.th, p.minV, p.maxV);
+    const int fu = int((u - flu) * 256.0f), fv = int((v - flv) * 256.0f);
+    uint c00, c10, c01, c11;
+    if (!direct) {
+        c00 = texelDecoded(texels, p, pal, u0, v0); c10 = texelDecoded(texels, p, pal, u1, v0);
+        c01 = texelDecoded(texels, p, pal, u0, v1); c11 = texelDecoded(texels, p, pal, u1, v1);
+    } else if (p.flags & kTexSnap) {
+        c00 = texelVram(snap, p, pal, u0, v0); c10 = texelVram(snap, p, pal, u1, v0);
+        c01 = texelVram(snap, p, pal, u0, v1); c11 = texelVram(snap, p, pal, u1, v1);
+    } else {
+        c00 = texelVram(vram, p, pal, u0, v0); c10 = texelVram(vram, p, pal, u1, v0);
+        c01 = texelVram(vram, p, pal, u0, v1); c11 = texelVram(vram, p, pal, u1, v1);
+    }
+    const uint4 t00 = uint4(as_type<uchar4>(c00)), t10 = uint4(as_type<uchar4>(c10));
+    const uint4 t01 = uint4(as_type<uchar4>(c01)), t11 = uint4(as_type<uchar4>(c11));
     const uint wu0 = uint(256 - fu), wu1 = uint(fu), wv0 = uint(256 - fv), wv1 = uint(fv);
     const uint4 A = t00 * wu0 + t10 * wu1, B = t01 * wu0 + t11 * wu1;
     const uint4 c = (A * wv0 + B * wv1 + 32768u) >> 16;
     return (c.x & 255u) | ((c.y & 255u) << 8) | ((c.z & 255u) << 16) | ((c.w & 255u) << 24);
 }
 
-// GS::drawPixelT<0> (the general path).
-inline void drawPixel(device uint* vram, device atomic_uint* va, device const GpuState& p, device const uint* pal, device const uint* texels,
-                      int x, int y, uint z, int r, int g, int b, int a, float s, float t, float q, float u, float v, int fog) {
-    if (x < p.scx0 || x > p.scx1 || y < p.scy0 || y > p.scy1) return;
-    if (x < 0 || y < 0 || x >= 2048 || y >= 2048) return;
+// What one pixel holds while the primitives over it are drawn: its frame and depth buffer
+// values stay here and go back to VRAM at the end, or when another buffer is drawn to.
+struct Pix {
+    uint target;                                  // GpuState::target of the values held (~0: none)
+    uint fmt, fbp, fbw, zbp;
+    uint c, z;
+    bool haveZ, setC, setZ;
+};
+inline void pixStore(thread Pix& q, device uint* vram, device atomic_uint* va, uint x, uint y) {
+    if (q.setZ) writePixel(vram, va, (q.fmt >> 8) & 255u, q.zbp, q.fbw, x, y, q.z);
+    if (q.setC) writePixel(vram, va, q.fmt & 255u, q.fbp, q.fbw, x, y, q.c);
+    q.setC = false; q.setZ = false;
+}
+
+inline long fix64(uint lo, uint hi) { return long(ulong(lo) | (ulong(hi) << 32)); }
+
+// Can the primitive touch a pixel of the 8x8 block at (bx, by)? The edges are evaluated at
+// the corner that suits each best, with the arithmetic of the per-pixel test, so nothing
+// that test would accept is lost.
+inline bool touches(device const GpuPrim& pr, int bx, int by) {
+    if (pr.x0 >= bx + 8 || pr.x1 <= bx || pr.y0 >= by + 8 || pr.y1 <= by) return false;
+    if (pr.type != 0) return true;
+    for (int k = 0; k < 3; ++k) {
+        const float dx = pr.e[k][2], dy = pr.e[k][3];
+        const float py = float(dx > 0 ? by + 7 : by), px = float(dy > 0 ? bx : bx + 7);
+        if (dx * (py - pr.e[k][1]) - dy * (px - pr.e[k][0]) < 0) return false;
+    }
+    return true;
+}
+
+// One primitive at one pixel (GS::drawPixelT<0>, the general path).
+inline void drawPrim(thread Pix& q, device uint* vram, device atomic_uint* va, device const uint* snap, device const GpuState* states,
+                     device const uint* pals, device const uint* texels, device const GpuPrim& pr, int x, int y) {
+    if (x < pr.x0 || x >= pr.x1 || y < pr.y0 || y >= pr.y1) return;
+    const float px = float(x), py = float(y);
+    if (pr.type == 0) {
+        const float w0 = pr.e[0][2] * (py - pr.e[0][1]) - pr.e[0][3] * (px - pr.e[0][0]);
+        const float w1 = pr.e[1][2] * (py - pr.e[1][1]) - pr.e[1][3] * (px - pr.e[1][0]);
+        const float w2 = pr.e[2][2] * (py - pr.e[2][1]) - pr.e[2][3] * (px - pr.e[2][0]);
+        const uint tl = pr.tl;
+        const bool inside = !(w0 < 0 || w1 < 0 || w2 < 0) &&
+                            !((w0 == 0 && !(tl & 1u)) || (w1 == 0 && !(tl & 2u)) || (w2 == 0 && !(tl & 4u)));
+        if (!inside) return;
+    }
+    device const GpuState& p = states[pr.state];
+    const uint flags = p.flags, mode = p.mode;
     const uint ux = uint(x), uy = uint(y);
-    const bool fb16 = (p.flags & kFb16) != 0;
-    const uint dst = readPixel(vram, p.fpsm, p.fbp, p.fbw, ux, uy);
-    if (p.flags & kDate) {
+    if (q.target != p.target || (flags & kAlias) != 0) {
+        pixStore(q, vram, va, ux, uy);
+        q.target = p.target; q.fmt = p.fmt & 0xFFFFu; q.fbp = p.fbp; q.fbw = p.fbw; q.zbp = p.zbp;
+        q.c = readPixel(vram, q.fmt & 255u, q.fbp, q.fbw, ux, uy);
+        q.haveZ = false;
+    }
+    const uint fpsm = q.fmt & 255u, zpsm = q.fmt >> 8;
+    const bool fb16 = (flags & kFb16) != 0;
+    const uint dst = q.c;
+    if (flags & kDate) {
         const bool bit = fb16 ? ((dst >> 15) & 1u) != 0 : ((dst >> 31) & 1u) != 0;
-        if (bit != ((p.flags & kDatm) != 0)) return;
+        if (bit != ((flags & kDatm) != 0)) return;
     }
-    uint zz = z;
-    if (p.flags & kZte) {
-        if (p.zpsm == PSMZ24) zz = min(z, 0xFFFFFFu);
-        else if (p.zpsm == PSMZ16 || p.zpsm == PSMZ16S) zz = min(z, 0xFFFFu);
-        switch (p.ztst) {
-        case 0: return;
-        case 1: break;
-        case 2: if (zz < readPixel(vram, p.zpsm, p.zbp, p.fbw, ux, uy)) return; break;
-        default: if (zz <= readPixel(vram, p.zpsm, p.zbp, p.fbw, ux, uy)) return; break;
+    const uint ztst = (mode >> 5) & 3u;
+    uint zz = 0;
+    if (flags & kZte) {
+        if (ztst == 0) return;
+        if (ztst >= 2 || !(flags & kZmsk)) {
+            if (pr.type == 0) {
+                const long zf = fix64(pr.zbLo, pr.zbHi) + fix64(pr.zxLo, pr.zxHi) * long(x) + fix64(pr.zyLo, pr.zyHi) * long(y);
+                zz = zf <= 0 ? 0u : zf >= (long(0xFFFFFFFFu) << 16) ? 0xFFFFFFFFu : uint(zf >> 16);
+            } else zz = pr.sZ;
+            if (zpsm == PSMZ24) zz = min(zz, 0xFFFFFFu);
+            else if (zpsm == PSMZ16 || zpsm == PSMZ16S) zz = min(zz, 0xFFFFu);
+        }
+        if (ztst >= 2) {
+            if (!q.haveZ) { q.z = readPixel(vram, zpsm, q.zbp, q.fbw, ux, uy); q.haveZ = true; }
+            if (ztst == 2 ? zz < q.z : zz <= q.z) return;
         }
     }
-    int cr = r, cg = g, cb = b, ca = a;
-    if (p.flags & kTme) {
-        if (!(p.flags & kFst)) {
-            const float iq = q != 0 ? precise::divide(1.0f, q) : 0.0f;
-            u = s * iq * p.scaleU;
-            v = t * iq * p.scaleV;
+    int cr, cg, cb, ca, fog = 0;
+    float s = 0, t = 0, qq = 1;                                 // S/T/Q, or U/V
+    if (pr.type == 0) {
+        if (flags & kGouraud) {
+            cr = clamp8(int(pr.pr[0] + pr.pr[1] * px + pr.pr[2] * py)); cg = clamp8(int(pr.pg[0] + pr.pg[1] * px + pr.pg[2] * py));
+            cb = clamp8(int(pr.pb[0] + pr.pb[1] * px + pr.pb[2] * py)); ca = clamp8(int(pr.pa[0] + pr.pa[1] * px + pr.pa[2] * py));
+        } else {
+            const uint f = pr.flatRgba;
+            cr = int(f & 255u); cg = int((f >> 8) & 255u); cb = int((f >> 16) & 255u); ca = int(f >> 24);
         }
-        const uint tx = sampleTex(vram, texels, p, pal, u, v);
+        if (flags & kTme) {
+            s = pr.ps[0] + pr.ps[1] * px + pr.ps[2] * py; t = pr.pt[0] + pr.pt[1] * px + pr.pt[2] * py;
+            if (!(flags & kFst)) qq = pr.pq[0] + pr.pq[1] * px + pr.pq[2] * py;
+        }
+        if (flags & kFge) fog = clamp8(int(pr.pf[0] + pr.pf[1] * px + pr.pf[2] * py));
+    } else {
+        const uint f = pr.flatRgba;
+        cr = int(f & 255u); cg = int((f >> 8) & 255u); cb = int((f >> 16) & 255u); ca = int(f >> 24);
+        fog = int(pr.flatFog);
+        // e: left, top, 1/width, 1/height | S (or U) left, right, T (or V) top, bottom | Q
+        const float fy = ((py * 16.0f) - pr.e[0][1]) * pr.e[0][3];
+        const float fx = ((px * 16.0f) - pr.e[0][0]) * pr.e[0][2];
+        s = pr.e[1][0] + (pr.e[1][1] - pr.e[1][0]) * fx;
+        t = pr.e[1][2] + (pr.e[1][3] - pr.e[1][2]) * fy;
+        if (flags & kFst) { s *= 0.0625f; t *= 0.0625f; }
+        qq = pr.e[2][0];
+    }
+    if (flags & kTme) {
+        if (!(flags & kFst)) {
+            const float iq = qq != 0 ? precise::divide(1.0f, qq) : 0.0f;
+            s = s * iq * p.scaleU;
+            t = t * iq * p.scaleV;
+        }
+        const uint tx = sampleTex(vram, snap, texels, p, pals + p.pal * 256, s, t);
         const int tr = int(tx & 255u), tg = int((tx >> 8) & 255u), tb = int((tx >> 16) & 255u), ta = int(tx >> 24);
-        const bool tcc = (p.flags & kTcc) != 0;
-        switch (p.tfx) {
-        case 0: cr = (cr * tr) >> 7; cg = (cg * tg) >> 7; cb = (cb * tb) >> 7; if (tcc) ca = (ca * ta) >> 7; break;
-        case 1: cr = tr; cg = tg; cb = tb; if (tcc) ca = ta; break;
-        case 2: cr = ((cr * tr) >> 7) + ca; cg = ((cg * tg) >> 7) + ca; cb = ((cb * tb) >> 7) + ca; if (tcc) ca = ta + ca; break;
-        default: cr = ((cr * tr) >> 7) + ca; cg = ((cg * tg) >> 7) + ca; cb = ((cb * tb) >> 7) + ca; if (tcc) ca = ta; break;
+        const bool tcc = (flags & kTcc) != 0;
+        const uint tfx = (mode >> 7) & 3u;
+        if (tfx == 1) { cr = tr; cg = tg; cb = tb; if (tcc) ca = ta; }
+        else {
+            const int add = tfx == 0 ? 0 : ca;
+            cr = ((cr * tr) >> 7) + add; cg = ((cg * tg) >> 7) + add; cb = ((cb * tb) >> 7) + add;
+            if (tcc) ca = tfx == 0 ? (ca * ta) >> 7 : tfx == 2 ? ta + ca : ta;
         }
         cr = clamp8(cr); cg = clamp8(cg); cb = clamp8(cb); ca = clamp8(ca);
     }
-    if (p.flags & kFge) {
-        cr = (fog * cr + (255 - fog) * p.fogR) >> 8; cg = (fog * cg + (255 - fog) * p.fogG) >> 8; cb = (fog * cb + (255 - fog) * p.fogB) >> 8;
+    if (flags & kFge) {
+        const int fr = int(p.fog & 255u), fg = int((p.fog >> 8) & 255u), fb = int((p.fog >> 16) & 255u);
+        cr = (fog * cr + (255 - fog) * fr) >> 8; cg = (fog * cg + (255 - fog) * fg) >> 8; cb = (fog * cb + (255 - fog) * fb) >> 8;
     }
     bool writeFb = true, writeZ = true, writeAlpha = true;
-    if (p.flags & kAte) {
+    if (flags & kAte) {
+        const int aref = int(p.misc & 255u);
         bool pass;
-        switch (p.atst) {
+        switch (mode & 7u) {
         case 0: pass = false; break;
         case 1: pass = true; break;
-        case 2: pass = ca < p.aref; break;
-        case 3: pass = ca <= p.aref; break;
-        case 4: pass = ca == p.aref; break;
-        case 5: pass = ca >= p.aref; break;
-        case 6: pass = ca > p.aref; break;
-        default: pass = ca != p.aref; break;
+        case 2: pass = ca < aref; break;
+        case 3: pass = ca <= aref; break;
+        case 4: pass = ca == aref; break;
+        case 5: pass = ca >= aref; break;
+        case 6: pass = ca > aref; break;
+        default: pass = ca != aref; break;
         }
         if (!pass) {
-            switch (p.afail) {
+            switch ((mode >> 3) & 3u) {
             case 0: return;
             case 1: writeZ = false; break;
             case 2: writeFb = false; break;
@@ -269,86 +370,75 @@ inline void drawPixel(device uint* vram, device atomic_uint* va, device const Gp
             }
         }
     }
-    if ((p.flags & kZte) && writeZ && !(p.flags & kZmsk)) writePixel(vram, va, p.zpsm, p.zbp, p.fbw, ux, uy, zz);
+    if ((flags & kZte) && writeZ && !(flags & kZmsk)) { q.z = zz; q.haveZ = true; q.setZ = true; }
     if (!writeFb) return;
     uint d = fb16 ? expand16(dst, 0, 0, false) : dst;
-    if (p.fpsm == PSMCT24) d |= 0x80u << 24;
-    if ((p.flags & kAbe) && (!(p.flags & kPabe) || (ca & 0x80))) {
+    if (fpsm == PSMCT24) d |= 0x80u << 24;
+    if ((flags & kAbe) && (!(flags & kPabe) || (ca & 0x80))) {
         const int dr = int(d & 255u), dg = int((d >> 8) & 255u), db = int((d >> 16) & 255u), da = int(d >> 24);
-        const int cc = p.C == 0 ? ca : p.C == 1 ? da : p.fix;
-        const int vr[4] = {cr, dr, 0, 0}, vg[4] = {cg, dg, 0, 0}, vb[4] = {cb, db, 0, 0};
-        cr = (((vr[p.A & 3] - vr[p.B & 3]) * cc) >> 7) + vr[p.D & 3];
-        cg = (((vg[p.A & 3] - vg[p.B & 3]) * cc) >> 7) + vg[p.D & 3];
-        cb = (((vb[p.A & 3] - vb[p.B & 3]) * cc) >> 7) + vb[p.D & 3];
+        const uint bA = (mode >> 9) & 3u, bB = (mode >> 11) & 3u, bC = (mode >> 13) & 3u, bD = (mode >> 15) & 3u;
+        const int cc = bC == 0 ? ca : bC == 1 ? da : int((p.misc >> 8) & 255u);
+        const int ar = bA == 0 ? cr : bA == 1 ? dr : 0, ag = bA == 0 ? cg : bA == 1 ? dg : 0, ab = bA == 0 ? cb : bA == 1 ? db : 0;
+        const int br = bB == 0 ? cr : bB == 1 ? dr : 0, bg = bB == 0 ? cg : bB == 1 ? dg : 0, bb = bB == 0 ? cb : bB == 1 ? db : 0;
+        const int er = bD == 0 ? cr : bD == 1 ? dr : 0, eg = bD == 0 ? cg : bD == 1 ? dg : 0, eb = bD == 0 ? cb : bD == 1 ? db : 0;
+        cr = (((ar - br) * cc) >> 7) + er; cg = (((ag - bg) * cc) >> 7) + eg; cb = (((ab - bb) * cc) >> 7) + eb;
     }
-    if (p.flags & kColclamp) { cr = clamp8(cr); cg = clamp8(cg); cb = clamp8(cb); }
+    if (flags & kColclamp) { cr = clamp8(cr); cg = clamp8(cg); cb = clamp8(cb); }
     else { cr &= 255; cg &= 255; cb &= 255; }
-    if (p.flags & kFba) ca |= 0x80;
+    if (flags & kFba) ca |= 0x80;
     uint out = uint(cr) | (uint(cg) << 8) | (uint(cb) << 16) | (uint(ca & 255) << 24);
     if (!writeAlpha) out = (out & 0xFFFFFFu) | (d & 0xFF000000u);
-    if (fb16) { out = pack16(out); out = (out & ~p.fbmsk) | (dst & p.fbmsk & 0xFFFFu); }
-    else out = (out & ~p.fbmsk) | (dst & p.fbmsk);
-    writePixel(vram, va, p.fpsm, p.fbp, p.fbw, ux, uy, out);
+    const uint keep = p.fbmsk;
+    if (fb16) { out = pack16(out); out = ((out & ~keep) | (dst & keep)) & 0xFFFFu; }
+    else { out = (out & ~keep) | (dst & keep); if (fpsm == PSMCT24) out &= 0xFFFFFFu; }
+    q.c = out; q.setC = true;
 }
 
-inline long fix64(uint lo, uint hi) { return long(ulong(lo) | (ulong(hi) << 32)); }
-
+// KERNELS (tools/gpu_emu runs its own version of these two loops)
+// Each 8x8 threadgroup first finds which primitives of its 32x32 tile can touch it
+// (each thread tests some and sets their bits), then every thread draws those, in order,
+// at its own pixel.
+constant uint kGroupPrims = 128;
 kernel void drawRun(device uint* vram [[buffer(0)]], device atomic_uint* va [[buffer(1)]],
                     constant RunInfo& run [[buffer(2)]], device const GpuState* states [[buffer(3)]],
                     device const GpuPrim* prims [[buffer(4)]], device const uint* pals [[buffer(5)]],
                     device const uint* tileStart [[buffer(6)]], device const uint* tileList [[buffer(7)]],
-                    device const uint* texels [[buffer(8)]],
-                    uint2 gid [[thread_position_in_grid]]) {
-    const int x = run.left + int(gid.x), y = run.top + int(gid.y);
-    if (x >= run.right || y >= run.bottom) return;
-    const uint tile = (gid.y >> 5) * run.tilesX + (gid.x >> 5);
-    const float px = float(x), py = float(y);
-    for (uint k = tileStart[tile]; k < tileStart[tile + 1]; ++k) {
-        device const GpuPrim& pr = prims[tileList[k]];
-        if (x < pr.x0 || x >= pr.x1 || y < pr.y0 || y >= pr.y1) continue;
-        device const GpuState& st = states[pr.state];
-        device const uint* pal = pals + st.pal * 256;
-        if (pr.type == 0) {
-            const float w0 = pr.e[0][2] * (py - pr.e[0][1]) - pr.e[0][3] * (px - pr.e[0][0]);
-            const float w1 = pr.e[1][2] * (py - pr.e[1][1]) - pr.e[1][3] * (px - pr.e[1][0]);
-            const float w2 = pr.e[2][2] * (py - pr.e[2][1]) - pr.e[2][3] * (px - pr.e[2][0]);
-            const bool tl0 = (pr.tl & 1u) != 0, tl1 = (pr.tl & 2u) != 0, tl2 = (pr.tl & 4u) != 0;
-            const bool inside = !(w0 < 0 || w1 < 0 || w2 < 0) && !((w0 == 0 && !tl0) || (w1 == 0 && !tl1) || (w2 == 0 && !tl2));
-            if (!inside) continue;
-            uint z = 0;
-            if ((st.flags & kZte) && (st.ztst >= 2 || !(st.flags & kZmsk))) {
-                const long zf = fix64(pr.zbLo, pr.zbHi) + fix64(pr.zxLo, pr.zxHi) * long(x) + fix64(pr.zyLo, pr.zyHi) * long(y);
-                z = zf <= 0 ? 0u : zf >= (long(0xFFFFFFFFu) << 16) ? 0xFFFFFFFFu : uint(zf >> 16);
+                    device const uint* texels [[buffer(8)]], device const uint* snap [[buffer(9)]],
+                    threadgroup atomic_uint* mask [[threadgroup(0)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
+    const int bx = run.left + int(tg.x) * 8, by = run.top + int(tg.y) * 8;
+    const int x = bx + int(lid & 7u), y = by + int(lid >> 3);
+    const uint tile = (tg.y >> 2) * run.tilesX + (tg.x >> 2);
+    const uint first = tileStart[tile], count = tileStart[tile + 1] - first;
+    if (count == 0) return;
+    Pix q;
+    q.target = 0xFFFFFFFFu; q.fmt = 0; q.fbp = 0; q.fbw = 0; q.zbp = 0; q.c = 0; q.z = 0;
+    q.haveZ = false; q.setC = false; q.setZ = false;
+    for (uint base = 0; base < count; base += kGroupPrims) {
+        if (lid < kGroupPrims / 32) atomic_store_explicit(&mask[lid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint n = min(count - base, kGroupPrims);
+        for (uint i = lid; i < n; i += 64)
+            if (touches(prims[tileList[first + base + i]], bx, by))
+                atomic_fetch_or_explicit(&mask[i >> 5], 1u << (i & 31u), memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint w = 0; w * 32 < n; ++w) {
+            uint m = atomic_load_explicit(&mask[w], memory_order_relaxed);
+            while (m != 0) {
+                const uint i = w * 32 + ctz(m);
+                m &= m - 1;
+                drawPrim(q, vram, va, snap, states, pals, texels, prims[tileList[first + base + i]], x, y);
             }
-            int r, g, b, a;
-            if (st.flags & kGouraud) {
-                r = clamp8(int(pr.pr[0] + pr.pr[1] * px + pr.pr[2] * py)); g = clamp8(int(pr.pg[0] + pr.pg[1] * px + pr.pg[2] * py));
-                b = clamp8(int(pr.pb[0] + pr.pb[1] * px + pr.pb[2] * py)); a = clamp8(int(pr.pa[0] + pr.pa[1] * px + pr.pa[2] * py));
-            } else {
-                r = int(pr.flatRgba & 255u); g = int((pr.flatRgba >> 8) & 255u); b = int((pr.flatRgba >> 16) & 255u); a = int(pr.flatRgba >> 24);
-            }
-            float s = 0, t = 0, q = 1, u = 0, v = 0;
-            if (st.flags & kTme) {
-                if (st.flags & kFst) { u = pr.pu[0] + pr.pu[1] * px + pr.pu[2] * py; v = pr.pv[0] + pr.pv[1] * px + pr.pv[2] * py; }
-                else { s = pr.ps[0] + pr.ps[1] * px + pr.ps[2] * py; t = pr.pt[0] + pr.pt[1] * px + pr.pt[2] * py; q = pr.pq[0] + pr.pq[1] * px + pr.pq[2] * py; }
-            }
-            const int fog = (st.flags & kFge) ? clamp8(int(pr.pf[0] + pr.pf[1] * px + pr.pf[2] * py)) : 0;
-            drawPixel(vram, va, st, pal, texels, x, y, z, r, g, b, a, s, t, q, u, v, fog);
-        } else {
-            const float fy = ((float(y) * 16.0f) - pr.sTy) * pr.sInvY;
-            const float fx = ((float(x) * 16.0f) - pr.sLx) * pr.sInvX;
-            float u = 0, v = 0, s = 0, tq = 0, q = 1;
-            if (st.flags & kFst) {
-                u = (pr.sLu + (pr.sRu - pr.sLu) * fx) * 0.0625f;
-                v = (pr.sTv + (pr.sDv - pr.sTv) * fy) * 0.0625f;
-            } else {
-                s = pr.sLs + (pr.sRs - pr.sLs) * fx;
-                tq = pr.sTt + (pr.sDt - pr.sTt) * fy;
-                q = pr.sQ;
-            }
-            drawPixel(vram, va, st, pal, texels, x, y, pr.sZ, int(pr.flatRgba & 255u), int((pr.flatRgba >> 8) & 255u),
-                      int((pr.flatRgba >> 16) & 255u), int(pr.flatRgba >> 24), s, tq, q, u, v, int(pr.flatFog));
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    pixStore(q, vram, va, uint(x), uint(y));
+}
+
+// Copies 8 KB pages of VRAM (for runs that draw over what they sample).
+kernel void copyPages(device const uint4* from [[buffer(0)]], device uint4* to [[buffer(1)]],
+                      constant uint* pages [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    const uint at = pages[gid >> 9] * 512u + (gid & 511u);
+    to[at] = from[at];
 }
 )MSL";

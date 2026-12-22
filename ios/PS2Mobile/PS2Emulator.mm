@@ -286,7 +286,7 @@ using ps2::AudioRing;
                 // Per thread, as a share of wall time: the EE thread (EE, IOP, waiting for
                 // the VU thread) and the VU thread (VU1, GS front end).
                 const double gs = ht.gs - statHost.gs, vu = ht.vu1 - statHost.vu1, iop = ht.iop - statHost.iop;
-                const double wait = ht.wait - statHost.wait;
+                const double wait = ht.wait - statHost.wait + ht.disp - statHost.disp;   // for the VU thread, and for the picture
                 _pGs = 100 * gs / secs; _pVu = 100 * vu / secs; _pIop = 100 * iop / secs; _pWait = 100 * wait / secs;
                 const double eeOnly = _sys->vuThreadOn() ? busy - iop - wait : busy - iop - gs - vu;
                 _pEe = std::max(0.0, 100 * eeOnly / secs);
@@ -304,7 +304,8 @@ using ps2::AudioRing;
                 const double footMb = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vmCount) == KERN_SUCCESS
                     ? vm.phys_footprint / 1048576.0 : -1.0;
                 const std::string dbg = _sys->debugState() + "\n" + _sys->gsTimingSummary();
-                char mem[64]; snprintf(mem, sizeof mem, " | memory %.0f MB", footMb);
+                // heat: 0 normal, 1 warm, 2 hot (iOS starts slowing the chip down), 3 critical.
+                char mem[96]; snprintf(mem, sizeof mem, " | memory %.0f MB | heat %d", footMb, (int)NSProcessInfo.processInfo.thermalState);
                 std::string full = std::string(status) + "\nstate: " + dbg + mem;
                 CrashLogSetStatus(full.c_str());
                 std::string line = "[status] " + std::string(status) + "\n[status] state: " + dbg + mem + "\n";
