@@ -8,9 +8,12 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace ps2 {
+
+struct VuFast;                                                    // translated microprograms (vu_fast.cpp)
 
 class VU {
 public:
@@ -24,7 +27,7 @@ public:
     uint32_t pc() const { return pc_; }
     bool hitLimit() const { return hitLimit_; }
 
-    float vf[32][4];
+    alignas(16) float vf[32][4];
     uint16_t vi[16];
     float acc[4];
     float q, p, i;
@@ -38,10 +41,11 @@ public:
     uint64_t totalInstr = 0;
     // Call after micro memory is rewritten (MPG, state loads): it is re-checked for
     // instructions that read the MAC/status flags before the next run.
-    void codeChanged() { codeScanned_ = false; }
+    void codeChanged() { codeScanned_ = false; fCodeSeen_ = false; }
     // VU1 only (nothing outside the microprograms reads its status): when no loaded
     // microcode tests the sticky status bits, MAC/status are worked out only when read.
     bool allowLazyFlags = false;
+    bool useFast = true;                            // translated microprograms (needs allowLazyFlags)
     // Registers and pipeline state, for graphics recordings.
     void saveState(std::string& out) const;
     bool loadState(const char*& p, const char* end);
@@ -97,6 +101,29 @@ private:
     int viBackupReg_ = -1, viBackupAge_ = 0;
     uint16_t viBackupOld_ = 0;
     void backupVi(int reg);
+
+    // ---- translated microprograms (vu_fast.cpp) ----
+    friend struct VuFastAccess;
+    friend struct VuFast;
+    uint64_t runSlow(uint32_t pc, uint64_t maxInstr);
+    uint64_t runFast(uint32_t pc, uint64_t maxInstr);
+#ifdef VU_VERIFY
+    uint64_t runVerify(uint32_t pc, uint64_t maxInstr);
+#endif
+    void lowerOnce(uint32_t op, uint32_t& nextPc, bool& branched);
+public:                                              // called by the handlers
+    void lowerSlow(uint32_t op);
+    void fKick(uint32_t addr);
+    void fEndPc(uint32_t pc);
+    void fStopPc(uint32_t link);
+private:
+    std::shared_ptr<VuFast> fast_;
+    bool fCodeSeen_ = false, fFlagsValid_ = false;
+    alignas(16) uint32_t fMask_[16][4] = {};         // field masks, by the instruction's xyzw bits
+    alignas(16) float fTmp_[4] = {}, fSink_[4] = {};
+    alignas(16) uint32_t fFlags_[4 + 64][8] = {};    // FMAC results kept for flag reads: value, then the field mask
+    uint64_t fClip_ = 0;                             // CLIP history including results that haven't landed
+    uint32_t fJump_ = 0;
 };
 
 } // namespace ps2

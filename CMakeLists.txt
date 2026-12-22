@@ -7,7 +7,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp core/src/disc.cpp core/src/ee_mmi.cpp core/src/kernel.cpp core/src/timers.cpp core/src/vu0.cpp core/src/threads.cpp core/src/gs.cpp core/src/dmac.cpp
-  core/src/vuthread.cpp core/src/gs_gpu_null.cpp core/src/gfxrec.cpp core/src/vu.cpp core/src/ipu.cpp core/src/iop.cpp
+  core/src/vuthread.cpp core/src/gs_gpu_null.cpp core/src/gfxrec.cpp core/src/vu.cpp core/src/vu_fast.cpp core/src/ipu.cpp core/src/iop.cpp
     core/src/iop_kernel.cpp
     core/src/iop_libs.cpp
     core/src/spu2.cpp

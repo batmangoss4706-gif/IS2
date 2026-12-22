@@ -60,7 +60,7 @@ inline bool field(uint32_t mask, int c) { return (mask >> (3 - c)) & 1; }
 }
 
 void VU::reset() {
-    codeScanned_ = false;
+    codeScanned_ = fCodeSeen_ = fFlagsValid_ = false;
     std::memset(vf, 0, sizeof vf);
     vf[0][3] = 1.0f;
     std::memset(vi, 0, sizeof vi);
@@ -483,7 +483,66 @@ void VU::scanCode() {
     lazy_ = allowLazyFlags && macUsed_ && !sticky;
 }
 
+void VU::lowerOnce(uint32_t op, uint32_t& nextPc, bool& branched) { lower(op, nextPc, branched); }
+
 uint64_t VU::run(uint32_t start, uint64_t maxInstr) {
+#ifdef VU_VERIFY
+    if (allowLazyFlags) return runVerify(start, maxInstr);
+#endif
+    if (useFast && allowLazyFlags && codeSize_ == 16384 && !traceOut) return runFast(start, maxInstr);
+    fFlagsValid_ = false;
+    return runSlow(start, maxInstr);
+}
+
+#ifdef VU_VERIFY
+} // namespace ps2
+#include <vector>
+#include <cstdlib>
+namespace ps2 {
+// Test builds: every microprogram runs in the interpreter and translated; both must leave the same state.
+uint64_t VU::runVerify(uint32_t start, uint64_t maxInstr) {
+    static uint64_t runs = 0, bad = 0;
+    struct Kick { uint32_t addr; std::vector<uint8_t> mem; };
+    std::vector<Kick> ka, kb;
+    std::string before; saveState(before);
+    std::vector<uint8_t> dataBefore(data_, data_ + dataSize_);
+    auto real = onXgkick;
+    onXgkick = [&](uint32_t a) { ka.push_back({a, {data_, data_ + dataSize_}}); };
+    fFlagsValid_ = false;
+    const uint64_t na = runSlow(start, maxInstr);
+    std::string sa; saveState(sa);
+    VU snapA(*this);
+    std::vector<uint8_t> da(data_, data_ + dataSize_);
+    std::memcpy(data_, dataBefore.data(), dataSize_);
+    const char* p0 = before.data(); loadState(p0, p0 + before.size());
+    onXgkick = [&](uint32_t a) { kb.push_back({a, {data_, data_ + dataSize_}}); real(a); };
+    const uint64_t nb = runFast(start, maxInstr);
+    onXgkick = real;
+    ++runs;
+    const char* why = nullptr;
+    char buf[256] = "";
+    auto same = [](uint32_t a, uint32_t b) { return a == b || (!(a & 0x7F800000u) && !(b & 0x7F800000u)); };
+    if (na != nb) { why = "count"; std::snprintf(buf, sizeof buf, "%llu %llu", (unsigned long long)na, (unsigned long long)nb); }
+    else if (snapA.pc_ != pc_) why = "pc";
+    else if (ka.size() != kb.size()) why = "kicks";
+    else {
+        for (size_t i = 0; !why && i < ka.size(); ++i) if (ka[i].addr != kb[i].addr) why = "kick address"; else for (uint32_t x = 0; x < dataSize_; x += 4) { uint32_t a, b; std::memcpy(&a, &ka[i].mem[x], 4); std::memcpy(&b, &kb[i].mem[x], 4); if (!same(a, b)) { why = "kick data"; std::snprintf(buf, sizeof buf, "kick %zu at %X: %08X %08X", i, x, a, b); break; } }
+        for (uint32_t x = 0; !why && x < dataSize_; x += 4) { uint32_t a, b; std::memcpy(&a, &da[x], 4); std::memcpy(&b, data_ + x, 4); if (!same(a, b)) { why = "data"; std::snprintf(buf, sizeof buf, "at %X: %08X %08X", x, a, b); } }
+        for (int r = 0; !why && r < 32; ++r) for (int c = 0; c < 4; ++c) if (!same(fbits(snapA.vf[r][c]), fbits(vf[r][c]))) { why = "vf"; std::snprintf(buf, sizeof buf, "vf%d.%d %08X %08X", r, c, fbits(snapA.vf[r][c]), fbits(vf[r][c])); }
+        for (int r = 0; !why && r < 16; ++r) if (snapA.vi[r] != vi[r]) { why = "vi"; std::snprintf(buf, sizeof buf, "vi%d %04X %04X", r, snapA.vi[r], vi[r]); }
+        for (int c = 0; !why && c < 4; ++c) if (!same(fbits(snapA.acc[c]), fbits(acc[c]))) why = "acc";
+        if (!why && (!same(fbits(snapA.q), fbits(q)) || !same(fbits(snapA.p), fbits(p)) || fbits(snapA.i) != fbits(i) || snapA.r != r)) why = "q/p/i/r";
+        if (!why && snapA.clip != clip) { why = "clip"; std::snprintf(buf, sizeof buf, "%06X %06X", snapA.clip, clip); }
+        if (!why && (snapA.mac & 0xFFFF) != (mac & 0xFFFF)) { why = "mac"; std::snprintf(buf, sizeof buf, "%04X %04X", snapA.mac, mac); }
+        if (!why && (snapA.status & 0x3F) != (status & 0x3F)) { why = "status"; std::snprintf(buf, sizeof buf, "%03X %03X", snapA.status, status); }
+    }
+    if (why && ++bad <= 30) std::fprintf(stderr, "[verify] run %llu pc %04X: %s %s\n", (unsigned long long)runs, start, why, buf);
+    if (runs % 20000 == 0) std::fprintf(stderr, "[verify] %llu runs, %llu differ\n", (unsigned long long)runs, (unsigned long long)bad);
+    return nb;
+}
+#endif
+
+uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
     if (!codeScanned_) scanCode();
     vf[0][0] = vf[0][1] = vf[0][2] = 0; vf[0][3] = 1.0f; vi[0] = 0;   // constant registers (writes to them are dropped)
     pc_ = start & (codeSize_ - 8);
@@ -581,6 +640,7 @@ bool VU::loadState(const char*& s, const char* end) {
            vuGet(s, end, viBackupOld_);
     for (FlagSlot& sl : ring_) sl = FlagSlot{};
     pendingFlags_ = 0;
+    fFlagsValid_ = false;
     // An update with `wait` cycles left was issued at cyc_ - (4 - wait).
     for (int k = 0; ok && k < count && k < 8; ++k) {
         FlagSlot& sl = ring_[(cyc_ - static_cast<uint32_t>(4 - std::max(1, pipe[k].wait))) & 3];
