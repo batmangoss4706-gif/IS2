@@ -3,10 +3,16 @@ name: Build iPhone app
 on:
   # iPhone builds run only when started by hand (Actions tab -> Run workflow).
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Mac to build on (try the other one when a build stays queued)
+        type: choice
+        default: macos-15-intel
+        options: [macos-15-intel, macos-15, macos-14]
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
 
