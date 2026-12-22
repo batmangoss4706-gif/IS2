@@ -24,11 +24,12 @@ struct PadButtons: OptionSet {
     /// Maps a connected controller (DualShock 4, DualSense, Xbox, Backbone...) onto PS2 buttons.
     init(gamepad p: GCExtendedGamepad) {
         var b: PadButtons = []
-        let stickX = p.leftThumbstick.xAxis.value, stickY = p.leftThumbstick.yAxis.value
-        if p.dpad.up.isPressed || stickY > 0.5 { b.insert(.up) }
-        if p.dpad.down.isPressed || stickY < -0.5 { b.insert(.down) }
-        if p.dpad.left.isPressed || stickX < -0.5 { b.insert(.left) }
-        if p.dpad.right.isPressed || stickX > 0.5 { b.insert(.right) }
+        // The sticks go to the game as sticks only. (Pressing the D-pad along with the left one
+        // made Midnight Club 3 change the song at every turn of the wheel.)
+        if p.dpad.up.isPressed { b.insert(.up) }
+        if p.dpad.down.isPressed { b.insert(.down) }
+        if p.dpad.left.isPressed { b.insert(.left) }
+        if p.dpad.right.isPressed { b.insert(.right) }
         if p.buttonA.isPressed { b.insert(.cross) }
         if p.buttonB.isPressed { b.insert(.circle) }
         if p.buttonX.isPressed { b.insert(.square) }

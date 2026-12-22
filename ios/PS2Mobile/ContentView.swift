@@ -7,6 +7,7 @@ struct ContentView: View {
     @State private var showImporter = false
     @State private var showLog = false
     @State private var showControls = true
+    @State private var showBar = true
     @State private var showCards = false
     @AppStorage("showStats") private var showStats = true
     @AppStorage("vuThread") private var vuThread = true
@@ -43,24 +44,45 @@ struct ContentView: View {
         .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setGpuRenderer(gpuRenderer); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
     }
 
+    /// The picture always gets the whole screen. The bar, the log and the touch controls lie on
+    /// top of it, so nothing that appears or disappears can change its size.
     private var gameScreen: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            VStack(spacing: 8) {
-                topBar
+        GeometryReader { geo in
+            let wide = geo.size.width > geo.size.height
+            ZStack {
+                Color.black
                 screen
-                if showLog { logView }
-            }
-            .padding(.horizontal, 8)
-
-            if showControls {
-                TouchControls(model: model)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: wide ? .center : .top)
+                    .padding(.top, wide ? 0 : geo.safeAreaInsets.top + 44)
+                    .ignoresSafeArea()
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { showBar.toggle() }
+                if showControls { TouchPad(model: model, insets: geo.safeAreaInsets).ignoresSafeArea() }
+                VStack(spacing: 0) {
+                    if showBar {
+                        ScrollView(.horizontal, showsIndicators: false) { topBar.padding(.horizontal, 12) }
+                            .frame(height: 44)
+                            .background(.black.opacity(0.75))
+                    }
+                    Spacer(minLength: 0)
+                    if showLog { logView.background(.black.opacity(0.75)).padding(.horizontal, 8) }
+                }
             }
         }
+        .background(Color.black.ignoresSafeArea())
         .persistentSystemOverlays(.hidden)
+        .statusBarHidden()
+        .defersSystemGestures(on: .all)
+        // The bar goes away by itself; a tap on the picture brings it back.
+        .task(id: showBar) {
+            guard showBar else { return }
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            if !Task.isCancelled && !showLog && !showCards { showBar = false }
+        }
+        // A real controller takes over from the touch controls (the Touch button brings them back).
+        .onAppear { showControls = model.controllerName == nil }
+        .onChange(of: model.controllerName) { _, name in showControls = name == nil }
     }
 
     private var topBar: some View {
@@ -131,9 +153,8 @@ struct ContentView: View {
                 // Smoothed and sharpened picture, or the game's plain pixels.
                 Text(smoothPicture ? "Smooth" : "Pixels").font(.caption.bold())
             }
-            Spacer()
             if let name = model.controllerName {
-                Text(name).font(.caption).foregroundStyle(.green)
+                Text(name).font(.caption).foregroundStyle(.green).lineLimit(1)
             }
             Text(model.status).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
         }
@@ -146,11 +167,9 @@ struct ContentView: View {
         if model.hasPicture {
             GameScreen(display: model.display)
                 .aspectRatio(4.0 / 3.0, contentMode: .fit)
-                .overlay(alignment: .topLeading) { if showStats { statsBadge } }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) { if showStats { statsBadge } }
         } else {
             Text("No picture yet").foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -258,131 +277,6 @@ struct GameRow: View {
             Image(systemName: "play.circle.fill").font(.title).foregroundStyle(.green)
         }
         .padding(.vertical, 6)
-    }
-}
-
-/// On-screen controls: shoulder buttons along the top, D-pad and left analog stick on
-/// the left, face buttons on the right, SELECT/START (and L3/R3) in the middle. Each
-/// button holds its bit while a finger is on it.
-struct TouchControls: View {
-    @ObservedObject var model: EmulatorModel
-
-    var body: some View {
-        VStack {
-            HStack {
-                VStack(spacing: 6) {
-                    PadKey(text: "L2", bit: .l2, model: model, shoulder: true)
-                    PadKey(text: "L1", bit: .l1, model: model, shoulder: true)
-                }
-                Spacer()
-                VStack(spacing: 6) {
-                    PadKey(text: "R2", bit: .r2, model: model, shoulder: true)
-                    PadKey(text: "R1", bit: .r1, model: model, shoulder: true)
-                }
-            }
-            .padding(.top, 44)
-            Spacer()
-            HStack(alignment: .bottom) {
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(spacing: 0) {
-                        PadKey(symbol: "arrowtriangle.up.fill", bit: .up, model: model, mini: true)
-                        HStack(spacing: 30) {
-                            PadKey(symbol: "arrowtriangle.left.fill", bit: .left, model: model, mini: true)
-                            PadKey(symbol: "arrowtriangle.right.fill", bit: .right, model: model, mini: true)
-                        }
-                        PadKey(symbol: "arrowtriangle.down.fill", bit: .down, model: model, mini: true)
-                    }
-                    TouchStick(model: model)
-                }
-                Spacer()
-                VStack(spacing: 10) {
-                    HStack(spacing: 18) {
-                        PadKey(text: "SELECT", bit: .select, model: model, small: true)
-                        PadKey(text: "START", bit: .start, model: model, small: true)
-                    }
-                    HStack(spacing: 18) {
-                        PadKey(text: "L3", bit: .l3, model: model, small: true)
-                        PadKey(text: "R3", bit: .r3, model: model, small: true)
-                    }
-                }
-                Spacer()
-                VStack(spacing: 2) {
-                    PadKey(symbol: "triangle", bit: .triangle, model: model)
-                    HStack(spacing: 46) {
-                        PadKey(symbol: "square", bit: .square, model: model)
-                        PadKey(symbol: "circle", bit: .circle, model: model)
-                    }
-                    PadKey(symbol: "xmark", bit: .cross, model: model)
-                }
-            }
-        }
-    }
-}
-
-/// Left analog stick: drag anywhere in the ring; the knob follows the finger and
-/// springs back to the centre on release.
-struct TouchStick: View {
-    @ObservedObject var model: EmulatorModel
-    @State private var knob: CGSize = .zero
-    private let radius: CGFloat = 52
-
-    var body: some View {
-        ZStack {
-            Circle().fill(Color.white.opacity(0.10))
-            Circle().stroke(Color.white.opacity(0.30), lineWidth: 2)
-            Circle().fill(Color.white.opacity(knob == .zero ? 0.30 : 0.55))
-                .frame(width: radius, height: radius)
-                .offset(knob)
-        }
-        .frame(width: radius * 2, height: radius * 2)
-        .contentShape(Circle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { g in
-                    var dx = g.location.x - radius, dy = g.location.y - radius
-                    let len = (dx * dx + dy * dy).squareRoot()
-                    if len > radius { dx *= radius / len; dy *= radius / len }
-                    knob = CGSize(width: dx, height: dy)
-                    model.touchStick = CGPoint(x: dx / radius, y: -dy / radius)
-                }
-                .onEnded { _ in
-                    knob = .zero
-                    model.touchStick = nil
-                }
-        )
-    }
-}
-
-struct PadKey: View {
-    var symbol: String? = nil
-    var text: String? = nil
-    let bit: PadButtons
-    @ObservedObject var model: EmulatorModel
-    var small = false
-    var shoulder = false
-    var mini = false
-    @State var pressed = false
-
-    var body: some View {
-        let round = !(small || shoulder)
-        Group {
-            if let symbol { Image(systemName: symbol).font(.system(size: mini ? 15 : 20, weight: .bold)) }
-            else { Text(text ?? "").font(shoulder ? .callout.bold() : .caption2.bold()) }
-        }
-        .frame(width: shoulder ? 76 : small ? 64 : mini ? 38 : 52, height: shoulder ? 34 : small ? 28 : mini ? 38 : 52)
-        .background(Circle().fill(Color.white.opacity(pressed ? 0.45 : 0.18)).opacity(round ? 1 : 0))
-        .background(Capsule().fill(Color.white.opacity(pressed ? 0.45 : 0.18)).opacity(round ? 0 : 1))
-        .foregroundStyle(.white.opacity(0.85))
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if !pressed { pressed = true; model.touchButtons.insert(bit) }
-                }
-                .onEnded { _ in
-                    pressed = false; model.touchButtons.remove(bit)
-                }
-        )
     }
 }
 

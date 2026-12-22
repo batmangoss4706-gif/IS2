@@ -8,6 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PS2Emulator : NSObject
 
 /// Pressed buttons, using the bit layout in PadButtons.swift. Safe to set from any thread.
+/// A press is always held for a few vblanks, so that a quick tap isn't lost between two reads.
 @property (atomic) uint32_t buttons;
 /// Analog sticks: bytes right X, right Y, left X, left Y (0x80 = centre). Safe to set from any thread.
 @property (atomic) uint32_t analog;

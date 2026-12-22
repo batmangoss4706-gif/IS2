@@ -28,6 +28,7 @@ using ps2::AudioRing;
     std::shared_ptr<AudioRing> _audio;
     AVAudioEngine *_engine;
     std::atomic<bool> _stopFlag;
+    std::atomic<uint32_t> _held, _tapped;        // buttons down now; pressed since the last vblank
     std::atomic<double> _mips, _fps, _speed;
     std::atomic<double> _pEe, _pVu, _pGs, _pIop, _pWait;
     NSThread *_thread;
@@ -74,6 +75,12 @@ using ps2::AudioRing;
 
 - (void)dealloc {
     _stopFlag = true;
+}
+
+- (uint32_t)buttons { return _held.load(); }
+- (void)setButtons:(uint32_t)now {
+    const uint32_t before = _held.exchange(now);
+    if (now & ~before) _tapped.fetch_or(now & ~before);
 }
 
 - (double)mips { return _mips.load(); }
@@ -222,6 +229,7 @@ using ps2::AudioRing;
     // Pacing: how much of late the emulator thread waits for drawing (seconds per vblank).
     double drawWait = 0, lastWait = statHost.wait + statHost.disp;
     bool behind = false;
+    uint32_t tapBits = 0; int tapLeft = 0;             // short presses being held a little longer
 
     while (!_stopFlag) {
         @autoreleasepool {
@@ -255,7 +263,11 @@ using ps2::AudioRing;
                 _gpuFailed = NO;
             }
             _gpuActive = _sys->gpuOn();
-            _sys->padState = self.buttons;
+            // The game reads the pad once per game frame (two vblanks or more): keep every press
+            // up for three, even if the finger is gone already.
+            if (const uint32_t fresh = _tapped.exchange(0)) { tapBits |= fresh; tapLeft = 3; }
+            _sys->padState = _held.load() | tapBits;
+            if (tapLeft > 0 && --tapLeft == 0) tapBits = 0;
             _sys->padAnalog = self.analog;
             const auto runStart = Clock::now();
             ps2::StopReason r = _sys->runFrame();

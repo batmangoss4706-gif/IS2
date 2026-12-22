@@ -34,8 +34,9 @@ final class EmulatorModel: ObservableObject {
 
     var touchButtons: PadButtons = [] { didSet { pushButtons() } }
     private var controllerButtons: PadButtons = [] { didSet { pushButtons() } }
-    /// On-screen left stick, -1...1 (y up). nil while not touched.
-    var touchStick: CGPoint? { didSet { pushAnalog() } }
+    /// On-screen sticks, -1...1 (y up). nil while not touched.
+    var touchStick: CGPoint? { didSet { if touchStick != oldValue { pushAnalog() } } }
+    var touchRightStick: CGPoint? { didSet { if touchRightStick != oldValue { pushAnalog() } } }
     private var controllerAnalog: UInt32 = 0x80808080 { didSet { pushAnalog() } }
 
     init() {
@@ -285,12 +286,14 @@ final class EmulatorModel: ObservableObject {
 
     private func pushButtons() { emulator.buttons = touchButtons.union(controllerButtons).rawValue }
 
-    /// The touch stick, while held, replaces the controller's left stick.
+    /// A touch stick, while held, replaces the controller's stick on that side.
     private func pushAnalog() {
-        guard let p = touchStick else { emulator.analog = controllerAnalog; return }
-        func axis(_ v: CGFloat) -> UInt32 { UInt32(max(0, min(255, (v + 1) * 127.5))) }
-        let lx = axis(p.x), ly = axis(-p.y)                 // PS2 Y grows downward
-        emulator.analog = (controllerAnalog & 0xFFFF) | (lx << 16) | (ly << 24)
+        func axis(_ v: CGFloat) -> UInt32 { UInt32(max(0, min(255, (v + 1) * 127.5 + 0.5))) }
+        func pair(_ p: CGPoint) -> UInt32 { axis(p.x) | (axis(-p.y) << 8) }          // PS2 Y grows downward
+        var both = controllerAnalog
+        if let p = touchStick { both = (both & 0x0000FFFF) | (pair(p) << 16) }
+        if let p = touchRightStick { both = (both & 0xFFFF0000) | pair(p) }
+        emulator.analog = both
     }
 
     private func attach(_ controller: GCController) {
