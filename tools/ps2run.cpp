@@ -178,6 +178,9 @@ int main(int argc, char** argv) {
     uint64_t watchFrom = 0;
     long long vuTracePc = -1, vuTraceKick = -1, vuTraceMax = 0, vuTraceSkip = 0;
     std::vector<int16_t> audio;
+    struct Hold { uint64_t from, to; uint32_t mask; };
+    std::vector<Hold> holds;                              // --hold FROM:TO:HEX keeps buttons down
+    std::string recordSprites;                            // --record-on-sprites N:COUNT:FILE, then stop
     std::vector<std::pair<uint64_t, uint32_t>> presses;   // --press FRAME:HEX holds buttons for 8 frames
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--frames")) frames = std::strtoull(argv[i + 1], nullptr, 10);
@@ -188,6 +191,13 @@ int main(int argc, char** argv) {
             const uint64_t f = std::strtoull(a, &end, 10);
             if (end && *end == ':') presses.emplace_back(f, static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16)));
         }
+        else if (!std::strcmp(argv[i], "--hold")) {
+            char* e = nullptr; Hold h{};
+            h.from = std::strtoull(argv[i + 1], &e, 10);
+            if (e && *e == ':') h.to = std::strtoull(e + 1, &e, 10);
+            if (e && *e == ':') { h.mask = static_cast<uint32_t>(std::strtoul(e + 1, nullptr, 16)); holds.push_back(h); }
+        }
+        else if (!std::strcmp(argv[i], "--record-on-sprites")) recordSprites = argv[i + 1];
         else if (!std::strcmp(argv[i], "--gs-trace")) gsTrace = std::strtoull(argv[i + 1], nullptr, 10);
         else if (!std::strcmp(argv[i], "--shots")) shotEvery = std::strtoull(argv[i + 1], nullptr, 10);
         else if (!std::strcmp(argv[i], "--dump-vram")) vramDump = argv[i + 1];
@@ -244,6 +254,12 @@ int main(int argc, char** argv) {
         const uint64_t from = std::strtoull(recordGfx.c_str(), &e, 10);
         const uint64_t to = (e && *e == ':') ? std::strtoull(e + 1, &e, 10) : from + 60;
         sys.recordGfx((e && *e == ':') ? std::string(e + 1) : std::string("rec.gfx"), from, to);
+    }
+    if (!recordSprites.empty()) {
+        char* e = nullptr;
+        const uint64_t n = std::strtoull(recordSprites.c_str(), &e, 10);
+        const uint64_t count = (e && *e == ':') ? std::strtoull(e + 1, &e, 10) : 60;
+        sys.recordGfxOnSprites((e && *e == ':') ? std::string(e + 1) : std::string("rec.gfx"), n, count);
     }
     sys.schedLogFrom = schedFrom; sys.schedLogTo = schedTo;
     sys.memcards.root = "memcards";                  // saves go to ./memcards/<card> next to the tester
@@ -362,10 +378,11 @@ int main(int argc, char** argv) {
         sys.dumpIpuInput(a, from);
     }
     for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--movie-log") movieLog = std::strtoull(argv[i + 1], nullptr, 10);
-    while (sys.vblankCount() < frames && !sys.halted()) {
-        if (!presses.empty()) {
+    while (sys.vblankCount() < frames && !sys.halted() && !(sys.gfxRecordingDone() && !recordSprites.empty())) {
+        if (!presses.empty() || !holds.empty()) {
             uint32_t held = pad;
             for (auto& pr : presses) if (sys.vblankCount() >= pr.first && sys.vblankCount() < pr.first + 8) held |= pr.second;
+            for (auto& h : holds) if (sys.vblankCount() >= h.from && sys.vblankCount() < h.to) held |= h.mask;
             sys.padState = held;
         }
         r = sys.runFrame();

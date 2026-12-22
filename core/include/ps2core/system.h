@@ -119,6 +119,9 @@ public:
     // Graphics recordings: from frame `from` to `to`, everything that reaches VIF1, the
     // GIF (PATH3) and the GS display registers, after a snapshot of VU1/VIF1/GS state.
     // replayGfx plays one back without the rest of the machine (for timing and tuning).
+    // Records `count` vblanks as soon as more than `sprites` sprites are drawn per game frame (2 vblanks).
+    void recordGfxOnSprites(const std::string& path, uint64_t sprites, uint64_t count) { gfxRecPath_ = path; gfxTrigSprites_ = sprites; gfxTrigCount_ = count; }
+    bool gfxRecordingDone() const { return gfxRecDone_; }
     void recordGfx(const std::string& path, uint64_t from, uint64_t to) { gfxRecPath_ = path; gfxRecFrom_ = from; gfxRecTo_ = to; }
     bool replayGfx(const std::string& path, const std::function<void(uint64_t)>& onFrame, std::string* err);
     uint64_t schedLogFrom = ~0ull, schedLogTo = 0;   // log thread switches in this frame range
@@ -297,6 +300,8 @@ private:
     bool mfifoMoved_ = false;
     void showGsFrame();
     std::string gfxRecPath_; uint64_t gfxRecFrom_ = 0, gfxRecTo_ = 0;
+    uint64_t gfxTrigSprites_ = 0, gfxTrigCount_ = 0, gfxTrigLast_ = 0;   // start recording when sprites/frame jump
+    bool gfxRecDone_ = false;
     std::unique_ptr<std::ofstream> gfxRec_;
     void gfxRecordFrame();
     void gfxEvent(uint8_t type, const void* data, uint32_t count, uint32_t bytes);

@@ -29,10 +29,17 @@ void System::gfxEvent(uint8_t type, const void* data, uint32_t count, uint32_t b
 // Called at each vblank: starts, marks or ends the recording.
 void System::gfxRecordFrame() {
     if (gfxRecPath_.empty()) return;
+    if (gfxTrigSprites_) {                               // waiting for a busy scene
+        if (vblanks_ % 8) return;
+        const uint64_t n = gs_.stats.primsByType[6], d = n - gfxTrigLast_;
+        gfxTrigLast_ = n;
+        if (d <= gfxTrigSprites_ * 4) return;
+        gfxTrigSprites_ = 0; gfxRecFrom_ = vblanks_; gfxRecTo_ = vblanks_ + gfxTrigCount_;
+    }
     if (vuThreadOn_) setVuThread(false);                 // recordings are written from one thread
     if (gfxRec_) {
         gfxEvent(kEvFrame, nullptr, 0, 0);
-        if (vblanks_ >= gfxRecTo_) { gfxRec_.reset(); gfxRecPath_.clear(); emit("[gfx] recording finished\n"); }
+        if (vblanks_ >= gfxRecTo_) { gfxRec_.reset(); gfxRecPath_.clear(); gfxRecDone_ = true; emit("[gfx] recording finished\n"); }
         return;
     }
     if (vblanks_ < gfxRecFrom_) return;
