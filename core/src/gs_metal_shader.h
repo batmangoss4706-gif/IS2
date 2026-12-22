@@ -176,7 +176,9 @@ inline uint texel(device const uint* vram, device const uint* texels, device con
         switch (p.tpsm) {
         case PSMCT32: case PSMZ32: return raw;
         case PSMCT24: case PSMZ24: return raw | ((((p.flags & kAem) != 0) && raw == 0u) ? 0u : (p.ta0 << 24));
-        default: return expand16(raw, p.texaLo, p.texaHi, true);   // 16-bit (no indexed formats here)
+        case PSMT8: case PSMT8H: return pal[raw];
+        case PSMT4: case PSMT4HL: case PSMT4HH: return pal[(p.csa * 16 + raw) & 255u];
+        default: return expand16(raw, p.texaLo, p.texaHi, true);   // 16-bit
         }
     }
     u = min(u, p.tw - 1); v = min(v, p.th - 1);              // a region clamp can reach past the texture

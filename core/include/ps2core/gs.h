@@ -250,6 +250,7 @@ private:
     uint64_t palKey_ = ~0ull;
     uint32_t clutVersion_ = 0;
     void markPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, bool drawn = true, bool byUpload = false);   // [x0,x1) x [y0,y1)
+    static void texRegion(const PixSetup& p, uint32_t type, const Vertex* v, int& x0, int& y0, int& x1, int& y1);
     void protectPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1);   // read by queued drawing: not to be overwritten yet
     bool rectDirty(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) const;   // drawn by queued prims?
     std::vector<std::unique_ptr<TexEntry>> retired_;
@@ -265,8 +266,8 @@ private:
     void storeTexture(uint64_t key, std::unique_ptr<TexEntry> e);   // replaced textures queued primitives may still use
     void markDrawn(int x0, int y0, int x1, int y1);
     const TexEntry* cachedTexture();
-    uint32_t texelVram(const PixSetup& p, int u, int v) const { return texelVram(p, texa_, u, v); }
-    uint32_t texelVram(const PixSetup& p, uint64_t texa, int u, int v) const;
+    uint32_t texelVram(const PixSetup& p, int u, int v) const { return texelVram(p, texa_, nullptr, u, v); }
+    uint32_t texelVram(const PixSetup& p, uint64_t texa, const uint32_t* pal, int u, int v) const;
     // Fills a cache entry from VRAM (texels, or palette indices for 4/8-bit textures).
     void decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa) const;
     void changedRects(const PixSetup& p, const std::vector<uint16_t>& pages, const std::vector<uint32_t>& gens, std::vector<int>& rects, size_t& texels) const;
@@ -354,13 +355,14 @@ private:
     void renderLoop();
     uint64_t renderBatch(const Batch& b);
     uint64_t renderJobs(const Batch& b, size_t from, size_t to);
+    uint64_t renderRange(const Batch& b, size_t from, size_t to);   // no render-to-texture hazard inside
     size_t vramTexHazard(const Batch& b, size_t from, size_t to) const;
     std::unique_ptr<GpuRenderer> gpu_;
     bool useGpu_ = false;
     std::vector<GpuState> gpuStates_; std::vector<GpuPrim> gpuPrims_; std::vector<uint32_t> gpuPals_, gpuTexels_;
-    void gpuFinish() const;                          // wait for queued GPU runs
+    void gpuFinish(uint64_t seq = ~0ull) const;                          // wait for queued GPU runs
     bool gpuQueued_ = false;                         // GPU runs queued and not waited for
-    uint64_t gpuBusy_[8] = {};                       // pages those runs may still draw into
+    uint64_t gpuWrSeq_[512] = {}, gpuRdSeq_[512] = {};   // newest queued run drawing into / sampling each page
     bool drawOnGpu(const Batch& b, size_t from, size_t to);
     uint64_t renderBatchGpu(const Batch& b);
     void submit();                                // hand the queue to the render thread

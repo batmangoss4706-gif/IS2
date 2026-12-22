@@ -198,3 +198,18 @@ EE block engine (core/src/ee.cpp, "Block engine" section; tests/ee_block_unit.cp
   built or run on a real Metal device.
 - VU1 callgrind (garage): ~97 host instructions per pair, spread evenly (decode, flag ring,
   odd-operand checks, branch bookkeeping). Next: pre-decoded microprograms.
+
+## City collapse on the phone fixed in replay (2026-12-22)
+
+- Phone log (GPU on, city): 0.4-0.9 fps, ~2,890 GPU runs and ~2,850 waits per game frame. Cause:
+  MC3's speed blur while accelerating (PC script drive-city.bat, `--record-on-sprites`): ~3,000
+  8x8 sprites per frame copying the picture's alpha byte, as PSMT8H "1024x1024" textures.
+- Fixes: page tracking uses the texels a primitive can really reach (GS::texRegion); indexed
+  textures can be sampled straight from VRAM on the GPU; huge high-byte textures always are;
+  no flush after VRAM-sampled primitives; runs split at write-after-read hazards too; the CPU
+  waits only for the run it depends on (per-page run numbers); Metal packs up to 32 runs per
+  command buffer in reused memory chunks.
+- Effect replay (40 vblanks): 57,734 -> 3,228 runs, 56,924 -> 930 waits; same pictures.
+- Bug found on the way: a queued CLUT load did not protect the palette's page from a direct
+  upload. Seen as rare wrong road colours; random timing delays reproduced it (5/16 runs), 0/30 after.
+- Still software-checked only (tools/gpu_emu). Real Metal numbers: next phone log.

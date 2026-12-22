@@ -407,6 +407,11 @@ void GS::loadClut(uint64_t tex0) {
             op.at = batch_.size(); op.e = nullptr; op.clut = 1; op.tex0 = tex0; op.texclut = texclut_;
             decodes_.push_back(std::move(op));
             ++clutOpsCur_;
+            // Its colours must not be overwritten (by a direct upload) before it has read them.
+            if (csm2) {
+                const int x0 = static_cast<int>(bits(texclut_, 6, 6) * 16), y0 = static_cast<int>(bits(texclut_, 12, 10));
+                protectPages(cp, cbp, std::max<uint32_t>(1, bits(texclut_, 0, 6)), x0, y0, x0 + static_cast<int>(n), y0 + 1);
+            } else protectPages(cp, cbp, 1, 0, 0, 16, 16);
             return;
         }
         if (dirty) flush(kSyncClut);
@@ -842,11 +847,13 @@ void GS::enqueuePrim(uint32_t type, const Vertex* v) {
     y0 = std::max({y0, p.scy0, 0}); y1 = std::min({y1, p.scy1 + 1, 2048});
     if (x1 <= x0 || y1 <= y0) return;
     markDrawn(x0, y0, x1, y1);
-    if (p.tme && !tex_)                           // texels read from VRAM when it is drawn
-        protectPages(p.tpsm, p.tbp, p.tbw, 0, 0, std::max(p.tw, p.maxU + 1), std::max(p.th, p.maxV + 1));
+    if (p.tme && !tex_) {                         // texels read from VRAM when it is drawn
+        int u0, v0, u1, v1; texRegion(p, type, v, u0, v0, u1, v1);
+        protectPages(p.tpsm, p.tbp, p.tbw, u0, v0, u1, v1);
+    }
     // The draw state, shared with the previous primitive when nothing changed.
     const uint32_t* pal = nullptr;
-    if (tex_ && tex_->indexed) {
+    if (p.tme && (tex_ ? tex_->indexed : isIndexed(p.tpsm))) {
         if (batchPalKey_ != palKey_ || batchPals_.empty()) {
             batchPals_.emplace_back(new uint32_t[256]);
             if (clutBusy()) {                                         // converted in order on the render thread
@@ -878,9 +885,9 @@ void GS::enqueuePrim(uint32_t type, const Vertex* v) {
     for (int k = 0; k < 3; ++k) j.v[k] = v[std::min(k, n - 1)];
     batch_.push_back(j);
     batchArea_ += j.area;
-    // Texels read straight from VRAM use registers that may change: draw those now.
-    if (p.tme && !tex_) flush(kSyncVramTexel);
-    else if (batch_.size() >= 8192) submit();
+    // (Texels read straight from VRAM need no flush: the state holds everything they
+    // depend on, and the pages they read are protected from later uploads.)
+    if (batch_.size() >= 8192) submit();
     else if (async_ && batchArea_ >= (useGpu_ ? 400000u : 24000u) && submitted_ - flyDone_.load(std::memory_order_acquire) < static_cast<uint64_t>(kFly)) submit();   // render is idle: keep it busy
 }
 
@@ -901,23 +908,21 @@ uint64_t GS::drawJob(const std::vector<DrawState>& states, const PrimJob& j, int
 // the pages they draw to, doesn't re-decode a texture they use, and they don't read
 // textures straight from VRAM.
 uint64_t GS::renderBatchGpu(const Batch& b) {
-    uint64_t total = 0, pages[8] = {};
+    // Pages the pending primitives draw into, and pages they read textures from.
+    uint64_t total = 0, pages[8] = {}, reads[8] = {};
     size_t start = 0, seen = 0;
-    bool vramTex = false;
     std::vector<const void*> used;                           // textures and palettes the pending primitives use
-    auto pageRange = [&](uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, bool set) {
+    auto markRange = [&](uint64_t* m, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
         x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
-        if (x1 <= x0 || y1 <= y0) return false;
+        if (x1 <= x0 || y1 <= y0) return;
         int pw, ph, perBw; pageGeom(psm, pw, ph, perBw);
         const int bwPages = std::max<int>(1, static_cast<int>(bw) * perBw / 2);
         const int base = static_cast<int>(bp / 32), extra = (bp & 31) ? 1 : 0;
         for (int py = y0 / ph; py <= (y1 - 1) / ph; ++py)
             for (int px = x0 / pw; px <= (x1 - 1) / pw + extra; ++px) {
                 const int pg = (base + py * bwPages + px) & 511;
-                if (set) pages[pg >> 6] |= 1ull << (pg & 63);
-                else if ((pages[pg >> 6] >> (pg & 63)) & 1) return true;
+                m[pg >> 6] |= 1ull << (pg & 63);
             }
-        return false;
     };
     auto addJobs = [&](size_t to) {
         for (; seen < to; ++seen) {
@@ -932,22 +937,28 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
             }
             x0 = std::max(x0, ps.scx0); x1 = std::min(x1, ps.scx1 + 1);
             y0 = std::max(y0, std::max(ps.scy0, j.y0)); y1 = std::min(y1, std::min(ps.scy1 + 1, j.y1));
-            pageRange(ps.fpsm, ps.fbp, ps.fbw, x0, y0, x1, y1, true);
-            if (ps.zte) pageRange(ps.zpsm, ps.zbp, ps.fbw, x0, y0, x1, y1, true);
+            markRange(pages, ps.fpsm, ps.fbp, ps.fbw, x0, y0, x1, y1);
+            if (ps.zte) markRange(pages, ps.zpsm, ps.zbp, ps.fbw, x0, y0, x1, y1);
             if (ps.tme && !st.tex) {
-                vramTex = true;
                 // The texture is read from VRAM when drawn: CPU steps must not change it before.
-                pageRange(ps.tpsm, ps.tbp, ps.tbw, 0, 0, std::max(ps.tw, ps.maxU + 1), std::max(ps.th, ps.maxV + 1), true);
+                int u0, v0, u1, v1; texRegion(ps, j.type, j.v, u0, v0, u1, v1);
+                markRange(reads, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);
             }
             if (st.tex && (used.empty() || used.back() != st.tex)) used.push_back(st.tex);
             if (st.pal && (used.empty() || used.back() != st.pal)) used.push_back(st.pal);
         }
     };
-    uint64_t* busy = const_cast<GS*>(this)->gpuBusy_;       // pages queued GPU runs may still draw into
+    GS* self = const_cast<GS*>(this);
     auto flushTo = [&](size_t to) {
         total += renderJobs(b, start, to);
-        if (gpuQueued_) for (int i = 0; i < 8; ++i) busy[i] |= pages[i];
-        start = seen = to; vramTex = false; used.clear(); std::memset(pages, 0, sizeof pages);
+        if (gpuQueued_) {
+            const uint64_t seq = gpu_->lastSeq();
+            for (int pg = 0; pg < 512; ++pg) {
+                if ((pages[pg >> 6] >> (pg & 63)) & 1) self->gpuWrSeq_[pg] = seq;
+                if ((reads[pg >> 6] >> (pg & 63)) & 1) self->gpuRdSeq_[pg] = seq;
+            }
+        }
+        start = seen = to; used.clear(); std::memset(pages, 0, sizeof pages); std::memset(reads, 0, sizeof reads);
     };
     auto inMask = [&](const uint64_t* m, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
         x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
@@ -962,37 +973,46 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
             }
         return false;
     };
-    // Does this CPU step read or write VRAM the GPU may still be drawing into?
-    auto touchesBusy = [&](const Batch::Decode& d) {
-        if (!gpuQueued_) return false;
-        if (d.display) return true;
-        if (d.clut == 2) return false;
+    auto newest = [&](const uint64_t* seqs, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
+        uint64_t m[8] = {}, r = 0;
+        markRange(m, psm, bp, bw, x0, y0, x1, y1);
+        for (int pg = 0; pg < 512; ++pg) if ((m[pg >> 6] >> (pg & 63)) & 1) r = std::max(r, seqs[pg]);
+        return r;
+    };
+    // The newest queued GPU run whose drawing this CPU step must see (or not overtake); 0: none.
+    auto dependsOn = [&](const Batch::Decode& d) -> uint64_t {
+        if (!gpuQueued_ || d.clut == 2) return 0;
+        if (d.display) return ~0ull;
         if (d.clut == 1) {
             const uint32_t cpsm = bits(d.tex0, 51, 4);
-            return bits(d.tex0, 55, 1) != 0 || inMask(busy, cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16, bits(d.tex0, 37, 14), 1, 0, 0, 16, 16);
+            if (bits(d.tex0, 55, 1) != 0) return ~0ull;
+            return newest(gpuWrSeq_, cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16, bits(d.tex0, 37, 14), 1, 0, 0, 16, 16);
         }
         if (d.upload) {
             const uint64_t bb = d.trx.bitbltbuf, tp = d.trx.trxpos, tr = d.trx.trxreg;
             const int dx = static_cast<int>(bits(tp, 32, 11)), dy = static_cast<int>(bits(tp, 48, 11));
-            return inMask(busy, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy,
-                          dx + static_cast<int>(bits(tr, 0, 12)), dy + static_cast<int>(bits(tr, 32, 12)));
+            const int ex = dx + static_cast<int>(bits(tr, 0, 12)), ey = dy + static_cast<int>(bits(tr, 32, 12));
+            return std::max(newest(gpuWrSeq_, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey),
+                            newest(gpuRdSeq_, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey));
         }
-        for (uint16_t pg : d.e->pages) if ((busy[pg >> 6] >> (pg & 63)) & 1) return true;
-        return false;
+        uint64_t r = 0;
+        for (uint16_t pg : d.e->pages) r = std::max(r, gpuWrSeq_[pg]);
+        return r;
     };
     for (const Batch::Decode& d : b.decodes) {
         addJobs(d.at);
         if (start < d.at) {
-            bool conflict = vramTex || d.display;
+            bool conflict = d.display;
             if (!conflict && d.clut == 1) {
                 // CLUT load: reads 16x16 (8-bit) or 8x2 (4-bit) colours at CBP.
                 const uint32_t cpsm = bits(d.tex0, 51, 4), csm2 = bits(d.tex0, 55, 1);
-                conflict = csm2 || pageRange(cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16, bits(d.tex0, 37, 14), 1, 0, 0, 16, 16, false);
+                conflict = csm2 || inMask(pages, cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16, bits(d.tex0, 37, 14), 1, 0, 0, 16, 16);
             } else if (!conflict && d.upload) {
                 const uint64_t bb = d.trx.bitbltbuf, tp = d.trx.trxpos, tr = d.trx.trxreg;
                 const int dx = static_cast<int>(bits(tp, 32, 11)), dy = static_cast<int>(bits(tp, 48, 11));
-                conflict = pageRange(bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy,
-                                     dx + static_cast<int>(bits(tr, 0, 12)), dy + static_cast<int>(bits(tr, 32, 12)), false);
+                const int ex = dx + static_cast<int>(bits(tr, 0, 12)), ey = dy + static_cast<int>(bits(tr, 32, 12));
+                conflict = inMask(pages, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey) ||
+                           inMask(reads, bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, ex, ey);
             } else if (!conflict && d.clut == 2) {
                 conflict = std::find(used.begin(), used.end(), static_cast<const void*>(d.pal)) != used.end();
             } else if (!conflict) {
@@ -1001,12 +1021,11 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
             }
             if (conflict) flushTo(d.at);
         }
-        if (touchesBusy(d)) gpuFinish();
+        if (const uint64_t dep = dependsOn(d)) gpuFinish(dep);
         if (d.upload) {
             Trx t = d.trx;
             for (uint64_t w : d.words) trxWord(t, w, true);
         } else if (d.display) {
-            GS* self = const_cast<GS*>(this);
             self->dispOk_ = readDisplay(d.words.data(), self->dispBuf_, self->dispW_, self->dispH_);
             self->dispReady_.store(true, std::memory_order_release);
         } else if (d.clut == 1) {
@@ -1024,15 +1043,16 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
     return total;
 }
 
-void GS::gpuFinish() const {
+void GS::gpuFinish(uint64_t seq) const {
     if (!gpuQueued_) return;
     GS* self = const_cast<GS*>(this);
     const auto t0 = std::chrono::steady_clock::now();
-    gpu_->finish();
+    const bool waited = gpu_->finish(seq);
     self->gpuWaitSecs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    ++self->gpuFinishes;
+    if (waited) ++self->gpuFinishes;
+    if (seq != ~0ull) return;                                // older runs only: the rest is still queued
     self->gpuQueued_ = false;
-    std::memset(self->gpuBusy_, 0, sizeof gpuBusy_);
+    std::memset(self->gpuWrSeq_, 0, sizeof gpuWrSeq_); std::memset(self->gpuRdSeq_, 0, sizeof gpuRdSeq_);
 }
 
 uint64_t GS::renderBatch(const Batch& b) {
@@ -1068,7 +1088,7 @@ size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to) const {
     bool any = false;
     for (size_t k = from; k < to && !any; ++k) { const DrawState& st = b.states[b.jobs[k].state]; any = st.ps.tme && !st.tex; }
     if (!any) return to;
-    uint64_t drawn[8] = {};
+    uint64_t drawn[8] = {}, read[8] = {};
     auto pages = [&](uint64_t* m, bool test, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
         x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
         if (x1 <= x0 || y1 <= y0) return false;
@@ -1086,15 +1106,21 @@ size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to) const {
     for (size_t k = from; k < to; ++k) {
         const PrimJob& j = b.jobs[k];
         const PixSetup& ps = b.states[j.state].ps;
-        if (k > from && ps.tme && !b.states[j.state].tex &&
-            pages(drawn, true, ps.tpsm, ps.tbp, ps.tbw, 0, 0, std::max(ps.tw, ps.maxU + 1), std::max(ps.th, ps.maxV + 1)))
-            return k;
+        const bool vt = ps.tme && !b.states[j.state].tex;
+        int u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+        if (vt) texRegion(ps, j.type, j.v, u0, v0, u1, v1);
+        if (k > from && vt && pages(drawn, true, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1)) return k;
         const int nv = j.type <= 0 ? 1 : (j.type <= 2 || j.type == 6) ? 2 : 3;
         int x0 = 4096, x1 = -1;
-        for (int i = 0; i < nv; ++i) { x0 = std::min(x0, j.v[i].x >> 4); x1 = std::max(x1, (j.v[i].x >> 4) + 2); }
+        for (int i = 0; i < nv; ++i) { x0 = std::min(x0, (j.v[i].x >> 4) - 1); x1 = std::max(x1, (j.v[i].x >> 4) + 2); }
         x0 = std::max(x0, ps.scx0); x1 = std::min(x1, ps.scx1 + 1);
+        const bool wz = ps.zte && !ps.zmsk;
+        // ... or that draws over pages an earlier one still samples.
+        if (k > from && (pages(read, true, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) ||
+                         (wz && pages(read, true, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1)))) return k;
         pages(drawn, false, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1);
-        if (ps.zte && !ps.zmsk) pages(drawn, false, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1);
+        if (wz) pages(drawn, false, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1);
+        if (vt) pages(read, false, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);
     }
     return to;
 }
@@ -1102,7 +1128,15 @@ size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to) const {
 uint64_t GS::renderJobs(const Batch& b, size_t from, size_t to) {
     if (from >= to) return 0;
     const size_t cut = vramTexHazard(b, from, to);
-    if (cut < to) return renderJobs(b, from, cut) + renderJobs(b, cut, to);   // the GPU keeps the order
+    if (cut < to) {                                          // the GPU keeps the order
+        uint64_t n = 0;
+        for (size_t at = from, end = cut; at < to; at = end, end = vramTexHazard(b, at, to)) n += renderRange(b, at, end);
+        return n;
+    }
+    return renderRange(b, from, to);
+}
+
+uint64_t GS::renderRange(const Batch& b, size_t from, size_t to) {
     static const bool check = std::getenv("PS2_GPU_CHECK") != nullptr;
     if (useGpu_ && check) {
         // Debug: draw the run both ways and report where the GPU path differs.
@@ -1358,6 +1392,37 @@ void pageGeom(uint32_t psm, int& pw, int& ph, int& perBw) {
 }
 }
 
+// Texels [x0,x1) x [y0,y1) a primitive can sample (after wrapping/clamping). MC3's speed
+// blur draws 8x8 sprites from "1024x1024" textures: taking the whole texture would make
+// every sprite look like it reads all of VRAM.
+void GS::texRegion(const PixSetup& p, uint32_t type, const Vertex* v, int& x0, int& y0, int& x1, int& y1) {
+    x0 = 0; y0 = 0; x1 = std::max(p.tw, p.maxU + 1); y1 = std::max(p.th, p.maxV + 1);
+    const int n = type == 0 ? 1 : (type >= 3 && type <= 5) ? 3 : 2;
+    float u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f;
+    for (int k = 0; k < n; ++k) {
+        float u, w;
+        if (p.fst) { u = v[k].u / 16.0f; w = v[k].v / 16.0f; }
+        else {
+            const float q = type == 6 ? v[1].q : v[k].q;
+            if (!(q > 1e-20f)) return;                        // perspective bounds need one sign of Q
+            u = v[k].s / q * p.scaleU; w = v[k].t / q * p.scaleV;
+        }
+        if (!(std::fabs(u) < 1e6f) || !(std::fabs(w) < 1e6f)) return;
+        u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, w); v1 = std::max(v1, w);
+    }
+    const float half = p.linear ? 0.5f : 0.0f; const int extra = p.linear ? 2 : 1;
+    auto axis = [&](float lo, float hi, uint32_t mode, int size, int mn, int mx, int& a, int& b) {
+        int l = static_cast<int>(std::floor(lo - half)), h = static_cast<int>(std::floor(hi - half)) + extra;
+        if (mode == 0) { if (l < 0 || h > size) return; l = std::max(l - 1, 0); h = std::min(h + 1, size); }   // wraps: all of it
+        else if (mode == 1) { l = std::clamp(l - 1, 0, size - 1); h = std::clamp(h + 1, 1, size); }
+        else if (mode == 2) { mx = std::max(mn, mx); l = std::clamp(l - 1, mn, mx); h = std::clamp(h + 1, mn + 1, mx + 1); }
+        else return;
+        a = l; b = std::max(l + 1, h);
+    };
+    axis(u0, u1, p.wmS, p.tw, p.minU, p.maxU, x0, x1);
+    axis(v0, v1, p.wmT, p.th, p.minV, p.maxV, y0, y1);
+}
+
 void GS::protectPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
     x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
     if (x1 <= x0 || y1 <= y0) return;
@@ -1418,6 +1483,9 @@ const GS::TexEntry* GS::cachedTexture() {
     const uint32_t psm = p.tpsm;
     const bool indexed = psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH;
     const bool texaDep = !indexed && psm != PSMCT32 && psm != PSMZ32;
+    // The alpha byte of a picture used as a huge texture is a screen effect copying it in
+    // small pieces: decoding all of it would cost far more than the few texels used.
+    if ((psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH) && p.tw * p.th >= (1 << 18) && !rtOff_) { ++stats.texVram; return nullptr; }
     uint64_t key = p.tbp | (static_cast<uint64_t>(p.tbw) << 14) | (static_cast<uint64_t>(psm) << 20) |
                    (static_cast<uint64_t>(__builtin_ctz(p.tw)) << 26) | (static_cast<uint64_t>(__builtin_ctz(p.th)) << 30);
     if (texaDep) key |= (texa_ & 0x1FFFFull) << 34 | ((texa_ >> 32) & 0xFFull) << 51;
@@ -1438,7 +1506,7 @@ const GS::TexEntry* GS::cachedTexture() {
         bool redrawn = false;                                 // changed by drawing, not uploads
         for (size_t k = 0; k < e->pages.size(); ++k) if (pageGen_[e->pages[k]] != e->gens[k] && pageDrawn_[e->pages[k]]) redrawn = true;
         if (redrawn && pagesDirtyInBatch(e->pages)) {
-            if (++rtCount_[key] >= 3 && !indexed && !rtOff_) { ++stats.texVram; return nullptr; }
+            if (++rtCount_[key] >= 3 && !rtOff_) { ++stats.texVram; return nullptr; }
         } else rtCount_.erase(key);
         auto bytesOf = [](const TexEntry& t) { return t.rgba.size() * 4 + t.idx.size(); };
         if (e->content && !pagesDirtyInBatch(e->pages)) {
@@ -1641,7 +1709,7 @@ void GS::decodeRect(TexEntry& e, const PixSetup& p, uint64_t texa, int u0, int v
             for (int u = u0; u < u1; ++u) e.idx[static_cast<size_t>(v) * p.tw + u] = static_cast<uint8_t>(readPixel(p.tpsm, p.tbp, p.tbw, u & 2047, v & 2047));
     } else {
         for (int v = v0; v < v1; ++v)
-            for (int u = u0; u < u1; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, u, v);
+            for (int u = u0; u < u1; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, nullptr, u, v);
     }
 }
 
@@ -1657,7 +1725,7 @@ void GS::decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa) const {
         e.idx.clear(); e.idx.shrink_to_fit();
         e.rgba.resize(n);
         for (int v = 0; v < p.th; ++v)
-            for (int u = 0; u < p.tw; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, u, v);
+            for (int u = 0; u < p.tw; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, nullptr, u, v);
     }
 }
 
@@ -1690,7 +1758,7 @@ void GS::setupPixel() {
     p.pabe = pabe_ & 1; p.fba = c.fba & 1; p.colclamp = colclamp_ & 1;
     p.fogR = fogcol_ & 255; p.fogG = (fogcol_ >> 8) & 255; p.fogB = (fogcol_ >> 16) & 255;
     tex_ = p.tme ? cachedTexture() : nullptr;
-    if (tex_ && tex_->indexed) {
+    if (p.tme && (tex_ ? tex_->indexed : isIndexed(p.tpsm))) {
         const uint64_t pk = clutVersion_ | (static_cast<uint64_t>(p.cpsm) << 32) | ((texa_ & 0x1FFFFull) << 36) | (((texa_ >> 32) & 0xFFull) << 53);
         if (pk != palKey_) {
             palKey_ = pk;
@@ -1703,7 +1771,7 @@ void GS::setupPixel() {
 
 PS2_INLINE uint32_t GS::texelFast(const DrawState& st, int u, int v) const {
     const TexEntry* e = st.tex;
-    if (!e) return texelVram(st.ps, st.texa, u, v);
+    if (!e) return texelVram(st.ps, st.texa, st.pal, u, v);
     const PixSetup& p = st.ps;
     switch (p.wmS) {
     case 0: u &= p.tw - 1; break;
@@ -1726,7 +1794,7 @@ PS2_INLINE uint32_t GS::texelFast(const DrawState& st, int u, int v) const {
     return st.pal[idx];
 }
 
-uint32_t GS::texelVram(const PixSetup& p, uint64_t texa, int u, int v) const {
+uint32_t GS::texelVram(const PixSetup& p, uint64_t texa, const uint32_t* pal, int u, int v) const {
     auto wrap = [](int x, int size, uint32_t mode, int mn, int mx) {
         switch (mode) {
         case 0: return x & (size - 1);
@@ -1749,6 +1817,7 @@ uint32_t GS::texelVram(const PixSetup& p, uint64_t texa, int u, int v) const {
     default: {
         uint32_t idx = readPixel(p.tpsm, p.tbp, p.tbw, ux, vy);
         if (p.tpsm == PSMT4 || p.tpsm == PSMT4HL || p.tpsm == PSMT4HH) idx = (p.csa * 16 + idx) & 255;
+        if (pal) return pal[idx];                        // converted when the primitive was queued
         const uint32_t e = clut_[idx];
         return p.cpsm == 0 ? e : expand16(e, texa, true);
     }
@@ -2246,7 +2315,7 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
                                               f == PSMZ32 || f == PSMZ24 || f == PSMZ16 || f == PSMZ16S; };
         if (!fmtOk(ps.fpsm) || (ps.zte && !fmtOk(ps.zpsm))) return false;
         const bool vramTex = ps.tme && !st.tex;               // texels straight from VRAM
-        if (vramTex && isIndexed(ps.tpsm)) return false;      // (with a palette: CPU)
+        if (vramTex && isIndexed(ps.tpsm) && !st.pal) return false;
         int si = stateMap[j.state];
         if (si < 0) {
             GpuState g{};

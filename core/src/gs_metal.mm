@@ -5,8 +5,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
-#include <atomic>
-#include <thread>
+#include <cstring>
+#include <deque>
 #include <cstring>
 #include <vector>
 
@@ -23,10 +23,7 @@ struct RunInfo { int32_t left, top, right, bottom; uint32_t tilesX; uint32_t pad
 
 class MetalRenderer : public GpuRenderer {
 public:
-    ~MetalRenderer() override {
-        finish();                                        // completion handlers point at this
-        while (inFlight_.load() > 0) std::this_thread::yield();
-    }
+    ~MetalRenderer() override { finish(~0ull); }
     bool init(uint32_t* vram, size_t bytes, std::string* why) {
         dev_ = MTLCreateSystemDefaultDevice();
         if (!dev_) { if (why) *why = "no Metal device"; return false; }
@@ -46,15 +43,23 @@ public:
 
     bool draw(const GpuRun& run) override {
         const bool ok = submit(run);
-        finish();
+        finish(~0ull);
         return ok && !failed_;
     }
     bool submit(const GpuRun& run) override {
         @autoreleasepool { return submitRun(run); }      // called on the GS render thread, which has no pool
     }
-    void finish() override {
+    uint64_t lastSeq() const override { return seq_; }
+    bool finish(uint64_t seq) override {
         @autoreleasepool {
-            if (last_) { [last_ waitUntilCompleted]; last_ = nil; }
+            if (open_ && (seq == ~0ull || openFirst_ <= seq)) commitOpen();
+            bool waited = false;
+            while (!flights_.empty() && flights_.front().first <= seq) {
+                Flight& f = flights_.front();
+                if (f.cb.status < MTLCommandBufferStatusCompleted) { [f.cb waitUntilCompleted]; waited = true; }
+                retire();
+            }
+            return waited;
         }
     }
     bool submitRun(const GpuRun& run) {
@@ -81,46 +86,36 @@ public:
             for (int ty = ty0; ty <= ty1; ++ty) for (int tx = tx0; tx <= tx1; ++tx) list_[fill_[ty * tilesX + tx]++] = i;
         }
         RunInfo info{run.left, run.top, run.right, run.bottom, tilesX, {0, 0, 0}};
-        // Each queued run gets buffers of its own (the GPU may still read the last ones);
-        // Metal frees them when the run's command buffer is done.
-        auto make = [&](const void* data, size_t bytes) -> id<MTLBuffer> {
-            const size_t len = std::max<size_t>(bytes, 16);
-            if (data && bytes) return [dev_ newBufferWithBytes:data length:len options:MTLResourceStorageModeShared];
-            return [dev_ newBufferWithLength:len options:MTLResourceStorageModeShared];
-        };
-        id<MTLBuffer> states = make(run.states, run.nStates * sizeof(GpuState));
-        id<MTLBuffer> prims = make(run.prims, run.nPrims * sizeof(GpuPrim));
-        id<MTLBuffer> pals = make(run.pals, std::max<uint32_t>(1, run.nPals) * 256 * 4);
-        id<MTLBuffer> tileStart = make(counts_.data(), counts_.size() * 4);
-        id<MTLBuffer> tileList = make(list_.data(), list_.size() * 4);
-        id<MTLBuffer> texels = make(run.texels, static_cast<size_t>(run.nTexels) * 4);
-        if (!states || !prims || !pals || !tileStart || !tileList || !texels) return false;
-        // Keep the amount queued bounded (memory): past a few runs, wait for the oldest.
-        if (inFlight_.load() >= 8 && last_) [last_ waitUntilCompleted];
-        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        [e setComputePipelineState:pipe_];
-        [e setBuffer:vram_ offset:0 atIndex:0];
-        [e setBuffer:vram_ offset:0 atIndex:1];
-        [e setBytes:&info length:sizeof info atIndex:2];
-        [e setBuffer:states offset:0 atIndex:3];
-        [e setBuffer:prims offset:0 atIndex:4];
-        [e setBuffer:pals offset:0 atIndex:5];
-        [e setBuffer:tileStart offset:0 atIndex:6];
-        [e setBuffer:tileList offset:0 atIndex:7];
-        [e setBuffer:texels offset:0 atIndex:8];
-        [e dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(w), static_cast<NSUInteger>(h), 1)
+        // The run's data goes into memory chunks owned by the command buffer being filled;
+        // they are reused once it is done.
+        Slice states, prims, pals, tileStart, tileList, texels;
+        if (!put(states, run.states, run.nStates * sizeof(GpuState)) || !put(prims, run.prims, run.nPrims * sizeof(GpuPrim)) ||
+            !put(pals, run.pals, std::max<uint32_t>(1, run.nPals) * 256 * 4) || !put(tileStart, counts_.data(), counts_.size() * 4) ||
+            !put(tileList, list_.data(), list_.size() * 4) || !put(texels, run.texels, static_cast<size_t>(run.nTexels) * 4)) return false;
+        if (!open_) {
+            open_ = [queue_ commandBuffer];
+            enc_ = [open_ computeCommandEncoder];            // serial: each dispatch sees the ones before it
+            if (!open_ || !enc_) { open_ = nil; enc_ = nil; return false; }
+            [enc_ setComputePipelineState:pipe_];
+            [enc_ setBuffer:vram_ offset:0 atIndex:0];
+            [enc_ setBuffer:vram_ offset:0 atIndex:1];
+            openFirst_ = seq_ + 1; openRuns_ = 0;
+        }
+        [enc_ setBytes:&info length:sizeof info atIndex:2];
+        [enc_ setBuffer:states.buf offset:states.off atIndex:3];
+        [enc_ setBuffer:prims.buf offset:prims.off atIndex:4];
+        [enc_ setBuffer:pals.buf offset:pals.off atIndex:5];
+        [enc_ setBuffer:tileStart.buf offset:tileStart.off atIndex:6];
+        [enc_ setBuffer:tileList.buf offset:tileList.off atIndex:7];
+        [enc_ setBuffer:texels.buf offset:texels.off atIndex:8];
+        [enc_ dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(w), static_cast<NSUInteger>(h), 1)
             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-        [e endEncoding];
-        inFlight_.fetch_add(1);
-        std::atomic<int>* inFlight = &inFlight_;
-        std::atomic<bool>* failed = &failed_;
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (done.status != MTLCommandBufferStatusCompleted) failed->store(true);
-            inFlight->fetch_sub(1);
-        }];
-        [cb commit];
-        last_ = cb;                                      // a queue runs its command buffers in order
+        ++seq_; ++openRuns_;
+        while (!flights_.empty() && flights_.front().cb.status >= MTLCommandBufferStatusCompleted) retire();
+        // Send it when the GPU has nothing to do, or enough has piled up.
+        if (flights_.empty() || openRuns_ >= 32 || openBytes_ > (24u << 20)) commitOpen();
+        // Keep the memory queued bounded.
+        while (flights_.size() > 6) { [flights_.front().cb waitUntilCompleted]; retire(); }
         return true;
     }
     const char* name() const override { return name_.c_str(); }
@@ -131,9 +126,46 @@ private:
     id<MTLComputePipelineState> pipe_ = nil;
     id<MTLCommandQueue> queue_ = nil;
     id<MTLBuffer> vram_ = nil;
-    id<MTLCommandBuffer> last_ = nil;                    // the newest queued run
-    std::atomic<int> inFlight_{0};
-    std::atomic<bool> failed_{false};
+    static constexpr size_t kChunk = 4u << 20;
+    struct Slice { id<MTLBuffer> buf = nil; size_t off = 0; };
+    struct Flight { id<MTLCommandBuffer> cb = nil; uint64_t first = 0; std::vector<id<MTLBuffer>> chunks; };   // first: its first run
+    std::deque<Flight> flights_;                         // committed, oldest first
+    std::vector<id<MTLBuffer>> free_, openChunks_;       // spare chunks; those of the open command buffer
+    size_t chunkUsed_ = 0, openBytes_ = 0;
+    id<MTLCommandBuffer> open_ = nil;                    // being filled, not sent yet
+    id<MTLComputeCommandEncoder> enc_ = nil;
+    uint64_t seq_ = 0, openFirst_ = 0;
+    int openRuns_ = 0;
+    bool failed_ = false;
+
+    bool put(Slice& s, const void* data, size_t bytes) {
+        const size_t len = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
+        if (openChunks_.empty() || chunkUsed_ + len > openChunks_.back().length) {
+            id<MTLBuffer> c = nil;
+            if (len <= kChunk && !free_.empty()) { c = free_.back(); free_.pop_back(); }
+            else c = [dev_ newBufferWithLength:std::max(kChunk, len) options:MTLResourceStorageModeShared];
+            if (!c) return false;
+            openChunks_.push_back(c); chunkUsed_ = 0;
+        }
+        s.buf = openChunks_.back(); s.off = chunkUsed_;
+        if (data && bytes) std::memcpy(static_cast<uint8_t*>(s.buf.contents) + s.off, data, bytes);
+        chunkUsed_ += len; openBytes_ += len;
+        return true;
+    }
+    void commitOpen() {
+        if (!open_) return;
+        [enc_ endEncoding];
+        [open_ commit];
+        Flight f; f.cb = open_; f.first = openFirst_; f.chunks.swap(openChunks_);
+        flights_.push_back(std::move(f));
+        open_ = nil; enc_ = nil; chunkUsed_ = openBytes_ = 0; openRuns_ = 0;
+    }
+    void retire() {                                      // the oldest one is done
+        Flight& f = flights_.front();
+        if (f.cb.status != MTLCommandBufferStatusCompleted) failed_ = true;
+        for (id<MTLBuffer> c : f.chunks) if (c.length == kChunk && free_.size() < 12) free_.push_back(c);
+        flights_.pop_front();
+    }
     std::vector<uint32_t> counts_, fill_, list_;
 };
 

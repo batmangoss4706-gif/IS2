@@ -80,8 +80,11 @@ public:
     // The run's data is copied, so the caller may reuse it at once. VRAM may only be
     // touched again by the CPU after finish(). By default the same as draw().
     virtual bool submit(const GpuRun& run) { return draw(run); }
-    // Waits until every queued run has been drawn into VRAM.
-    virtual void finish() {}
+    // Runs are numbered 1, 2, 3... as they are queued. lastSeq() is the newest one's number;
+    // finish(seq) waits until that run and all before it are in VRAM (~0: every run) and
+    // returns false if there was nothing to wait for.
+    virtual uint64_t lastSeq() const { return 0; }
+    virtual bool finish(uint64_t seq = ~0ull) { (void)seq; return false; }
     virtual const char* name() const = 0;
     // vram must stay valid and page aligned, bytes a multiple of the page size.
     static std::unique_ptr<GpuRenderer> create(uint32_t* vram, size_t bytes, std::string* why);

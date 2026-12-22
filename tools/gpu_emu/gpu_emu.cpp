@@ -39,27 +39,34 @@ public:
     // difference in the pictures.
     bool submit(const GpuRun& run) override {
         static const bool defer = std::getenv("PS2_GPU_EMU_DEFER") != nullptr;
+        ++seq_;
         if (!defer) return draw(run);
         Saved sv;
         sv.states.assign(run.states, run.states + run.nStates); sv.prims.assign(run.prims, run.prims + run.nPrims);
         sv.pals.assign(run.pals, run.pals + std::max<uint32_t>(1, run.nPals) * 256);
         sv.texels.assign(run.texels, run.texels + run.nTexels);
-        sv.run = run;
+        sv.run = run; sv.seq = seq_;
         queue_.push_back(std::move(sv));
         return true;
     }
-    void finish() override {
+    uint64_t lastSeq() const override { return seq_; }
+    bool finish(uint64_t seq) override {
+        size_t n = 0;
         for (Saved& sv : queue_) {
+            if (sv.seq > seq) break;
+            ++n;
             GpuRun r = sv.run;
             r.states = sv.states.data(); r.prims = sv.prims.data(); r.pals = sv.pals.data(); r.texels = sv.texels.data();
             draw(r);
         }
-        queue_.clear();
+        queue_.erase(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(n));
+        return n != 0;
     }
     const char* name() const override { return "Metal kernel (emulated)"; }
 private:
     uint32_t* vram_;
-    struct Saved { GpuRun run; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels; };
+    uint64_t seq_ = 0;
+    struct Saved { GpuRun run; uint64_t seq = 0; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels; };
     std::vector<Saved> queue_;
 };
 std::unique_ptr<GpuRenderer> makeEmu(uint32_t* vram, size_t, std::string*) { return std::make_unique<EmuRenderer>(vram); }
