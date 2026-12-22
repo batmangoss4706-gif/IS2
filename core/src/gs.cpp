@@ -147,7 +147,7 @@ void GS::reset() {
     texCache_.clear(); texCacheBytes_ = 0; texStore_.clear(); texStoreBytes_ = 0; rtCount_.clear(); std::fill(std::begin(pageHashOk_), std::end(pageHashOk_), false); tex_ = nullptr; palKey_ = ~0ull; ++clutVersion_;
     for (uint32_t& g : pageGen_) ++g;
     stats = Stats{};
-    drewSinceRead = false;
+    drewSinceRead = false; dispKey_ = 0;
 }
 
 // ---------------------------------------------------------------- addressing
@@ -1149,6 +1149,7 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
         return Surf{bits(bb, 56, 6), bits(bb, 32, 14), bits(bb, 48, 6), dx, dy, std::min(2048, dx + static_cast<int>(bits(tr, 0, 12))),
                     std::min(2048, dy + static_cast<int>(bits(tr, 32, 12)))};
     };
+    auto texSurf = [](const Batch::Decode& d) { return Surf{d.p.tpsm, d.p.tbp, d.p.tbw, 0, 0, d.e->w, d.e->h}; };
     // The newest queued GPU run whose drawing this CPU step must see (or not overtake); 0: none.
     auto dependsOn = [&](const Batch::Decode& d) -> uint64_t {
         if (!gpuQueued_ || d.clut == 2) return 0;
@@ -1168,7 +1169,7 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
         }
         uint64_t r = 0;
         for (uint16_t pg : d.e->pages) r = std::max(r, gpuWrSeq_[pg]);
-        return r;
+        return exact(r, texSurf(d), false);
     };
     for (const Batch::Decode& d : b.decodes) {
         addJobs(d.at);
@@ -1190,7 +1191,9 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
                 conflict = std::find(used.begin(), used.end(), static_cast<const void*>(d.pal)) != used.end();
             } else if (!conflict) {
                 conflict = std::find(used.begin(), used.end(), static_cast<const void*>(d.e)) != used.end();
-                for (uint16_t pg : d.e->pages) if ((pages[pg >> 6] >> (pg & 63)) & 1) conflict = true;
+                bool near = false;
+                for (uint16_t pg : d.e->pages) if ((pages[pg >> 6] >> (pg & 63)) & 1) near = true;
+                if (!conflict && near) conflict = hits(texSurf(d), drawn);
             }
             if (conflict) flushTo(d.at);
         }
@@ -1317,12 +1320,67 @@ size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to, std::vector<uin
     return done(to);
 }
 
+// First primitive in [from, to) that draws into memory an earlier one in the range drew
+// into with another layout (format, width or start). A pixel of one is then not a pixel of
+// the other, so the GPU, which draws many 8x8 squares at a time, couldn't keep the order.
+size_t GS::layoutHazard(const Batch& b, size_t from, size_t to) const {
+    auto swiz = [](uint32_t psm) -> uint32_t {               // formats that place pixels alike
+        switch (psm) {
+        case PSMCT16: return 1; case PSMCT16S: return 2; case PSMZ16: return 3; case PSMZ16S: return 4;
+        case PSMZ32: case PSMZ24: return 5; default: return 0;
+        }
+    };
+    auto keyOf = [&](uint32_t bp, uint32_t bw, uint32_t psm) { return (bp << 9) | (bw << 3) | swiz(psm); };
+    auto usesZ = [](const PixSetup& ps) { return ps.zte && (ps.ztst >= 2 || !ps.zmsk); };
+    uint32_t firstF = 0, firstZ = 0; bool same = true, haveZ = false;
+    uint32_t last = ~0u;
+    for (size_t k = from; k < to && same; ++k) {
+        if (b.jobs[k].state == last) continue;
+        last = b.jobs[k].state;
+        const PixSetup& ps = b.states[last].ps;
+        const uint32_t f = keyOf(ps.fbp, ps.fbw, ps.fpsm);
+        if (k == from) firstF = f; else if (f != firstF) same = false;
+        if (usesZ(ps)) {
+            const uint32_t z = keyOf(ps.zbp, ps.fbw, ps.zpsm);
+            if (!haveZ) { firstZ = z; haveZ = true; } else if (z != firstZ) same = false;
+        }
+    }
+    if (same) return to;
+    uint32_t owner[512]; std::memset(owner, 0xFF, sizeof owner);
+    auto claim = [&](uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {   // false: taken by another layout
+        x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
+        if (x1 <= x0 || y1 <= y0) return true;
+        const uint32_t key = keyOf(bp, bw, psm);
+        int pw, ph, perBw; pageGeom(psm, pw, ph, perBw);
+        const int bwPages = std::max<int>(1, static_cast<int>(bw) * perBw / 2), base = static_cast<int>(bp / 32), extra = (bp & 31) ? 1 : 0;
+        for (int py = y0 / ph; py <= (y1 - 1) / ph; ++py)
+            for (int px = x0 / pw; px <= (x1 - 1) / pw + extra; ++px) {
+                uint32_t& o = owner[(base + py * bwPages + px) & 511];
+                if (o != ~0u && o != key) return false;
+                o = key;
+            }
+        return true;
+    };
+    for (size_t k = from; k < to; ++k) {
+        const PrimJob& j = b.jobs[k];
+        const PixSetup& ps = b.states[j.state].ps;
+        const int nv = j.type <= 0 ? 1 : (j.type <= 2 || j.type == 6) ? 2 : 3;
+        int x0 = 4096, x1 = -1;
+        if (j.type == 6) { x0 = (std::min(j.v[0].x, j.v[1].x) + 15) >> 4; x1 = (std::max(j.v[0].x, j.v[1].x) + 15) >> 4; }
+        else for (int i = 0; i < nv; ++i) { x0 = std::min(x0, (j.v[i].x >> 4) - 1); x1 = std::max(x1, (j.v[i].x >> 4) + 2); }
+        x0 = std::max(x0, ps.scx0); x1 = std::min(x1, ps.scx1 + 1);
+        if ((!claim(ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) ||
+             (usesZ(ps) && !claim(ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1))) && k > from) return k;
+    }
+    return to;
+}
+
 uint64_t GS::renderJobs(const Batch& b, size_t from, size_t to) {
     if (from >= to) return 0;
     std::vector<uint16_t>* snap = useGpu_ ? &gpuSnap_ : nullptr;
     uint64_t n = 0;
     for (size_t at = from; at < to;) {
-        const size_t end = vramTexHazard(b, at, to, snap);   // the GPU keeps the order
+        const size_t end = vramTexHazard(b, at, layoutHazard(b, at, to), snap);   // the GPU keeps the order
         n += renderRange(b, at, end);
         at = end;
     }
@@ -1495,6 +1553,26 @@ void GS::submit() {
     batchPalKey_ = ~0ull;
     batchArea_ = 0;
     std::memset(batchDirty_, 0, sizeof batchDirty_);
+}
+
+bool GS::displayChanged(const uint64_t* priv) {
+    const int c = (priv[0] & 2) ? 1 : 0;
+    uint64_t dispfb = priv[c ? 9 : 7]; const uint64_t display = priv[c ? 10 : 8];
+    const uint32_t fbw = std::max<uint32_t>(1, bits(dispfb, 9, 6)), psm = bits(dispfb, 15, 5), dbx = bits(dispfb, 32, 11), dby = bits(dispfb, 43, 11);
+    const uint32_t w = (bits(display, 32, 12) + 1) / (bits(display, 23, 4) + 1), h = (bits(display, 44, 11) + 1) / (bits(display, 27, 2) + 1);
+    if (priv[2] & 1) dispfb &= ~(1ull << 43);            // interlaced: the other field starts a line further down
+    uint64_t key = 0x9E3779B97F4A7C15ull;
+    auto mix = [&](uint64_t v) { key = (key ^ v) * 0x100000001B3ull; key ^= key >> 29; };
+    mix(priv[0]); mix(priv[2]); mix(dispfb); mix(display);
+    int pw, ph, perBw; pageGeom(psm, pw, ph, perBw);
+    const int bwPages = std::max<int>(1, static_cast<int>(fbw) * perBw / 2), base = static_cast<int>(bits(dispfb, 0, 9));
+    if (w && h && w <= 2048 && h <= 2048)
+        for (uint32_t py = dby / ph; py <= (dby + h) / ph; ++py)
+            for (uint32_t px = dbx / pw; px <= (dbx + w - 1) / pw; ++px) mix(pageGen_[(base + py * bwPages + px) & 511]);
+    key |= 1;
+    if (key == dispKey_) return false;
+    dispKey_ = key;
+    return true;
 }
 
 void GS::queueDisplay(const uint64_t* priv) {
@@ -2533,7 +2611,7 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
     size_t splitAt = to;
     for (size_t k = from; k < to; ++k) {
         const PrimJob& j = b.jobs[k];
-        if (j.type < 3 || j.type > 6) return false;           // lines: CPU
+        if (j.type > 6) return false;
         const DrawState& st = b.states[j.state];
         const PixSetup& ps = st.ps;
         auto fmtOk = [](uint32_t f) { return f == PSMCT32 || f == PSMCT24 || f == PSMCT16 || f == PSMCT16S ||
@@ -2594,6 +2672,29 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
         GpuPrim g{};
         g.state = static_cast<uint32_t>(si);
         const Vertex& v0 = j.v[0];
+        if (j.type <= 2) {
+            // Points and lines: one small sprite per pixel, with drawLine's values.
+            const Vertex& a = v0; const Vertex& c = j.type == 0 ? v0 : j.v[1];
+            const int x0 = a.x >> 4, y0 = a.y >> 4, dx = (c.x >> 4) - x0, dy = (c.y >> 4) - y0;
+            const int n = std::max(std::abs(dx), std::abs(dy));
+            g.type = 1; g.flatFog = c.f;
+            for (int i = 0; i <= n; ++i) {
+                const float f = n ? static_cast<float>(i) / n : 0;
+                const int x = x0 + static_cast<int>(std::lround(dx * f)), y = y0 + static_cast<int>(std::lround(dy * f));
+                if (y < j.y0 || y >= j.y1 || x < ps.scx0 || x > ps.scx1 || y < ps.scy0 || y > ps.scy1) continue;
+                auto lerp = [&](float p, float q) { return p + (q - p) * f; };
+                auto col = [&](uint8_t p, uint8_t q) { return static_cast<uint32_t>(st.gouraud ? static_cast<uint8_t>(lerp(p, q)) : q); };
+                g.x0 = x; g.x1 = x + 1; g.y0 = y; g.y1 = y + 1;
+                g.sZ = static_cast<uint32_t>(lerp(static_cast<float>(a.z), static_cast<float>(c.z)));
+                g.flatRgba = col(a.r, c.r) | (col(a.g, c.g) << 8) | (col(a.b, c.b) << 16) | (col(a.a, c.a) << 24);
+                const float s = ps.fst ? lerp(a.u / 16.0f, c.u / 16.0f) * 16.0f : lerp(a.s, c.s);
+                const float t = ps.fst ? lerp(a.v / 16.0f, c.v / 16.0f) * 16.0f : lerp(a.t, c.t);
+                g.e[1][0] = g.e[1][1] = s; g.e[1][2] = g.e[1][3] = t; g.e[2][0] = lerp(a.q, c.q);
+                left = std::min(left, x); top = std::min(top, y); right = std::max(right, x + 1); bottom = std::max(bottom, y + 1);
+                gpuPrims_.push_back(g);
+            }
+            continue;
+        }
         if (j.type == 6) {
             // drawSpriteT's set-up.
             const Vertex& a = j.v[0]; const Vertex& bb = j.v[1];

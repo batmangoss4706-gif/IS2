@@ -32,6 +32,14 @@ constant uint kTme = 1u, kFst = 2u, kFge = 4u, kAbe = 8u, kLinear = 16u, kTcc = 
               kFba = 256u, kColclamp = 512u, kAte = 1024u, kDate = 2048u, kDatm = 4096u, kZte = 8192u,
               kZmsk = 16384u, kFb16 = 32768u, kGouraud = 65536u, kTexVram = 131072u,
               kTexSnap = 262144u, kTexIndexed = 524288u, kAlias = 1048576u;
+// FEATURES (gpuFeatures in gs_gpu.h): what this version of the kernel can meet. The rest is
+// left out by the compiler.
+constant uint kFeatures [[function_constant(0)]];
+constant uint kFlagBits = 0x1FFFFFu;
+#define ONLY_TRI ((kFeatures & (1u << 25)) == 0u)
+#define ONLY_SPRITE ((kFeatures & (1u << 24)) == 0u)
+#define ONLY_WIDE ((kFeatures & (1u << 26)) == 0u)
+#define NO_REGION ((kFeatures & (1u << 27)) == 0u)
 constant uint PSMCT32 = 0x00, PSMCT24 = 0x01, PSMCT16 = 0x02, PSMCT16S = 0x0A, PSMT8 = 0x13, PSMT4 = 0x14,
               PSMT8H = 0x1B, PSMT4HL = 0x24, PSMT4HH = 0x2C, PSMZ32 = 0x30, PSMZ24 = 0x31, PSMZ16 = 0x32, PSMZ16S = 0x3A;
 constant uint kVramWords = 1u << 20;
@@ -101,6 +109,10 @@ inline uint addr4(uint bp, uint bw, uint x, uint y) {
 }
 
 inline uint readPixel(device const uint* vram, uint psm, uint bp, uint bw, uint x, uint y) {
+    if (ONLY_WIDE) {                                            // 32/24-bit colour or depth
+        const uint v = vram[(psm & 0x30u) != 0u ? addr32Z(bp, bw, x, y) : addr32(bp, bw, x, y)];
+        return (psm & 1u) != 0u ? v & 0xFFFFFFu : v;
+    }
     switch (psm) {
     case PSMCT32: return vram[addr32(bp, bw, x, y)];
     case PSMCT24: return vram[addr32(bp, bw, x, y)] & 0xFFFFFFu;
@@ -120,6 +132,11 @@ inline uint readPixel(device const uint* vram, uint psm, uint bp, uint bw, uint 
 }
 // Formats where neighbouring pixels share a word are merged atomically.
 inline void writePixel(device uint* vram, device atomic_uint* va, uint psm, uint bp, uint bw, uint x, uint y, uint v) {
+    if (ONLY_WIDE) {
+        const uint w = (psm & 0x30u) != 0u ? addr32Z(bp, bw, x, y) : addr32(bp, bw, x, y);
+        vram[w] = (psm & 1u) != 0u ? (vram[w] & 0xFF000000u) | (v & 0xFFFFFFu) : v;
+        return;
+    }
     switch (psm) {
     case PSMCT32: vram[addr32(bp, bw, x, y)] = v; break;
     case PSMCT24: { const uint w = addr32(bp, bw, x, y); vram[w] = (vram[w] & 0xFF000000u) | (v & 0xFFFFFFu); break; }
@@ -158,6 +175,7 @@ inline uint pack16(uint c) {
     return ((c >> 3) & 31) | (((c >> 11) & 31) << 5) | (((c >> 19) & 31) << 10) | ((c >> 31) ? 0x8000u : 0u);
 }
 inline int wrapCoord(int c, uint mode, int size, int mn, int mx) {
+    if (NO_REGION) return mode == 0u ? c & (size - 1) : c < 0 ? 0 : c >= size ? size - 1 : c;
     switch (mode) {
     case 0: return c & (size - 1);
     case 1: return c < 0 ? 0 : c >= size ? size - 1 : c;
@@ -171,6 +189,7 @@ inline int wrapCoord(int c, uint mode, int size, int mn, int mx) {
 inline uint texelVram(device const uint* mem, device const GpuState& p, device const uint* pal, int u, int v) {
     const uint tpsm = (p.fmt >> 16) & 255u;
     const uint raw = readPixel(mem, tpsm, p.tbp, p.tbw, uint(u) & 2047u, uint(v) & 2047u);
+    if (ONLY_WIDE) return (tpsm & 1u) != 0u ? raw | ((((p.flags & kFeatures & kAem) != 0u) && raw == 0u) ? 0u : (((p.misc >> 16) & 255u) << 24)) : raw;
     switch (tpsm) {
     case PSMCT32: case PSMZ32: return raw;
     case PSMCT24: case PSMZ24: return raw | ((((p.flags & kAem) != 0) && raw == 0u) ? 0u : (((p.misc >> 16) & 255u) << 24));
@@ -182,7 +201,7 @@ inline uint texelVram(device const uint* mem, device const GpuState& p, device c
 // A decoded texel (GS::texelFast); indexed formats go through the palette.
 inline uint texelDecoded(device const uint* texels, device const GpuState& p, device const uint* pal, int u, int v) {
     const uint t = texels[p.texOff + uint(min(v, p.th - 1)) * p.texW + uint(min(u, p.tw - 1))];   // a region clamp can reach past the texture
-    if (!(p.flags & kTexIndexed)) return t;
+    if (!(p.flags & kFeatures & kTexIndexed)) return t;
     const uint tpsm = (p.fmt >> 16) & 255u;
     const bool four = tpsm == PSMT4 || tpsm == PSMT4HL || tpsm == PSMT4HH;
     return pal[four ? (((p.fmt >> 24) * 16 + t) & 255u) : t];
@@ -195,10 +214,10 @@ inline uint sampleTex(device const uint* vram, device const uint* snap, device c
     const int iu = int(flu), iv = int(flv);
     const uint wmS = (p.mode >> 17) & 3u, wmT = (p.mode >> 19) & 3u;
     const int u0 = wrapCoord(iu, wmS, p.tw, p.minU, p.maxU), v0 = wrapCoord(iv, wmT, p.th, p.minV, p.maxV);
-    const bool direct = (p.flags & kTexVram) != 0;
+    const bool direct = (p.flags & kFeatures & kTexVram) != 0;
     if (!lin) {
         if (!direct) return texelDecoded(texels, p, pal, u0, v0);
-        return (p.flags & kTexSnap) ? texelVram(snap, p, pal, u0, v0) : texelVram(vram, p, pal, u0, v0);
+        return (p.flags & kFeatures & kTexSnap) ? texelVram(snap, p, pal, u0, v0) : texelVram(vram, p, pal, u0, v0);
     }
     const int u1 = wrapCoord(iu + 1, wmS, p.tw, p.minU, p.maxU), v1 = wrapCoord(iv + 1, wmT, p.th, p.minV, p.maxV);
     const int fu = int((u - flu) * 256.0f), fv = int((v - flv) * 256.0f);
@@ -206,7 +225,7 @@ inline uint sampleTex(device const uint* vram, device const uint* snap, device c
     if (!direct) {
         c00 = texelDecoded(texels, p, pal, u0, v0); c10 = texelDecoded(texels, p, pal, u1, v0);
         c01 = texelDecoded(texels, p, pal, u0, v1); c11 = texelDecoded(texels, p, pal, u1, v1);
-    } else if (p.flags & kTexSnap) {
+    } else if (p.flags & kFeatures & kTexSnap) {
         c00 = texelVram(snap, p, pal, u0, v0); c10 = texelVram(snap, p, pal, u1, v0);
         c01 = texelVram(snap, p, pal, u0, v1); c11 = texelVram(snap, p, pal, u1, v1);
     } else {
@@ -242,7 +261,7 @@ inline long fix64(uint lo, uint hi) { return long(ulong(lo) | (ulong(hi) << 32))
 // that test would accept is lost.
 inline bool touches(device const GpuPrim& pr, int bx, int by) {
     if (pr.x0 >= bx + 8 || pr.x1 <= bx || pr.y0 >= by + 8 || pr.y1 <= by) return false;
-    if (pr.type != 0) return true;
+    if (ONLY_SPRITE || (!ONLY_TRI && pr.type != 0)) return true;
     for (int k = 0; k < 3; ++k) {
         const float dx = pr.e[k][2], dy = pr.e[k][3];
         const float py = float(dx > 0 ? by + 7 : by), px = float(dy > 0 ? bx : bx + 7);
@@ -256,7 +275,8 @@ inline void drawPrim(thread Pix& q, device uint* vram, device atomic_uint* va, d
                      device const uint* pals, device const uint* texels, device const GpuPrim& pr, int x, int y) {
     if (x < pr.x0 || x >= pr.x1 || y < pr.y0 || y >= pr.y1) return;
     const float px = float(x), py = float(y);
-    if (pr.type == 0) {
+    const bool tri = ONLY_TRI || (!ONLY_SPRITE && pr.type == 0);
+    if (tri) {
         const float w0 = pr.e[0][2] * (py - pr.e[0][1]) - pr.e[0][3] * (px - pr.e[0][0]);
         const float w1 = pr.e[1][2] * (py - pr.e[1][1]) - pr.e[1][3] * (px - pr.e[1][0]);
         const float w2 = pr.e[2][2] * (py - pr.e[2][1]) - pr.e[2][3] * (px - pr.e[2][0]);
@@ -266,7 +286,7 @@ inline void drawPrim(thread Pix& q, device uint* vram, device atomic_uint* va, d
         if (!inside) return;
     }
     device const GpuState& p = states[pr.state];
-    const uint flags = p.flags, mode = p.mode;
+    const uint flags = p.flags & (kFeatures | ~kFlagBits), mode = p.mode;
     const uint ux = uint(x), uy = uint(y);
     if (q.target != p.target || (flags & kAlias) != 0) {
         pixStore(q, vram, va, ux, uy);
@@ -286,7 +306,7 @@ inline void drawPrim(thread Pix& q, device uint* vram, device atomic_uint* va, d
     if (flags & kZte) {
         if (ztst == 0) return;
         if (ztst >= 2 || !(flags & kZmsk)) {
-            if (pr.type == 0) {
+            if (tri) {
                 const long zf = fix64(pr.zbLo, pr.zbHi) + fix64(pr.zxLo, pr.zxHi) * long(x) + fix64(pr.zyLo, pr.zyHi) * long(y);
                 zz = zf <= 0 ? 0u : zf >= (long(0xFFFFFFFFu) << 16) ? 0xFFFFFFFFu : uint(zf >> 16);
             } else zz = pr.sZ;
@@ -300,7 +320,7 @@ inline void drawPrim(thread Pix& q, device uint* vram, device atomic_uint* va, d
     }
     int cr, cg, cb, ca, fog = 0;
     float s = 0, t = 0, qq = 1;                                 // S/T/Q, or U/V
-    if (pr.type == 0) {
+    if (tri) {
         if (flags & kGouraud) {
             cr = clamp8(int(pr.pr[0] + pr.pr[1] * px + pr.pr[2] * py)); cg = clamp8(int(pr.pg[0] + pr.pg[1] * px + pr.pg[2] * py));
             cb = clamp8(int(pr.pb[0] + pr.pb[1] * px + pr.pb[2] * py)); ca = clamp8(int(pr.pa[0] + pr.pa[1] * px + pr.pa[2] * py));

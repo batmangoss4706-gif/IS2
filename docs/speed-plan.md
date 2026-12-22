@@ -247,3 +247,9 @@ pairs (55-84% of a core at 40% speed), GPU waits 32-58 ms, IOP 11-18%, EE 33-59%
 - GS front end: uploads by whole rows, VIF unpacks in place: 1.09 -> 0.59 s (city, no drawing).
 - The log now has gpu-busy (GPU time), heat (iOS thermal state 0-3), and EE without display waits.
 - ARM code can be inspected here: python3 -m ziglang c++ -target aarch64-macos -S.
+
+## Accuracy and heat pass (22 Dec, after the phone log of the 707c3cb build)
+- Shards / floating car pieces / wrong light: VU1 `MULq | WAITQ`. WAITQ (and a division while another runs) holds up the whole pair, so the upper half reads the new Q. The last vertex of every strip used the old one.
+- Songs dropped after one buffer: a voice's loop address written by software stuck to the next key on (SPU2). Note: in MC3 the D-pad (left/right) changes the song; test scripts that press it make it look like skipping.
+- GPU: kernels built per feature set (function constants, `gpuFeatures`), compiled in the background; the display is read out only when the shown buffer changed (MC3: once per two vblanks); texture decodes wait only for drawing that really overlaps; lines and points on the GPU; runs split where memory is drawn with two layouts (`layoutHazard`).
+- Checks: `tools/gpu_emu/build.sh` also builds `scene` (random scenes, MIX=1 for mixed layouts); PS2_GPU_EMU_SHUFFLE=1 draws the 8x8 squares in random order like a real GPU.

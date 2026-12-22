@@ -71,6 +71,34 @@ struct GpuRun {
     const uint16_t* snapPages = nullptr; uint32_t nSnap = 0;
 };
 
+// What a run needs from the kernel: the kGs* flags any of its states has, and the bits
+// below. The kernel is built in slimmed-down versions that leave the rest out.
+enum : uint32_t {
+    kGsHasTri = 1u << 24, kGsHasSprite = 1u << 25,
+    kGsOddFormat = 1u << 26,                      // buffers or VRAM textures that aren't 32/24-bit
+    kGsRegionWrap = 1u << 27,                     // region clamp/repeat
+    kGsAllFeatures = ~0u,
+};
+inline uint32_t gpuFeatures(const GpuRun& run) {
+    uint32_t f = 0, vramFmt = 0;
+    for (uint32_t i = 0; i < run.nStates; ++i) {
+        const GpuState& s = run.states[i];
+        f |= s.flags;
+        const uint32_t fpsm = s.fmt & 255, zpsm = (s.fmt >> 8) & 255, tpsm = (s.fmt >> 16) & 255;
+        auto wide = [](uint32_t psm) { return psm == 0x00 || psm == 0x01 || psm == 0x30 || psm == 0x31; };
+        if (!wide(fpsm) || ((s.flags & kGsZte) && !wide(zpsm)) || ((s.flags & kGsTexVram) && !wide(tpsm))) vramFmt = kGsOddFormat;
+        if ((s.flags & kGsTme) && (((s.mode >> 17) & 3) > 1 || ((s.mode >> 19) & 3) > 1)) f |= kGsRegionWrap;
+    }
+    for (uint32_t i = 0; i < run.nPrims; ++i) f |= run.prims[i].type == 0 ? kGsHasTri : kGsHasSprite;
+    // Only the costly parts are told apart, so that a handful of versions covers a game.
+    const uint32_t rare = kGsPabe | kGsFba | kGsAem | kGsDate | kGsDatm | kGsAlias | kGsFb16 | kGsRegionWrap | kGsOddFormat;
+    const uint32_t cheap = kGsFst | kGsAbe | kGsLinear | kGsTcc | kGsColclamp | kGsZmsk | kGsGouraud;
+    f |= vramFmt | cheap;
+    if (f & rare) f |= rare;
+    if (f & kGsTexSnap) f |= kGsTexVram;
+    return f;
+}
+
 class GpuRenderer {
 public:
     virtual ~GpuRenderer() = default;
@@ -88,6 +116,8 @@ public:
     virtual bool finish(uint64_t seq = ~0ull) { (void)seq; return false; }
     // Seconds the GPU itself has spent drawing (0 where it can't be told).
     virtual double busySeconds() const { return 0; }
+    // How many versions of the kernel are in use (see gpuFeatures).
+    virtual int kernels() const { return 0; }
     virtual const char* name() const = 0;
     // vram must stay valid and page aligned, bytes a multiple of the page size.
     static std::unique_ptr<GpuRenderer> create(uint32_t* vram, size_t bytes, std::string* why);

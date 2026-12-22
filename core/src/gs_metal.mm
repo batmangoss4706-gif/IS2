@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
-#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace ps2 {
@@ -33,7 +35,10 @@ public:
         else opt.fastMathEnabled = NO;
         id<MTLLibrary> lib = [dev_ newLibraryWithSource:[NSString stringWithUTF8String:kGsShader] options:opt error:&err];
         if (!lib) { if (why) *why = std::string("shader: ") + err.localizedDescription.UTF8String; return false; }
-        pipe_ = [dev_ newComputePipelineStateWithFunction:[lib newFunctionWithName:@"drawRun"] error:&err];
+        lib_ = lib;
+        id<MTLFunction> full = kernelFor(kGsAllFeatures, &err);
+        if (!full) { if (why) *why = std::string("kernel: ") + err.localizedDescription.UTF8String; return false; }
+        pipe_ = [dev_ newComputePipelineStateWithFunction:full error:&err];
         if (!pipe_) { if (why) *why = std::string("pipeline: ") + err.localizedDescription.UTF8String; return false; }
         copyPipe_ = [dev_ newComputePipelineStateWithFunction:[lib newFunctionWithName:@"copyPages"] error:&err];
         if (!copyPipe_) { if (why) *why = std::string("pipeline: ") + err.localizedDescription.UTF8String; return false; }
@@ -104,7 +109,6 @@ public:
             open_ = [queue_ commandBuffer];
             enc_ = [open_ computeCommandEncoder];            // serial: each dispatch sees the ones before it
             if (!open_ || !enc_) { open_ = nil; enc_ = nil; return false; }
-            [enc_ setComputePipelineState:pipe_];
             [enc_ setBuffer:vram_ offset:0 atIndex:0];
             [enc_ setBuffer:vram_ offset:0 atIndex:1];
             [enc_ setBuffer:snap_ offset:0 atIndex:9];
@@ -119,9 +123,9 @@ public:
             [enc_ setBuffer:snap_ offset:0 atIndex:1];       // buffer 0 is VRAM already
             [enc_ setBytes:pages length:n * 4 atIndex:2];
             [enc_ dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(n) * 512, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            [enc_ setComputePipelineState:pipe_];
             [enc_ setBuffer:vram_ offset:0 atIndex:1];
         }
+        [enc_ setComputePipelineState:pipeFor(gpuFeatures(run))];
         [enc_ setBytes:&info length:sizeof info atIndex:2];
         [enc_ setBuffer:states.buf offset:states.off atIndex:3];
         [enc_ setBuffer:prims.buf offset:prims.off atIndex:4];
@@ -140,10 +144,44 @@ public:
         return true;
     }
     double busySeconds() const override { return busy_; }
+    int kernels() const override { int n = 1; for (const auto& p : pipes_) if (p.second) ++n; return n; }
     const char* name() const override { return name_.c_str(); }
     std::string name_;
 
 private:
+    // The kernel with only the parts a run needs. It is compiled in the background; until it
+    // is there (and if it can't be made) the full one draws.
+    id<MTLFunction> kernelFor(uint32_t features, NSError** err) {
+        MTLFunctionConstantValues* c = [MTLFunctionConstantValues new];
+        [c setConstantValue:&features type:MTLDataTypeUInt atIndex:0];
+        return [lib_ newFunctionWithName:@"drawRun" constantValues:c error:err];
+    }
+    struct Variants { std::mutex m; std::unordered_map<uint32_t, id<MTLComputePipelineState>> ready; };
+    id<MTLComputePipelineState> pipeFor(uint32_t features) {
+        const auto it = pipes_.find(features);
+        if (it != pipes_.end() && it->second) return it->second;
+        if (it != pipes_.end()) {                        // asked for: has it arrived?
+            std::lock_guard<std::mutex> lk(variants_->m);
+            const auto r = variants_->ready.find(features);
+            if (r == variants_->ready.end()) return pipe_;
+            return it->second = r->second;
+        }
+        if (pipes_.size() >= 48) return pipe_;
+        id<MTLComputePipelineState> full = pipe_;
+        id<MTLFunction> fn = kernelFor(features, nil);
+        pipes_[features] = fn ? nil : full;
+        if (!fn) return full;
+        std::shared_ptr<Variants> v = variants_;         // outlives this object if need be
+        [dev_ newComputePipelineStateWithFunction:fn completionHandler:^(id<MTLComputePipelineState> p, NSError* e) {
+            (void)e;
+            std::lock_guard<std::mutex> lk(v->m);
+            v->ready[features] = p && p.maxTotalThreadsPerThreadgroup >= 64 ? p : full;
+        }];
+        return full;
+    }
+    id<MTLLibrary> lib_ = nil;
+    std::unordered_map<uint32_t, id<MTLComputePipelineState>> pipes_;   // nil: still being compiled
+    std::shared_ptr<Variants> variants_ = std::make_shared<Variants>();
     id<MTLDevice> dev_ = nil;
     id<MTLComputePipelineState> pipe_ = nil, copyPipe_ = nil;
     id<MTLCommandQueue> queue_ = nil;

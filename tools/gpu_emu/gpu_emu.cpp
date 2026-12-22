@@ -3,6 +3,8 @@
 // CPU renderer on machines without Metal. Built only by tools/gpu_emu/build.sh.
 #include "ps2core/gs_gpu.h"
 #include "gs_kernel_emu.h"
+#include <algorithm>
+#include <random>
 #include <vector>
 #include <cstdlib>
 
@@ -13,6 +15,7 @@ public:
     explicit EmuRenderer(uint32_t* vram) : vram_(vram) {}
     bool draw(const GpuRun& run) override {
         if (!run.nPrims || run.right <= run.left || run.bottom <= run.top) return true;
+        gpuemu::kFeatures = gpuFeatures(run);              // as the slimmed-down kernels
         const int left = run.left & ~7, top = run.top & ~7;
         const int w = run.right - left, h = run.bottom - top;
         const uint32_t tilesX = (w + 31) / 32, tilesY = (h + 31) / 32;
@@ -32,8 +35,15 @@ public:
         auto* pr = reinterpret_cast<const gpuemu::GpuPrim*>(run.prims);
         // As drawRun does it, one 8x8 group after the other.
         std::vector<uint32_t> hit;
-        for (int gy = 0; gy < (h + 7) / 8; ++gy)
-            for (int gx = 0; gx < (w + 7) / 8; ++gx) {
+        // PS2_GPU_EMU_SHUFFLE=1: in random order, as a real GPU may; the picture must not change.
+        const int gw = (w + 7) / 8, gh = (h + 7) / 8;
+        static const bool shuffle = std::getenv("PS2_GPU_EMU_SHUFFLE") != nullptr;
+        std::vector<int> order(static_cast<size_t>(gw) * gh);
+        for (size_t k = 0; k < order.size(); ++k) order[k] = static_cast<int>(k);
+        if (shuffle) std::shuffle(order.begin(), order.end(), rng_);
+        for (const int g : order) {
+            const int gx = g % gw, gy = g / gw;
+            {
                 const int bx = left + gx * 8, by = top + gy * 8;
                 const uint32_t tile = (gy >> 2) * tilesX + (gx >> 2);
                 hit.clear();
@@ -46,6 +56,7 @@ public:
                     gpuemu::pixStore(q, vram_, vram_, uint32_t(x), uint32_t(y));
                 }
             }
+        }
         return true;
     }
     // PS2_GPU_EMU_DEFER=1: queued runs are only drawn at finish(), like a GPU that is
@@ -80,6 +91,7 @@ public:
     const char* name() const override { return "Metal kernel (emulated)"; }
 private:
     uint32_t* vram_;
+    std::mt19937 rng_{12345};
     std::vector<uint32_t> snap_ = std::vector<uint32_t>(1u << 20);
     uint64_t seq_ = 0;
     struct Saved { GpuRun run; uint64_t seq = 0; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels; std::vector<uint16_t> snap; };

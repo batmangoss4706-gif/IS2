@@ -6,6 +6,7 @@ src = open(sys.argv[1]).read()
 msl = src[src.index('R"MSL(') + 6: src.index(')MSL"')]
 msl = msl.replace('#include <metal_stdlib>', '').replace('using namespace metal;', '')
 msl = re.sub(r'#if __METAL_VERSION__.*?#endif', '', msl, flags=re.S)
+msl = msl.replace('constant uint kFeatures [[function_constant(0)]];', 'static uint kFeatures = ~0u;')
 msl = re.sub(r'^constant ', 'static const ', msl, flags=re.M)
 msl = msl[:msl.index('// KERNELS')]                    # gpu_emu.cpp has its own version of those loops
 msl = re.sub(r'\[\[[^\]]*\]\]', '', msl)

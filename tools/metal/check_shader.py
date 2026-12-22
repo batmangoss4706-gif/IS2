@@ -9,6 +9,7 @@ if len(sys.argv) > 2 and sys.argv[1] == '--extract':
     open(sys.argv[2], 'w').write(msl); sys.exit()
 msl = msl.replace('#include <metal_stdlib>', '').replace('using namespace metal;', '')
 msl = re.sub(r'#if __METAL_VERSION__.*?#endif', '', msl, flags=re.S)
+msl = msl.replace('constant uint kFeatures [[function_constant(0)]];', 'constant uint kFeatures = 0;')
 msl = re.sub(r'\[\[[^\]]*\]\]', '', msl)
 pre = '''
 typedef unsigned uint; typedef unsigned char uchar; typedef unsigned long ulong;

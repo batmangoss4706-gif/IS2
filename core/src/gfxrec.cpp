@@ -116,7 +116,7 @@ bool System::replayGfx(const std::string& path, const std::function<void(uint64_
         case kEvPriv: if (count < 0x80) std::memcpy(&gsPriv_[count], buf.data(), 8); break;
         case kEvFrame:
             vuSync();                                               // the worker threads finish the frame first
-            gs_.drewSinceRead = true;                               // show every frame, drawn or not
+            gs_.drewSinceRead = true; gs_.forgetDisplay();                               // show every frame, drawn or not
             showGsFrame();
             if (onFrame) onFrame(++frame);
             if (const char* lim = std::getenv("PS2_REPLAY_FRAMES"); lim && frame >= std::strtoull(lim, nullptr, 10)) return true;

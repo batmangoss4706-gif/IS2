@@ -143,15 +143,17 @@ void System::vuSync(int reason) {
 }
 
 void System::vuShowFrame(const uint64_t* priv) {
-    // The picture queued at the previous vblank should be drawn by now: hand it over.
+    const bool fresh = gs_.drewSinceRead && gs_.displayChanged(priv);
+    // The picture queued at an earlier vblank should be drawn by now: hand it over. (Wait
+    // for it only if there is another one to read out.)
     std::vector<uint32_t> pic;
     uint32_t w = 0, h = 0;
-    if (gs_.takeDisplay(pic, w, h, true)) {
+    if (gs_.takeDisplay(pic, w, h, fresh)) {
         std::lock_guard<std::mutex> lk(fbMutex_);
         fbNext_.swap(pic); fbNextW_ = w; fbNextH_ = h;
         fbNextReady_.store(true, std::memory_order_release);
     }
-    if (!gs_.drewSinceRead) return;
+    if (!fresh) return;
     gs_.drewSinceRead = false;
     gs_.queueDisplay(priv);
 }

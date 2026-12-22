@@ -80,6 +80,11 @@ public:
     // everything drawn so far; takeDisplay() hands it over (waiting for it if `wait`).
     // Without a render thread the readout happens at once.
     void queueDisplay(const uint64_t* priv);
+    // Is there a picture to read out: another buffer or mode than last time, or something
+    // written into the one shown? Most games draw one picture per two vblanks; reading it
+    // (which waits for the GPU) and showing it once is enough.
+    bool displayChanged(const uint64_t* priv);
+    void forgetDisplay() { dispKey_ = 0; }
     bool displayPending() const { return dispPending_; }
     bool takeDisplay(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h, bool wait);
 
@@ -100,6 +105,7 @@ public:
     bool tracing = false;
     std::function<void(const std::string&)> traceOut;
     void flushTrace();
+    uint64_t dispKey_ = 0;                        // what the last picture read out was made of
     bool drewSinceRead = false;
 
     // Address helpers (word / halfword / byte / nibble index into local memory).
@@ -122,6 +128,7 @@ public:
     uint64_t gpuPrims = 0, gpuSplits = 0, gpuFinishes = 0;
     double gpuSetupSecs = 0, gpuWaitSecs = 0;
     double gpuBusySeconds() const { return gpu_ ? gpu_->busySeconds() : 0; }
+    int gpuKernels() const { return gpu_ ? gpu_->kernels() : 0; }
 
     // Complete drawing state, for graphics recordings (ps2run --record-gfx / --replay).
     void saveState(std::string& out) const;
@@ -361,6 +368,7 @@ private:
     uint64_t renderBatch(const Batch& b);
     uint64_t renderJobs(const Batch& b, size_t from, size_t to);
     uint64_t renderRange(const Batch& b, size_t from, size_t to);   // no render-to-texture hazard inside
+    size_t layoutHazard(const Batch& b, size_t from, size_t to) const;
     size_t vramTexHazard(const Batch& b, size_t from, size_t to, std::vector<uint16_t>* snap) const;
     std::vector<uint16_t> gpuSnap_;               // pages the next GPU run samples from a copy
     uint64_t renderRangeCpu(const Batch& b, size_t from, size_t to);
