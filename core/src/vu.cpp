@@ -565,6 +565,13 @@ uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
         float vfBefore[32][4]; uint16_t viBefore[16];
         if (__builtin_expect(trace, 0)) { std::memcpy(vfBefore, vf, sizeof vf); std::memcpy(viBefore, vi, sizeof vi); }
         // NOPs are common (latency filler): skip them outright.
+        // WAITQ, or a division while another is under way, holds up the whole pair until the
+        // result is there: the upper half already sees the new Q. The same goes for P.
+        if ((qWait_ | pWait_) && !(hi & 0x80000000u) && (lo >> 25) == 0x40 && (lo & 0x3C) == 0x3C) {
+            const uint32_t f2 = (lo & 3) | ((lo >> 4) & 0x7C);
+            if (qWait_ && f2 >= 0x38 && f2 <= 0x3B) { q = qPending_; qWait_ = 0; }
+            else if (pWait_ && f2 >= 0x70 && f2 <= 0x7E) { p = pPending_; pWait_ = 0; }
+        }
         const bool upperNop = (hi & 0x7FFu) == 0x2FFu;
         Pending up;
         if (!upperNop) upper(hi, up);

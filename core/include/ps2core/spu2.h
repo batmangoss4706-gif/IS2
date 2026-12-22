@@ -51,8 +51,7 @@ private:
     struct Voice {
         bool on = false;
         uint32_t ssa = 0, lsa = 0, nax = 0;        // in 16-bit words
-        bool lsaSet = false;                       // LSAX written by software: loop-start flags don't move it
-        bool lsaWritten = false;                   // LSAX written since the last key on
+        bool lsaSet = false;                       // LSAX written while it plays: loop-start flags don't move it (until the next key on)
         uint32_t counter = 0;                       // pitch counter, 12-bit fraction
         int16_t decoded[28] = {};
         int decodedIndex = 28;                      // 28 = need a new block

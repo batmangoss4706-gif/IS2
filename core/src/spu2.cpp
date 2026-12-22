@@ -80,7 +80,7 @@ void Spu2::write16(uint32_t off, uint16_t value) {
         if (field == 4 || field == 6) {                               // LSAX: takes effect at once, also mid-sound
             Voice& vc = cores_[core].voices[v];
             vc.lsa = reg32(core, kVoiceAddr + static_cast<uint32_t>(v) * 0xC + 4) & kRamWordsMask & ~7u;
-            vc.lsaSet = vc.lsaWritten = true;
+            vc.lsaSet = true;
         }
         return;
     }
@@ -182,8 +182,7 @@ void Spu2::keyOn(int core, uint32_t mask) {
         const uint32_t base = kVoiceAddr + static_cast<uint32_t>(v) * 0xC;
         vc.ssa = reg32(core, base) & kRamWordsMask & ~7u;
         vc.lsa = reg32(core, base + 4) & kRamWordsMask & ~7u;
-        vc.lsaSet = vc.lsaWritten;                                   // a loop address set for this sound stays
-        vc.lsaWritten = false;
+        vc.lsaSet = false;                                           // loop-start flags in the new sound count again
         vc.nax = vc.ssa;
         vc.on = true;
         vc.counter = 0;

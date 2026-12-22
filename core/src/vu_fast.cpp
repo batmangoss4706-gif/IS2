@@ -738,6 +738,11 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
 #endif
     for (int k = 0; k < n; ++k) {
         const Dec& d = p[k];
+        // WAITQ, or a division while another is under way, holds up the whole pair until the
+        // result is there: the upper half already reads the new Q. (MC3: MULq | WAITQ for the
+        // last vertex of every strip.)
+        if ((d.waitQ || d.divWait) && qLand >= 0) { add(h1<Land>, X::q, X::qp); qLand = -1; }
+        if (d.efuWait && pLand >= 0) { add(h1<Land>, X::p, X::pp); pLand = -1; }
         // -- upper half --
         auto upperOp = [&](int remap) {                        // remap: register read from the scratch copy instead
             auto src = [&](int r) { return r == remap ? X::tmp : vfOff(r); };
@@ -790,8 +795,8 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
                 bool direct = !d.readsQ;
                 for (int j = k + 1; direct && j <= due; ++j) {
                     if (j >= n) { direct = ends; break; }
-                    if (p[j].readsQ || p[j].divWait) direct = false;
-                    else if (p[j].waitQ) break;
+                    if (p[j].waitQ || p[j].divWait) break;       // waits for this result
+                    if (p[j].readsQ) direct = false;
                 }
                 qLand = direct ? -1 : due;
                 return direct ? X::q : X::qp;
@@ -830,7 +835,7 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
                 case 0x38: { const uint16_t to = divTo(); add(h1<Div>, to, static_cast<uint16_t>(vfOff(is) + fsf * 4), static_cast<uint16_t>(vfOff(it) + ftf * 4)); break; }
                 case 0x39: { const uint16_t to = divTo(); add(h1<Sqrt>, to, 0, static_cast<uint16_t>(vfOff(it) + ftf * 4)); break; }
                 case 0x3A: { const uint16_t to = divTo(); add(h1<Rsqrt>, to, static_cast<uint16_t>(vfOff(is) + fsf * 4), static_cast<uint16_t>(vfOff(it) + ftf * 4)); break; }
-                case 0x3B: if (qLand >= 0) { add(h1<Land>, X::q, X::qp); qLand = -1; } break;
+                case 0x3B: break;                              // WAITQ: done above
                 case 0x3C: if (it & 15) add(h1<Mtir>, viOff(it), static_cast<uint16_t>(vfOff(is) + fsf * 4)); break;
                 case 0x3D: if (it && m) { add(h1<Mfir>, vfOff(it), viOff(is), 0, mo); newVec(0); } break;
                 case 0x3E: if ((it & 15) && m) add(h1<Ilw>, viOff(it), viOff(is), 0, 0, 0, static_cast<uint32_t>(firstField(m) * 4)); break;
