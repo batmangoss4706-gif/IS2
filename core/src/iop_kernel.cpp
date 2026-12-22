@@ -180,6 +180,19 @@ void IopKernel::schedule() {
 
 // ---------------------------------------------------------------- run loop
 
+void IopKernel::notePoll() {
+    const bool again = current_ == pollThread_ && !inInterrupt_ && cycles_ - pollLast_ < 3000;
+    pollStreak_ = again ? pollStreak_ + 1 : 0;
+    pollThread_ = inInterrupt_ ? -1 : current_;
+    pollLast_ = cycles_;
+    if (pollStreak_ < 8) return;
+    // Nothing else may be waiting for the CPU, or skipping would hold it up.
+    for (const auto& [id, t] : threads_) if (id != current_ && t.state == TS::Ready) return;
+    pollSkipTo_ = cycles_ + 4000;                              // about 0.1 ms
+    pollLast_ = pollSkipTo_;
+    cpu.stop();
+}
+
 void IopKernel::run(uint64_t cycles) {
     const uint64_t end = cycles_ + cycles;
     while (cycles_ < end) {
@@ -195,9 +208,10 @@ void IopKernel::run(uint64_t cycles) {
         }
         dispatchInterrupts();
         if (needResched_) schedule();
-        if (current_ < 0 && !inInterrupt_) {
+        const bool polling = current_ == pollThread_ && cycles_ < pollSkipTo_;
+        if ((current_ < 0 || polling) && !inInterrupt_) {
             // Idle: jump to the next timed event.
-            uint64_t next = end;
+            uint64_t next = polling ? std::min(end, pollSkipTo_) : end;
             for (const auto& [id, t] : threads_)
                 if (t.state == TS::Waiting && t.wait == Wait::Delay) next = std::min(next, t.wakeAt);
             for (const HwTimer& t : timers_) if (t.used && t.running) next = std::min(next, t.next);

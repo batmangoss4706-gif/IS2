@@ -88,6 +88,11 @@ public:
 private:
     std::vector<uint8_t>& ramVec_;
     uint64_t cycles_ = 0;
+    // A thread that does nothing but watch the clock (MC3's AUDVAG has one, forever) is
+    // given the time in bigger steps instead of being run for all of it.
+    int pollThread_ = -1, pollStreak_ = 0;
+    uint64_t pollLast_ = 0, pollSkipTo_ = 0;
+    void notePoll();
 
     // memory manager
     struct Block { uint32_t addr, size; bool used; };

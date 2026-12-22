@@ -211,6 +211,7 @@ void IopKernel::libThbase(int fn) {
         block(Wait::Delay, 0);
         break; }
     case 34: {                                                  // GetSystemTime(iop_sys_clock_t*)
+        notePoll();
         cpu.write32(arg(0), static_cast<uint32_t>(cycles_));
         cpu.write32(arg(0) + 4, static_cast<uint32_t>(cycles_ >> 32));
         ret(KE_OK); break; }
