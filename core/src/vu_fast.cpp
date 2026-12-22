@@ -375,21 +375,30 @@ __attribute__((noinline)) const Op* resolveJump(VU* c, const Op* op) {
     const Op* t = f.block(*c, X::jump(c), f.cur->links[op->link].shape);
     return t;
 }
+#if VU_THREADED
+#define GIVE_TO(handler) { VU_TAIL return handler(op, c, data, cond, acc, kp, kn); }
+#else
+#define GIVE_TO(handler) { return handler(op, c, data, cond, acc, kp, kn); }
+#endif
+// Rare cases in handlers of their own, so the usual ones need no stack frame.
+__attribute__((noinline)) HANDLER(hLinkA) { GO(resolve(c, op, false)) }
+__attribute__((noinline)) HANDLER(hLinkB) { GO(resolve(c, op, true)) }
+__attribute__((noinline)) HANDLER(hLimit) { c->fStopPc(op->link + (cond ? 1 : 0)); STOP }
 HANDLER(hGoto) {
-    if (__builtin_expect((X::fast(c).left -= op->n) <= 0, 0)) { c->fStopPc(op->link); STOP }
+    if (__builtin_expect((X::fast(c).left -= op->n) <= 0, 0)) { cond = 0; GIVE_TO(hLimit) }
     const Op* t = op->a;
-    if (__builtin_expect(!t, 0)) t = resolve(c, op, false);
+    if (__builtin_expect(!t, 0)) GIVE_TO(hLinkA)
     GO(t)
 }
 HANDLER(hCond) {
-    if (__builtin_expect((X::fast(c).left -= op->n) <= 0, 0)) { c->fStopPc(op->link + (cond ? 1 : 0)); STOP }
+    if (__builtin_expect((X::fast(c).left -= op->n) <= 0, 0)) GIVE_TO(hLimit)
     if (cond) {
         const Op* t = op->b;
-        if (__builtin_expect(!t, 0)) t = resolve(c, op, true);
+        if (__builtin_expect(!t, 0)) GIVE_TO(hLinkB)
         GO(t)
     }
     const Op* t = op->a;
-    if (__builtin_expect(!t, 0)) t = resolve(c, op, false);
+    if (__builtin_expect(!t, 0)) GIVE_TO(hLinkA)
     GO(t)
 }
 HANDLER(hJump) {
@@ -493,10 +502,14 @@ Dec decode(const VU& v, uint32_t pc) {
         case 0x28: fmac(kAdd, 'v', 0); break;
         case 0x29: fmac(kMadd, 'v', 0); break;
         case 0x2A: fmac(kMul, 'v', 0); break;
-        case 0x2B: if (!special) fmac(kMax, 'v', 0); break;
+        case 0x2B:
+            if (!special) fmac(kMax, 'v', 0);
+            break;
         case 0x2C: fmac(kSub, 'v', 0); break;
         case 0x2D: fmac(kMsub, 'v', 0); break;
-        case 0x2F: if (!special) fmac(kMin, 'v', 0); break;
+        case 0x2F:
+            if (!special) fmac(kMin, 'v', 0);
+            break;
         default: break;
     }
     // Lower half

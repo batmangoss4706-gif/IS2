@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <type_traits>
 
 #if defined(EE_NO_THREADS) || defined(_WIN32)
 #define EE_THREADED 0                                  // a plain loop calls the handlers
@@ -101,7 +102,15 @@ struct EeFastAccess {
     static uint32_t& jump(EE* e) { return e->fJump_; }
     static EeFast& fast(EE* e) { return *e->fast_; }
     static bool stopped(EE* e) { return e->stop_ != StopReason::None; }
-    static void generic(EE* e, uint32_t op, uint32_t pc) { e->curPc_ = pc; e->pc = pc + 4; e->nextPc = pc + 8; e->execGeneric(op); }
+    static void generic(EE* e, uint32_t op, uint32_t pc) { e->curPc_ = pc; e->pc = pc + 4; e->nextPc = pc + 8; e->execGeneric(op); endSoon(e); }
+    // Something asked the CPU to stop: the block running is the last one, wherever in it
+    // that happened. (Taking the rest of the budget away from both counters keeps the
+    // cycle count right.)
+    static void endSoon(EE* e) {
+        if (e->stop_ == StopReason::None || e->left_ <= 1) return;
+        const int64_t d = e->left_ - 1;
+        e->left_ -= d; e->counted_ -= d; e->ranTo_ -= d;
+    }
     static void step(EE* e) { e->stepOnce(); }
     static void sync(EE* e) { e->syncCount(); }
 };
@@ -223,10 +232,13 @@ EE_INLINE bool inRam(uint32_t a, uint32_t size) { return (a & 0x5E000000u) == 0 
 EE_INLINE uint32_t addrOf(const Op* op, EE* e) { return S32 + static_cast<uint32_t>(op->imm); }
 template <class T> __attribute__((noinline)) T slowRead(EE* e, uint32_t a) {
     X::sync(e);
-    if constexpr (sizeof(T) == 1) return static_cast<T>(e->bus.read8(a));
-    else if constexpr (sizeof(T) == 2) return static_cast<T>(e->bus.read16(a));
-    else if constexpr (sizeof(T) == 4) return static_cast<T>(e->bus.read32(a));
-    else return static_cast<T>(e->bus.read64(a));
+    T v;
+    if constexpr (sizeof(T) == 1) v = static_cast<T>(e->bus.read8(a));
+    else if constexpr (sizeof(T) == 2) v = static_cast<T>(e->bus.read16(a));
+    else if constexpr (sizeof(T) == 4) v = static_cast<T>(e->bus.read32(a));
+    else v = static_cast<T>(e->bus.read64(a));
+    X::endSoon(e);
+    return v;
 }
 template <class T> __attribute__((noinline)) void slowWrite(EE* e, uint32_t a, T v) {
     X::sync(e);
@@ -234,41 +246,59 @@ template <class T> __attribute__((noinline)) void slowWrite(EE* e, uint32_t a, T
     else if constexpr (sizeof(T) == 2) e->bus.write16(a, v);
     else if constexpr (sizeof(T) == 4) e->bus.write32(a, v);
     else e->bus.write64(a, v);
+    X::endSoon(e);
 }
-template <class T> EE_INLINE T load(EE* e, uint8_t* ram, uint32_t a) {
-    if (__builtin_expect(inRam(a, sizeof(T)), 1)) { T v; std::memcpy(&v, ram + (a & (Bus::kRamSize - 1)), sizeof v); return v; }
-    if ((a & 0xFFFFC000u) == 0x70000000u && (a & 0x3FFF) <= 0x4000 - sizeof(T)) { T v; std::memcpy(&v, e->bus.scratch.data() + (a & 0x3FFF), sizeof v); return v; }
-    return slowRead<T>(e, a);
+// Memory instructions come in two forms: `fast` handles RAM and scratchpad without calling
+// anything, or does nothing and returns false; `run` handles everything. The handlers try
+// the first and leave the rest to a handler of its own, so that they need no stack frame.
+template <bool Slow, class T> EE_INLINE bool load(EE* e, uint8_t* ram, uint32_t a, T& v) {
+    if (__builtin_expect(inRam(a, sizeof(T)), 1)) { std::memcpy(&v, ram + (a & (Bus::kRamSize - 1)), sizeof v); return true; }
+    if ((a & 0xFFFFC000u) == 0x70000000u && (a & 0x3FFF) <= 0x4000 - sizeof(T)) { std::memcpy(&v, e->bus.scratch.data() + (a & 0x3FFF), sizeof v); return true; }
+    if constexpr (Slow) { v = slowRead<T>(e, a); return true; }
+    return false;
 }
-template <class T> EE_INLINE void store(EE* e, uint8_t* ram, uint8_t* pages, uint32_t a, T v) {
+template <bool Slow, class T> EE_INLINE bool store(EE* e, uint8_t* ram, uint8_t* pages, uint32_t a, T v) {
     const uint32_t off = a & (Bus::kRamSize - 1);
-    if (__builtin_expect(inRam(a, sizeof(T)) && !(pages[off >> 12] | pages[(off + sizeof(T) - 1) >> 12]), 1)) { std::memcpy(ram + off, &v, sizeof v); return; }
-    slowWrite<T>(e, a, v);
+    if (__builtin_expect(inRam(a, sizeof(T)) && !(pages[off >> 12] | pages[(off + sizeof(T) - 1) >> 12]), 1)) { std::memcpy(ram + off, &v, sizeof v); return true; }
+    if constexpr (Slow) { slowWrite<T>(e, a, v); return true; }
+    return false;
 }
+#define MEMORY static constexpr bool kMemory = true; \
+    EE_INLINE bool fast(const Op* op, EE* e, uint8_t* ram, uint8_t* pages) { return go<false>(op, e, ram, pages); } \
+    BODY { go<true>(op, e, ram, pages); } \
+    template <bool Slow> EE_INLINE bool go(const Op* op, EE* e, uint8_t* ram, [[maybe_unused]] uint8_t* pages)
 // T: the type in memory; W: how it is widened into the register.
-template <class T, class W> struct Load { BODY { wr<uint64_t>(e, op->d, static_cast<uint64_t>(static_cast<W>(load<T>(e, ram, addrOf(op, e))))); } };
-struct Lq { BODY { const uint32_t a = addrOf(op, e) & ~15u; const uint64_t l = load<uint64_t>(e, ram, a), h = load<uint64_t>(e, ram, a + 8);
-                   wr<uint64_t>(e, op->d, l); wr<uint64_t>(e, op->d + 8u, h); } };
-struct Lwc1 { BODY { wr<uint32_t>(e, op->d, load<uint32_t>(e, ram, addrOf(op, e))); } };
-struct Lqc2 { BODY { const uint32_t a = addrOf(op, e) & ~15u; const uint64_t l = load<uint64_t>(e, ram, a), h = load<uint64_t>(e, ram, a + 8);
-                     wr<uint64_t>(e, op->d, l); wr<uint64_t>(e, op->d + 8u, h); } };
-struct Ldl { BODY { const uint32_t a = addrOf(op, e), s = a & 7; const uint64_t m = load<uint64_t>(e, ram, a & ~7u);
-                    const uint64_t mask = s == 7 ? 0 : (~0ull >> (8 * (s + 1)));
-                    wr<uint64_t>(e, op->d, (T64 & mask) | (m << (56 - 8 * s))); } };
-struct Ldr { BODY { const uint32_t a = addrOf(op, e), s = a & 7; const uint64_t m = load<uint64_t>(e, ram, a & ~7u);
-                    const uint64_t mask = s == 0 ? 0 : (~0ull << (8 * (8 - s)));
-                    wr<uint64_t>(e, op->d, (T64 & mask) | (m >> (8 * s))); } };
-// Stores: `run` does the write; the handler then leaves the block if the write stopped the
-// CPU or replaced this very code.
-template <class T> struct Store { BODY { store<T>(e, ram, pages, addrOf(op, e), rd<T>(e, op->t)); } };
-struct Sq { BODY { const uint32_t a = addrOf(op, e) & ~15u;
-                   store<uint64_t>(e, ram, pages, a, T64); store<uint64_t>(e, ram, pages, a + 8, rd<uint64_t>(e, op->t + 8u)); } };
-struct Sdl { BODY { const uint32_t a = addrOf(op, e), s = a & 7; const uint64_t m = load<uint64_t>(e, ram, a & ~7u);
-                    const uint64_t mask = s == 7 ? 0 : (~0ull << (8 * (s + 1)));
-                    store<uint64_t>(e, ram, pages, a & ~7u, (T64 >> (56 - 8 * s)) | (m & mask)); } };
-struct Sdr { BODY { const uint32_t a = addrOf(op, e), s = a & 7; const uint64_t m = load<uint64_t>(e, ram, a & ~7u);
-                    const uint64_t mask = s == 0 ? 0 : (~0ull >> (8 * (8 - s)));
-                    store<uint64_t>(e, ram, pages, a & ~7u, (T64 << (8 * s)) | (m & mask)); } };
+template <class T, class W> struct Load { MEMORY { T v; if (!load<Slow>(e, ram, addrOf(op, e), v)) return false;
+    wr<uint64_t>(e, op->d, static_cast<uint64_t>(static_cast<W>(v))); return true; } };
+struct Quad { uint64_t l, h; };
+template <bool Slow> EE_INLINE bool loadQuad(EE* e, uint8_t* ram, uint32_t a, Quad& q) {
+    if (__builtin_expect(inRam(a, 16), 1)) { std::memcpy(&q, ram + (a & (Bus::kRamSize - 1)), 16); return true; }
+    if ((a & 0xFFFFC000u) == 0x70000000u) { std::memcpy(&q, e->bus.scratch.data() + (a & 0x3FFF), 16); return true; }
+    if constexpr (Slow) { q.l = slowRead<uint64_t>(e, a); q.h = slowRead<uint64_t>(e, a + 8); return true; }
+    return false;
+}
+struct Lq { MEMORY { Quad q; if (!loadQuad<Slow>(e, ram, addrOf(op, e) & ~15u, q)) return false; wr<Quad>(e, op->d, q); return true; } };   // also LQC2
+struct Lwc1 { MEMORY { uint32_t v; if (!load<Slow>(e, ram, addrOf(op, e), v)) return false; wr<uint32_t>(e, op->d, v); return true; } };
+struct Ldl { MEMORY { const uint32_t a = addrOf(op, e), s = a & 7; uint64_t m; if (!load<Slow>(e, ram, a & ~7u, m)) return false;
+    const uint64_t mask = s == 7 ? 0 : (~0ull >> (8 * (s + 1)));
+    wr<uint64_t>(e, op->d, (T64 & mask) | (m << (56 - 8 * s))); return true; } };
+struct Ldr { MEMORY { const uint32_t a = addrOf(op, e), s = a & 7; uint64_t m; if (!load<Slow>(e, ram, a & ~7u, m)) return false;
+    const uint64_t mask = s == 0 ? 0 : (~0ull << (8 * (8 - s)));
+    wr<uint64_t>(e, op->d, (T64 & mask) | (m >> (8 * s))); return true; } };
+template <class T> struct Store { MEMORY { return store<Slow>(e, ram, pages, addrOf(op, e), rd<T>(e, op->t)); } };
+struct Sq { MEMORY {      // also SQC2
+    const uint32_t a = addrOf(op, e) & ~15u, off = a & (Bus::kRamSize - 1);
+    if (__builtin_expect(inRam(a, 16) && !pages[off >> 12], 1)) { const Quad q = rd<Quad>(e, op->t); std::memcpy(ram + off, &q, 16); return true; }
+    if constexpr (Slow) { store<true>(e, ram, pages, a, T64); store<true>(e, ram, pages, a + 8, rd<uint64_t>(e, op->t + 8u)); return true; }
+    return false; } };
+struct Sdl { MEMORY { const uint32_t a = addrOf(op, e), s = a & 7; uint64_t m; if (!load<Slow>(e, ram, a & ~7u, m)) return false;
+    const uint64_t mask = s == 7 ? 0 : (~0ull << (8 * (s + 1)));
+    return store<Slow, uint64_t>(e, ram, pages, a & ~7u, (T64 >> (56 - 8 * s)) | (m & mask)); } };
+struct Sdr { MEMORY { const uint32_t a = addrOf(op, e), s = a & 7; uint64_t m; if (!load<Slow>(e, ram, a & ~7u, m)) return false;
+    const uint64_t mask = s == 0 ? 0 : (~0ull >> (8 * (8 - s)));
+    return store<Slow, uint64_t>(e, ram, pages, a & ~7u, (T64 << (8 * s)) | (m & mask)); } };
+template <class A, class = void> struct IsMemory : std::false_type {};
+template <class A> struct IsMemory<A, std::void_t<decltype(A::kMemory)>> : std::true_type {};
 struct Generic { BODY { X::generic(e, static_cast<uint32_t>(op->imm), op->pc); } };
 struct SaveJump { BODY { X::jump(e) = S32; } };
 
@@ -288,28 +318,33 @@ template <int C> struct Test { BODY { cond = test<C>(e, op); } };
 #if EE_THREADED
 #define HANDLER(name) void name([[maybe_unused]] const Op* op, [[maybe_unused]] EE* e, [[maybe_unused]] uint8_t* ram, [[maybe_unused]] uint8_t* pages, [[maybe_unused]] uint64_t cond)
 #define GO(next) { const Op* go_ = (next); EE_TAIL return go_->fn(go_, e, ram, pages, cond); }
+#define GIVE_TO(handler, at) { EE_TAIL return handler((at), e, ram, pages, cond); }
 #define STOP return
 #else
 #define HANDLER(name) const Op* name([[maybe_unused]] const Op* op, [[maybe_unused]] EE* e, [[maybe_unused]] uint8_t* ram, [[maybe_unused]] uint8_t* pages, [[maybe_unused]] uint64_t& cond)
 #define GO(next) { return (next); }
+#define GIVE_TO(handler, at) { return handler((at), e, ram, pages, cond); }
 #define STOP return nullptr
 #endif
-template <class A> HANDLER(h1) { A::run(op, e, ram, pages, cond); GO(op + 1) }
-template <class A, class B> HANDLER(h2) { A::run(op, e, ram, pages, cond); B::run(op + 1, e, ram, pages, cond); GO(op + 2) }
 // Did the instruction at op stop the CPU or drop the block it is in?
 EE_INLINE bool mustLeave(const Op* op, EE* e, const uint8_t* pages) { return op->x && (X::stopped(e) || !pages[(op->pc & (Bus::kRamSize - 1)) >> 12]); }
-template <class A> HANDLER(hChecked) {
+// The complete form of an instruction. A store may have hit this very code or stopped the
+// CPU; the block is left right after it then.
+template <class A> __attribute__((noinline)) HANDLER(hFull) {
     A::run(op, e, ram, pages, cond);
     if (__builtin_expect(mustLeave(op, e, pages), 0)) { X::left(e) -= op->x; e->pc = op->pc + 4; e->nextPc = op->pc + 8; STOP; }
     GO(op + 1)
 }
-// Two stores (or a store and something else) in one go. The block can't have been dropped
-// or stopped unless the slow path ran; `pages` tells.
-template <class A, class B> HANDLER(h2Store) {
-    A::run(op, e, ram, pages, cond);
-    if (__builtin_expect(mustLeave(op, e, pages), 0)) { X::left(e) -= op->x; e->pc = op->pc + 4; e->nextPc = op->pc + 8; STOP; }
-    B::run(op + 1, e, ram, pages, cond);
-    if (__builtin_expect(mustLeave(op + 1, e, pages), 0)) { X::left(e) -= op[1].x; e->pc = op[1].pc + 4; e->nextPc = op[1].pc + 8; STOP; }
+template <class A> HANDLER(h1) {
+    if constexpr (IsMemory<A>::value) { if (__builtin_expect(!A::fast(op, e, ram, pages), 0)) GIVE_TO(hFull<A>, op) }
+    else A::run(op, e, ram, pages, cond);
+    GO(op + 1)
+}
+template <class A, class B> HANDLER(h2) {
+    if constexpr (IsMemory<A>::value) { if (__builtin_expect(!A::fast(op, e, ram, pages), 0)) GIVE_TO(hFull<A>, op) }
+    else A::run(op, e, ram, pages, cond);
+    if constexpr (IsMemory<B>::value) { if (__builtin_expect(!B::fast(op + 1, e, ram, pages), 0)) GIVE_TO(hFull<B>, op + 1) }
+    else B::run(op + 1, e, ram, pages, cond);
     GO(op + 2)
 }
 
@@ -333,43 +368,46 @@ __attribute__((noinline)) const Op* linkTo(EE* e, const Op** slot, uint32_t pc) 
     *slot = t;
     return t;
 }
+__attribute__((noinline)) HANDLER(hLinkGoto) { GO(linkTo(e, &const_cast<Op*>(op)->a, op[1].pc)) }
 HANDLER(hGoto) {
     if (__builtin_expect((X::left(e) -= op[1].imm) <= 0, 0)) LEAVE_TO(op[1].pc)
     const Op* t = op->a;
-    if (__builtin_expect(!t, 0)) t = linkTo(e, &const_cast<Op*>(op)->a, op[1].pc);
+    if (__builtin_expect(!t, 0)) GIVE_TO(hLinkGoto, op)
     GO(t)
 }
-// op[1].pc: taken target, op[2].pc: fall-through; imm: instruction counts.
+// op[1].pc: taken target, op[2].pc: fall-through; imm: instruction counts; op[3]: links.
+__attribute__((noinline)) HANDLER(hLinkTaken) { GO(linkTo(e, &const_cast<Op*>(op)[3].a, op[1].pc)) }
+__attribute__((noinline)) HANDLER(hLinkNot) { GO(linkTo(e, &const_cast<Op*>(op)[3].b, op[2].pc)) }
 #define COND_END(c) \
     if (c) { \
         if (__builtin_expect((X::left(e) -= op[1].imm) <= 0, 0)) LEAVE_TO(op[1].pc) \
-        const Op* t = op[1 + 2].a; \
-        if (__builtin_expect(!t, 0)) t = linkTo(e, &const_cast<Op*>(op)[1 + 2].a, op[1].pc); \
+        const Op* t = op[3].a; \
+        if (__builtin_expect(!t, 0)) GIVE_TO(hLinkTaken, op) \
         GO(t) \
     } \
     if (__builtin_expect((X::left(e) -= op[2].imm) <= 0, 0)) LEAVE_TO(op[2].pc) \
-    const Op* t = op[1 + 2].b; \
-    if (__builtin_expect(!t, 0)) t = linkTo(e, &const_cast<Op*>(op)[1 + 2].b, op[2].pc); \
+    const Op* t = op[3].b; \
+    if (__builtin_expect(!t, 0)) GIVE_TO(hLinkNot, op) \
     GO(t)
 HANDLER(hCond) { COND_END(cond) }
 template <int C> HANDLER(hBranch) { COND_END(test<C>(e, op)) }
 // Likely branch not taken: the delay slot is skipped (imm: records to skip).
 template <int C> HANDLER(hLikely) { if (test<C>(e, op)) GO(op + 1) GO(op + op->imm) }
-EE_INLINE const Op* jumpTo(EE* e, uint32_t to) {
-    const EeFast::CacheEntry& c = X::fast(e).cache[(to >> 2) & (EeFast::kCache - 1)];
-    if (__builtin_expect(c.pc == to, 1)) return c.op;
-    e->pc = to; e->nextPc = to + 4;
-    return dispatch(e);
-}
+__attribute__((noinline)) HANDLER(hFind) { GO(dispatch(e)) }
+#define JUMP_TO(to) { \
+    const EeFast::CacheEntry& c = X::fast(e).cache[((to) >> 2) & (EeFast::kCache - 1)]; \
+    if (__builtin_expect(c.pc == (to), 1)) GO(c.op) \
+    e->pc = (to); e->nextPc = (to) + 4; \
+    GIVE_TO(hFind, op) }
 HANDLER(hJumpReg) {
     const uint32_t to = S32;
     if (__builtin_expect((X::left(e) -= op->imm) <= 0, 0)) LEAVE_TO(to)
-    GO(jumpTo(e, to))
+    JUMP_TO(to)
 }
 HANDLER(hJumpSaved) {
     const uint32_t to = X::jump(e);
     if (__builtin_expect((X::left(e) -= op->imm) <= 0, 0)) LEAVE_TO(to)
-    GO(jumpTo(e, to))
+    JUMP_TO(to)
 }
 // One instruction through the interpreter, then on from wherever that leads.
 HANDLER(hStep) {
@@ -481,8 +519,9 @@ const FuseMap& fusions() {
         // additions, word and doubleword loads, FPU loads and sums.
         Each<Lw, Mov, Li, Addiu, Ld, Lwc1, Addu, Sll>::with<Lw, Mov, Li, Addiu, Ld, Lwc1, Addu, Sll, Andi, Slt, Sltu, Slti, Lbu, Lhu>(m);
         Each<Lwc1, MulS, AddS, SubS, MaddS, Mtc1, MovS>::with<Lwc1, MulS, AddS, SubS, MaddS, MovS, Mtc1>(m);
-        m[{hChecked<Sd>, hChecked<Sd>}] = h2Store<Sd, Sd>;
-        m[{hChecked<Sw>, hChecked<Sw>}] = h2Store<Sw, Sw>;
+        fuse<Sd, Sd>(m); fuse<Sw, Sw>(m);
+        Each<Lw, Mov, Li, Addiu, Lwc1, Addu>::with<Sw, Sd>(m);
+        Each<Sw, Sd>::with<Lw, Mov, Li, Addiu, Lwc1, Addu, Ld>(m);
         return m;
     }();
     return map;
@@ -502,7 +541,7 @@ Class recordFor(uint32_t w, Op& o) {
     const int32_t imm = simm(w);
     auto set = [&](Fn f, uint16_t d, uint16_t s, uint16_t t, int32_t im) { o.fn = f; o.d = d; o.s = s; o.t = t; o.imm = im; return kPlain; };
     auto storeOp = [&](Fn f, uint16_t t) { o.fn = f; o.d = 0; o.s = G(rs); o.t = t; o.imm = imm; return kStoreOp; };
-    auto generic = [&]() { o.fn = hChecked<Generic>; o.d = o.s = o.t = 0; o.imm = static_cast<int32_t>(w); return kGeneric; };
+    auto generic = [&]() { o.fn = hFull<Generic>; o.d = o.s = o.t = 0; o.imm = static_cast<int32_t>(w); return kGeneric; };
     switch (w >> 26) {
     case 0x00: {
         if (w == 0) return kNone;
@@ -553,17 +592,17 @@ Class recordFor(uint32_t w, Op& o) {
         default: return generic();
         } }
     case 0x2F: case 0x33: return kNone;                         // CACHE, PREF
-    case 0x28: return storeOp(hChecked<Store<uint8_t>>, G(rt));
-    case 0x29: return storeOp(hChecked<Store<uint16_t>>, G(rt));
-    case 0x2B: return storeOp(hChecked<Sw>, G(rt));
-    case 0x3F: return storeOp(hChecked<Sd>, G(rt));
-    case 0x1F: return storeOp(hChecked<Sq>, G(rt));
-    case 0x2C: return storeOp(hChecked<Sdl>, G(rt));
-    case 0x2D: return storeOp(hChecked<Sdr>, G(rt));
-    case 0x39: return storeOp(hChecked<Sw>, F(rt));             // SWC1
-    case 0x3E: return storeOp(hChecked<Sq>, V(rt));             // SQC2
+    case 0x28: return storeOp(h1<Store<uint8_t>>, G(rt));
+    case 0x29: return storeOp(h1<Store<uint16_t>>, G(rt));
+    case 0x2B: return storeOp(h1<Sw>, G(rt));
+    case 0x3F: return storeOp(h1<Sd>, G(rt));
+    case 0x1F: return storeOp(h1<Sq>, G(rt));
+    case 0x2C: return storeOp(h1<Sdl>, G(rt));
+    case 0x2D: return storeOp(h1<Sdr>, G(rt));
+    case 0x39: return storeOp(h1<Sw>, F(rt));             // SWC1
+    case 0x3E: return storeOp(h1<Sq>, V(rt));             // SQC2
     case 0x31: return set(h1<Lwc1>, F(rt), G(rs), 0, imm);
-    case 0x36: return rt ? set(h1<Lqc2>, V(rt), G(rs), 0, imm) : generic();
+    case 0x36: return rt ? set(h1<Lq>, V(rt), G(rs), 0, imm) : generic();
     case 0x11: {
         const uint32_t fmt = rs, ft = rt, fs = rdr, fd = sa;
         if (fmt == 0x00) return ft ? set(h1<Mfc1>, G(ft), F(fs), 0, 0) : generic();

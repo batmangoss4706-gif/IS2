@@ -218,3 +218,32 @@ EE block engine (core/src/ee.cpp, "Block engine" section; tests/ee_block_unit.cp
   x - (int)(x/y)*y and passes it to powf/logf (0x41D0B0), which loops forever on a negative
   number. Rounding to nearest made x/y round up to the next integer now and then. EE FPU and VU0
   now round toward zero (Ps2Rounding in system.cpp); the logf guard stays as a net and logs "[ee] logf(".
+
+## 30 fps push (2026-12-22, second half)
+
+Phone log of build e8939c5 (race finished, 10-20 fps in the city): per game frame ~4 M VU1
+pairs (55-84% of a core at 40% speed), GPU waits 32-58 ms, IOP 11-18%, EE 33-59%.
+
+- VU1 (vu_fast.cpp): microprograms are translated once per 16 KB image into chains of
+  specialised handlers that tail-call each other (no generated code, so fine on iOS). Flags,
+  Q/P latency, the branch's old-integer rule and upper/lower ordering are settled at
+  translation. Replays: city 4.49 -> 0.74 s, rec 3.99 -> 0.74, effect 1.77 -> 0.29. MC3 uses
+  only ~30 images. A -DVU_VERIFY build runs every program both ways: 440 k runs, 0 differences.
+  Unusual code (sticky status flags, branch in a delay slot) falls back to the interpreter.
+- EE (ee_fast.cpp): same idea, replaces the old block engine, on by default (app button
+  Blocks/Interp, new setting key). Typical compiled loop: ~300 -> ~950 M instr/s on the PC.
+  tests/ee_block_unit runs it in lockstep with the interpreter on random code and RAM dumps.
+- IOP: MC3's AUDVAG module has a lowest-priority thread that only polls GetSystemTime, which
+  burned all 614 k IOP cycles per vblank. Such a thread now gets the time in 0.1 ms steps.
+- GPU waits: 90% were 16x16 palette uploads that merely share an 8 KB page with a picture.
+  Page hits are now checked block by block (surfOverlap). Draws over a source that earlier
+  primitives of the run sample (MC3 shifts a picture sideways in strips) no longer split the
+  run: the pages are copied first (GpuRun::snapPages). City: 7,534 -> 1,907 runs, 2,137 -> 458 waits.
+- GPU kernel: 8x8 threadgroups first find which primitives touch them (bbox + edges), pixels
+  keep colour and depth in registers across primitives, packed state/primitive layouts, bit
+  arithmetic for 32/16-bit addressing, no-op alpha tests and blends dropped. Primitive tests per
+  city replay: 2,744 M -> 640 M. Same pictures (tools/gpu_emu, 800 random scenes).
+  tools/metal/check_shader.py checks the shader with clang; the iPhone build runs Apple's compiler.
+- GS front end: uploads by whole rows, VIF unpacks in place: 1.09 -> 0.59 s (city, no drawing).
+- The log now has gpu-busy (GPU time), heat (iOS thermal state 0-3), and EE without display waits.
+- ARM code can be inspected here: python3 -m ziglang c++ -target aarch64-macos -S.

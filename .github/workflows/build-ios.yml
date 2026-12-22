@@ -18,6 +18,7 @@ jobs:
           ./build/iop_unit tests/iop/cputest.bin
           ./build/spu2_unit
           ./build/memcard_unit
+          ./build/ee_block_unit
           ./build/ipu_unit tests/data/ipu_a.m2v tests/data/ipu_a.rgb 96 64
           ./build/ipu_unit tests/data/ipu_b.m2v tests/data/ipu_b.rgb 96 64
           ./build/ps2run tests/bin/cputest.elf | grep -v '^Loaded\|^Program\|^instructions' > got.txt
@@ -41,7 +42,7 @@ jobs:
       - name: Compile the GPU shader (the app compiles it on the phone)
         run: |
           python3 tools/metal/check_shader.py --extract gs.metal
-          if xcrun -sdk iphoneos -f metal; then xcrun -sdk iphoneos metal -std=ios-metal2.4 -c gs.metal -o gs.air; else echo "no Metal compiler here"; fi
+          if xcrun -sdk iphoneos -f metal; then xcrun -sdk iphoneos metal -c gs.metal -o gs.air; else echo "no Metal compiler here"; fi
 
       - name: Generate Xcode project
         run: |
