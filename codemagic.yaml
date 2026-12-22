@@ -1,0 +1,32 @@
+# The iPhone app built on Codemagic, for when GitHub has no Mac free. Started by hand.
+workflows:
+  ios:
+    name: Build iPhone app
+    instance_type: mac_mini_m2
+    max_build_duration: 40
+    environment:
+      xcode: latest
+    scripts:
+      - name: Compile the GPU shader
+        script: |
+          python3 tools/metal/check_shader.py --extract gs.metal
+          if xcrun -sdk iphoneos -f metal; then xcrun -sdk iphoneos metal -c gs.metal -o gs.air; else echo "no Metal compiler here"; fi
+      - name: Generate Xcode project
+        script: |
+          which xcodegen || brew install xcodegen
+          cd ios && xcodegen generate
+      - name: Build (unsigned)
+        script: |
+          cd ios
+          xcodebuild -project PS2Mobile.xcodeproj -scheme PS2Mobile -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package .ipa
+        script: |
+          cd ios
+          APP=$(find DerivedData -path '*Release-iphoneos/PS2Mobile.app' -maxdepth 6 | head -1)
+          test -n "$APP"
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qry PS2Mobile-unsigned.ipa Payload
+    artifacts:
+      - ios/PS2Mobile-unsigned.ipa
