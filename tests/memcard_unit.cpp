@@ -1,8 +1,10 @@
 // Memory card self-test: make a folder, write a file, list it, read it back, delete it.
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 #include "ps2core/memcard.h"
 
@@ -52,6 +54,26 @@ int main() {
     check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/BASLUS-21355/*")) == 3, "getdir lists . .. SAVE.DAT");
     check(std::strcmp(reinterpret_cast<char*>(&ee[0x5000 + 2 * 64 + 32]), "SAVE.DAT") == 0, "getdir name");
     check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/*")) == 1, "root lists the save folder");
+    // Midnight Club 3 only saves over a save whose folder date is still the one it saw when
+    // loading (or after its last save): the date moves when something is written, never else.
+    const std::string host = root + "/slot1/BASLUS-21355/SAVE.DAT";
+    auto folderDate = [&]() {
+        call(mc, 0x0D, nameParam(0, 0, 1, 0x6000, "/BASLUS-21355"));
+        return std::string(reinterpret_cast<char*>(&ee[0x6008]), 8);
+    };
+    const auto now = std::filesystem::last_write_time(host);
+    std::filesystem::last_write_time(host, now - std::chrono::hours(50));
+    const std::string loaded = folderDate();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    check(folderDate() == loaded, "folder date stays while nothing is written");
+    const int fd3 = call(mc, 0x02, nameParam(0, 3, 0, 0, "/BASLUS-21355/SAVE.DAT"));
+    w = desc(fd3, 0, 4, 0, 0, 0x2000, 0); w.resize(48);
+    check(call(mc, 0x06, w) == 4, "write into it again");
+    call(mc, 0x03, desc(fd3, 0, 0, 0, 0, 0, 0));
+    const std::string saved = folderDate();
+    check(saved != loaded, "folder date moves when it is written");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    check(folderDate() == saved, "and stays again after that");
     check(call(mc, 0x0F, nameParam(0, 0, 0, 0, "/BASLUS-21355")) == -6, "can't delete a non-empty folder");
     check(call(mc, 0x0F, nameParam(0, 0, 0, 0, "/BASLUS-21355/SAVE.DAT")) == 0, "delete file");
     check(call(mc, 0x02, nameParam(0, 1, 0, 0, "/BASLUS-21355/SAVE.DAT")) == -4, "deleted file is gone");

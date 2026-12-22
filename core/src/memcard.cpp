@@ -4,6 +4,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 
 namespace fs = std::filesystem;
 
@@ -47,6 +48,19 @@ void putTime(uint8_t* d, std::time_t t) {
     d[4] = static_cast<uint8_t>(tm.tm_mday); d[5] = static_cast<uint8_t>(tm.tm_mon + 1);
     const uint16_t y = static_cast<uint16_t>(tm.tm_year + 1900);
     std::memcpy(d + 6, &y, 2);
+}
+// When a file was last written; for a folder, when anything in it was. Games compare this
+// between loading and saving to tell whether it is still the same save (Midnight Club 3
+// refuses to save if it changed), so it must only move when something is written.
+std::time_t modified(const fs::path& p, bool isDir) {
+    struct stat st{};
+    std::time_t t = stat(p.string().c_str(), &st) == 0 ? st.st_mtime : 0;
+    if (!isDir) return t;
+    std::error_code ec;
+    std::time_t newest = 0;
+    for (const auto& e : fs::directory_iterator(p, ec))
+        if (stat(e.path().string().c_str(), &st) == 0) newest = std::max<std::time_t>(newest, st.st_mtime);
+    return newest ? newest : t;
 }
 }
 
@@ -218,8 +232,9 @@ bool MemoryCards::call(uint32_t fn, const std::vector<uint8_t>& in, std::vector<
             if (count >= maxent) break;
             if (!match(pattern.c_str(), name.c_str())) continue;
             uint8_t ent[64] = {};
-            const std::time_t now = std::time(nullptr);
-            putTime(ent, now); putTime(ent + 8, now);
+            const fs::path item = name == "." ? fs::path(hostDir) : name == ".." ? fs::path(hostDir).parent_path() : fs::path(hostDir) / name;
+            const std::time_t when = modified(item, isDir);
+            putTime(ent, when); putTime(ent + 8, when);         // created, modified
             uint32_t size = 0;
             if (!isDir) size = static_cast<uint32_t>(fs::file_size(fs::path(hostDir) / name, ec));
             else if (name != "." && name != "..") {
