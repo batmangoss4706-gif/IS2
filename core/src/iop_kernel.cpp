@@ -1,5 +1,6 @@
 // Recreated IOP kernel: modules, threads, synchronisation, interrupts, memory.
 // The host-implemented libraries are in iop_libs.cpp.
+#include <cstdlib>
 #include "ps2core/iop_kernel.h"
 #include <algorithm>
 #include <cstdio>
@@ -181,6 +182,8 @@ void IopKernel::schedule() {
 // ---------------------------------------------------------------- run loop
 
 void IopKernel::notePoll() {
+    static const bool off = std::getenv("PS2_IOP_POLL") && *std::getenv("PS2_IOP_POLL") == '0';     // for comparisons
+    if (off) return;
     const bool again = current_ == pollThread_ && !inInterrupt_ && cycles_ - pollLast_ < 3000;
     pollStreak_ = again ? pollStreak_ + 1 : 0;
     pollThread_ = inInterrupt_ ? -1 : current_;

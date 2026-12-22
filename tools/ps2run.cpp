@@ -387,8 +387,10 @@ int main(int argc, char** argv) {
         }
         r = sys.runFrame();
         // --movie-log N: every N frames, where the EE is and what the IPU/DMA are doing (movie debugging)
-        if (movieLog && sys.vblankCount() % movieLog == 0)
+        if (movieLog && sys.vblankCount() % movieLog == 0) {
             std::printf("[movie] frame %llu pc=%08x %s\n", (unsigned long long)sys.vblankCount(), sys.cpu().pc, sys.dmaSummary().c_str());
+            if (sys.iopKernel()) std::printf("[sound] frame %llu%s\n", (unsigned long long)sys.vblankCount(), sys.iopKernel()->describe().c_str());
+        }
         if (wavPath) { auto a = sys.takeAudio(); audio.insert(audio.end(), a.begin(), a.end()); }
         for (uint64_t f : ramDumpAt)
             if (sys.vblankCount() == f) {

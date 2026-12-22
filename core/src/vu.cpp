@@ -489,7 +489,8 @@ uint64_t VU::run(uint32_t start, uint64_t maxInstr) {
 #ifdef VU_VERIFY
     if (allowLazyFlags) return runVerify(start, maxInstr);
 #endif
-    if (useFast && allowLazyFlags && codeSize_ == 16384 && !traceOut) return runFast(start, maxInstr);
+    static const bool off = std::getenv("PS2_VU_FAST") && *std::getenv("PS2_VU_FAST") == '0';   // for comparisons
+    if (useFast && !off && allowLazyFlags && codeSize_ == 16384 && !traceOut) return runFast(start, maxInstr);
     fFlagsValid_ = false;
     return runSlow(start, maxInstr);
 }
