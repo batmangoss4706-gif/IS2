@@ -148,6 +148,7 @@ void GS::reset() {
     for (uint32_t& g : pageGen_) ++g;
     stats = Stats{};
     drewSinceRead = false; dispKey_ = 0;
+    shownFbp_ = mainFbp_ = ~0u; copying_ = skipFrame_ = lastSkipped_ = false; vblanksSinceCopy_ = 0;
 }
 
 // ---------------------------------------------------------------- addressing
@@ -923,9 +924,38 @@ bool GS::pagesDirtyInBatch(const std::vector<uint16_t>& pages) const {
     return false;
 }
 
+void GS::noteShown(const uint64_t* priv) {
+    const uint32_t fbp = bits(priv[(priv[0] & 2) ? 9 : 7], 0, 9) * 32;
+    if (fbp != shownFbp_) { shownFbp_ = fbp; mainFbp_ = ~0u; skipFrame_ = copying_ = false; }
+    if (++vblanksSinceCopy_ > 6) { skipFrame_ = false; mainFbp_ = ~0u; }     // the game stopped working that way
+}
+
+bool GS::autoSkipped() {
+    const PixSetup& p = ps_;
+    if (p.fbp == shownFbp_ && p.tme && p.tbp != shownFbp_) {                  // the copy that ends a frame
+        copying_ = true; vblanksSinceCopy_ = 0;
+        mainFbp_ = p.tbp;
+        return skipFrame_;
+    }
+    if (copying_) {                                                           // the next frame begins
+        copying_ = false;
+        lastSkipped_ = skipFrame_;
+        skipFrame_ = !lastSkipped_ && behind.load(std::memory_order_relaxed);
+        ++framesSeen; framesSkipped += skipFrame_;
+        fromMain_.clear();
+    }
+    if (!skipFrame_) return false;
+    if (p.fbp == mainFbp_ || p.fbp == shownFbp_) return true;
+    if (p.tme && (p.tbp == mainFbp_ || std::find(fromMain_.begin(), fromMain_.end(), p.tbp) != fromMain_.end())) {
+        if (std::find(fromMain_.begin(), fromMain_.end(), p.fbp) == fromMain_.end()) fromMain_.push_back(p.fbp);
+        return true;
+    }
+    return false;
+}
+
 void GS::enqueuePrim(uint32_t type, const Vertex* v) {
     ++primAttempts;
-    if (skipDraw) return;                         // frame skip: VRAM keeps the last drawn frame
+    if (skipDraw || autoSkipped()) return;        // frame skip: VRAM keeps the last drawn frame
     const PixSetup& p = ps_;
     // Rows (and columns, for page tracking) the primitive can touch.
     int x0, x1, y0, y1;

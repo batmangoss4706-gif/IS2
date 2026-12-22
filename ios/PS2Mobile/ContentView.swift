@@ -11,7 +11,7 @@ struct ContentView: View {
     @AppStorage("showStats") private var showStats = true
     @AppStorage("vuThread") private var vuThread = true
     @AppStorage("eeCycleRate") private var eeCycleRate = 2.0
-    @AppStorage("frameSkip") private var frameSkip = false
+    @AppStorage("autoSkip") private var autoSkip = true
     @AppStorage("eeFast") private var eeBlocks = true
     @AppStorage("vuLag") private var vuLag = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
@@ -40,7 +40,7 @@ struct ContentView: View {
         } message: {
             Text(model.alertMessage ?? "")
         }
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setFrameSkip(frameSkip); model.setGpuRenderer(gpuRenderer); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
+        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setGpuRenderer(gpuRenderer); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
     }
 
     private var gameScreen: some View {
@@ -97,11 +97,11 @@ struct ContentView: View {
             }
             .labelStyle(.titleOnly)
             Button {
-                frameSkip.toggle()
-                model.setFrameSkip(frameSkip)
+                autoSkip.toggle()
+                model.setAutoSkip(autoSkip)
             } label: {
-                // Draw every other frame: faster when drawing is the bottleneck.
-                Text(frameSkip ? "Skip on" : "Skip off").font(.caption.bold())
+                // Leave out a picture now and then when a scene is too heavy, instead of slowing the game down.
+                Text(autoSkip ? "Skip auto" : "Skip off").font(.caption.bold())
             }
             Button {
                 eeBlocks.toggle()

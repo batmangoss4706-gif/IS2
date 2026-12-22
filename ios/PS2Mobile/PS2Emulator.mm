@@ -57,6 +57,7 @@ using ps2::AudioRing;
         self.gpuRenderer = YES;
         self.eeBlocks = YES;
         self.vuLag = YES;
+        self.autoSkip = YES;
         __weak PS2Emulator *weakSelf = self;
         _sys->onLog = [weakSelf](const std::string &s) {
             CrashLogNote(s.c_str());
@@ -218,6 +219,9 @@ using ps2::AudioRing;
     unsigned sessionTick = 0;
     std::string lastCfg;
     double busy = 0;                                   // seconds spent emulating (not sleeping) since the last report
+    // Pacing: how much of late the emulator thread waits for drawing (seconds per vblank).
+    double drawWait = 0, lastWait = statHost.wait + statHost.disp;
+    bool behind = false;
 
     while (!_stopFlag) {
         @autoreleasepool {
@@ -230,13 +234,12 @@ using ps2::AudioRing;
                 // Record each settings change in the session log.
                 char cfg[200];
                 snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s | frame overlap %s\n",
-                         self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.frameSkip ? "on" : "off",
+                         self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.autoSkip ? "auto" : "off",
                          self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.vuLag ? "on" : "off");
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
             if (_sys->eeCycleRate() != self.eeCycleRate) _sys->setEeCycleRate(self.eeCycleRate);
-            _sys->setFrameSkip(self.frameSkip);
             if (_sys->eeBlocks() != (bool)self.eeBlocks) _sys->setEeBlocks(self.eeBlocks);
             if (_sys->vuLag() != (bool)self.vuLag) _sys->setVuLag(self.vuLag);
             if (self.gpuRenderer && !_sys->gpuOn() && !_gpuFailed) {
@@ -322,9 +325,21 @@ using ps2::AudioRing;
             bool frameDone = r == ps2::StopReason::Present ||
                              (r == ps2::StopReason::VBlank && !_sys->usesHostPresent());
             if (frameDone) {
+                // Work comes in lumps (a game frame spans two vblanks, and some are heavier), so
+                // being late now and then is made up for by the next light one. Only a delay of
+                // more than a few vblanks is written off.
                 nextFrame += frameTime;
-                if (nextFrame > now) std::this_thread::sleep_until(nextFrame);
-                else nextFrame = now;
+                now = Clock::now();
+                const auto ht = _sys->hostTimes();
+                drawWait += ((ht.wait + ht.disp - lastWait) - drawWait) * 0.15;
+                lastWait = ht.wait + ht.disp;
+                const double late = std::chrono::duration<double>(now - nextFrame).count();
+                // Too slow, and drawing is what it waits for: skip some of it until caught up.
+                if (!behind) behind = self.autoSkip && late > 0.012 && drawWait > 0.001;
+                else if (late < 0.001 || !self.autoSkip) behind = false;
+                _sys->setBehind(behind);
+                if (late < 0) std::this_thread::sleep_until(nextFrame);
+                else if (late > 0.066) nextFrame = now - std::chrono::milliseconds(66);
             }
         }
     }

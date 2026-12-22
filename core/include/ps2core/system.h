@@ -365,6 +365,9 @@ public:
     void setVuThread(bool on);
     // Draw only every other frame the game renders (game logic still runs every frame).
     void setFrameSkip(bool on) { frameSkip_ = on; }
+    // The caller can't keep up with real time because of drawing: leave out every second game
+    // frame until told otherwise (see GS::behind). Any thread.
+    void setBehind(bool on) { gs_.behind.store(on, std::memory_order_relaxed); }
     // EE block engine (decoded blocks instead of instruction-by-instruction); same results.
     void setEeBlocks(bool on) { cpu_.blockEngine = on; if (!on) cpu_.flushBlocks(); }
     bool eeBlocks() const { return cpu_.blockEngine; }

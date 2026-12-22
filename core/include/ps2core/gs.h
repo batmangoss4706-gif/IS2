@@ -391,7 +391,20 @@ public:
     // Frame skip: while set, primitives are dropped (everything else still runs).
     bool skipDraw = false;
     uint64_t primAttempts = 0;                    // primitives seen (drawn or skipped) since the last vblank
+    // Automatic frame skip, for games that draw into one buffer and then copy it into the
+    // one on screen (Midnight Club 3). While `behind` is set, every second game frame isn't
+    // drawn: the main scene, what is made from it, and the copy. The last picture stays up.
+    // Mirrors, maps, damage and other textures a game renders are still drawn, as it may do
+    // that only once.
+    std::atomic<bool> behind{false};
+    uint64_t framesSkipped = 0, framesSeen = 0;
+    void noteShown(const uint64_t* priv);         // at each vblank, in drawing order
 private:
+    bool autoSkipped();                           // is the current primitive part of a frame being skipped?
+    uint32_t shownFbp_ = ~0u, mainFbp_ = ~0u;     // buffer on screen; buffer the game copies into it
+    bool copying_ = false, skipFrame_ = false, lastSkipped_ = false;
+    int vblanksSinceCopy_ = 0;
+    std::vector<uint32_t> fromMain_;              // buffers filled from the main one in the frame being skipped
     uint32_t texelFast(const DrawState& st, int u, int v) const;
     uint32_t sampleFast(const DrawState& st, float u, float v) const;
 };

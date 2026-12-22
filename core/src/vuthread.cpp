@@ -143,6 +143,7 @@ void System::vuSync(int reason) {
 }
 
 void System::vuShowFrame(const uint64_t* priv) {
+    gs_.noteShown(priv);
     const bool fresh = gs_.drewSinceRead && gs_.displayChanged(priv);
     // The picture queued at an earlier vblank should be drawn by now: hand it over. (Wait
     // for it only if there is another one to read out.)

@@ -24,7 +24,7 @@ final class EmulatorModel: ObservableObject {
     private let emulator = PS2Emulator()
     func setVuThread(_ on: Bool) { emulator.multithreadedVU = on }
     func setEeCycleRate(_ rate: Double) { emulator.eeCycleRate = rate }
-    func setFrameSkip(_ on: Bool) { emulator.frameSkip = on }
+    func setAutoSkip(_ on: Bool) { emulator.autoSkip = on }
     func setEeBlocks(_ on: Bool) { emulator.eeBlocks = on }
     func setVuLag(_ on: Bool) { emulator.vuLag = on }
     func setSmoothPicture(_ on: Bool) { emulator.display.smooth = on }

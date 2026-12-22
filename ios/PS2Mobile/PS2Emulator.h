@@ -15,8 +15,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic) BOOL multithreadedVU;
 /// EE cycles per instruction (1.0 accurate, 2.0 = half the EE work per frame), applied between frames.
 @property (atomic) double eeCycleRate;
-/// Draw only every other frame the game renders (applied between frames).
-@property (atomic) BOOL frameSkip;
+/// When drawing can't keep up, leave out every second game frame so the game itself (and its
+/// sound) stays at full speed.
+@property (atomic) BOOL autoSkip;
 /// EE block engine: game code decoded once per block (applied between frames).
 @property (atomic) BOOL eeBlocks;
 /// One frame of slack between the CPU and the VU1/GS threads (they overlap across frames).

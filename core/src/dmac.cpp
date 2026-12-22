@@ -787,6 +787,7 @@ void System::showGsFrame() {
     // The picture queued at the last vblank is shown now (it was drawn and read out
     // while the emulator went on); this one is queued behind the drawing for it.
     collectGsFrame(true);
+    gs_.noteShown(gsPriv_);
     if (!gs_.drewSinceRead || !gs_.displayChanged(gsPriv_)) return;
     gs_.drewSinceRead = false;
     gs_.queueDisplay(gsPriv_);
@@ -805,9 +806,9 @@ void System::collectGsFrame(bool wait) {
 
 std::string System::gsTimingSummary() const {
     static const char* names[8] = {"queue-full/other", "clut", "readback", "upload", "vram-texel", "local-copy", "texture", "display"};
-    char b[300];
-    std::snprintf(b, sizeof b, "gs-timing: gpu runs=%llu cpu runs=%llu prims=%llu splits=%llu waits=%llu setup=%.2fs gpu-wait=%.2fs gpu-busy=%.2fs kernels=%d | waits for drawing:",
-                  (unsigned long long)gs_.gpuRuns, (unsigned long long)gs_.cpuRuns, (unsigned long long)gs_.gpuPrims, (unsigned long long)gs_.gpuSplits, (unsigned long long)gs_.gpuFinishes, gs_.gpuSetupSecs, gs_.gpuWaitSecs, gs_.gpuBusySeconds(), gs_.gpuKernels());
+    char b[360];
+    std::snprintf(b, sizeof b, "gs-timing: gpu runs=%llu cpu runs=%llu prims=%llu splits=%llu waits=%llu setup=%.2fs gpu-wait=%.2fs gpu-busy=%.2fs kernels=%d frames=%llu skipped=%llu | waits for drawing:",
+                  (unsigned long long)gs_.gpuRuns, (unsigned long long)gs_.cpuRuns, (unsigned long long)gs_.gpuPrims, (unsigned long long)gs_.gpuSplits, (unsigned long long)gs_.gpuFinishes, gs_.gpuSetupSecs, gs_.gpuWaitSecs, gs_.gpuBusySeconds(), gs_.gpuKernels(), (unsigned long long)gs_.framesSeen, (unsigned long long)gs_.framesSkipped);
     std::string out = b;
     for (int i = 0; i < 8; ++i)
         if (gs_.stats.syncs[i]) { std::snprintf(b, sizeof b, " %s %llux %.2fs", names[i], (unsigned long long)gs_.stats.syncs[i], gs_.stats.syncWait[i]); out += b; }
