@@ -294,12 +294,12 @@ int main(int argc, char** argv) {
     // Speed: long runs from the same states (errors and wild jumps just keep going).
     g_dataOnly = true;
     auto timeRun = [&](Machine& m, bool blocksOn) {
-        rng.seed(777);
         m.cpu.blockEngine = blocksOn;
         m.cpu.cycleRate8 = 8;
         uint64_t total = 0;
         const auto t = std::chrono::steady_clock::now();
-        for (int c = 0; c < 2000; ++c) {
+        for (int c = 0; c < 12000; ++c) {
+            rng.seed(777 + c % 100);                 // the same code again and again, as games do
             randomState(m.cpu, textLo, textHi);
             m.cpu.pc = textLo + static_cast<uint32_t>(r64() % ((textHi - textLo) / 4)) * 4;
             m.cpu.nextPc = m.cpu.pc + 4;

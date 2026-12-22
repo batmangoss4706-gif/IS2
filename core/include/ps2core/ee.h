@@ -6,6 +6,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +14,7 @@
 
 namespace ps2 {
 
+struct EeFast;                                         // translated code (ee_fast.cpp)
 struct u128 { uint64_t lo = 0, hi = 0; };
 
 enum class StopReason { None, Budget, Present, Exit, Error, Breakpoint, VBlank };
@@ -105,7 +107,7 @@ public:
     // Block engine: code is decoded once per block and run from the decoded form
     // (no fetch/decode per instruction). Results are identical to the interpreter;
     // off, or while call tracing/watching is active, the interpreter runs.
-    bool blockEngine = false;        // exact, but not faster than the interpreter on real games yet
+    bool blockEngine = true;
     struct BlockStats { uint64_t compiled = 0, invalidated = 0, blockRuns = 0, stepRuns = 0, loopsSkipped = 0, itersSkipped = 0, instrInBlocks = 0, stepOp[64] = {}; } blockStats;
     void flushBlocks();                          // drop all translated code
     // Test hook: runs exactly one block (or one interpreter step where no block can
@@ -114,7 +116,6 @@ public:
     ~EE();
 
 private:
-    void step();
     void execOp(uint32_t op);
     void execSpecial(uint32_t op);
     void execRegimm(uint32_t op);
@@ -134,26 +135,26 @@ private:
     uint32_t curPc_ = 0;
     StopReason stop_ = StopReason::None;
 
-    // ---- block engine (ee_block section of ee.cpp)
-    friend struct BlockOps;
-    struct BlockRec { uint16_t h; uint16_t pad; uint32_t op; };   // handler number + instruction word
-    struct Block;
-    Block* lookupBlock(uint32_t pc);
-    Block* compileBlock(uint32_t pc);
-    Block* nextBlock(Block* prev);
-    uint32_t execBlock(Block* b);
+    // ---- block engine (ee_fast.cpp)
+    friend struct EeFastAccess;
+    friend struct EeFast;
+    void step();
+    void stepOnce();
+    void execGeneric(uint32_t op);
+    void runFast(int64_t instructions);
     void invalidatePage(uint32_t page);
-    void account(uint32_t n);
-    bool diagnosticsOn() const { return traceCalls || callCounts || !watchedCalls.empty() || watchRetCount_; }
-    std::vector<Block*>* table_[3][Bus::kCodePages] = {};   // [segment][RAM page] -> 1024 entries
-    std::vector<Block*> pageBlocks_[Bus::kCodePages];
-    std::vector<Block*> dead_;
-    uint32_t linkGen_ = 1;
-    void freeDead();
-    uint64_t budgetLeft_ = 0;         // cycles left in the current run(), for loop fast-forwarding
-    uint32_t fastForward(Block* b);
-    uint32_t curPage_ = ~0u;          // page of the block running (stores/generic ops), for self-modifying code
-    bool selfHit_ = false;
+    void account(uint64_t n);
+    void syncCount();
+    bool diagnosticsOn() const { return traceCalls || callCounts || !watchedCalls.empty() || watchRetCount_ || bus.watchHi; }
+    std::shared_ptr<EeFast> fast_;
+    void stepSlow();
+    int64_t native_ = 0;              // instructions native library routines counted themselves
+    int64_t left_ = 0, counted_ = 0;  // instructions left in the current run; the same when instructionCount was last updated
+    uint32_t fJump_ = 0;
+    u128 fSink_;                      // takes writes to r0
+public:
+    bool oneBlock_ = false;           // runOneBlock() is running
+    int64_t ranTo_ = 0;               // instructions ever run, once the current run is over
 };
 
 } // namespace ps2

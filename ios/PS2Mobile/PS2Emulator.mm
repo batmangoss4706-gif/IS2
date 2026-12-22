@@ -53,7 +53,7 @@ using ps2::AudioRing;
         self.multithreadedVU = YES;
         self.eeCycleRate = 2.0;
         self.gpuRenderer = YES;
-        self.eeBlocks = NO;
+        self.eeBlocks = YES;
         self.vuLag = YES;
         __weak PS2Emulator *weakSelf = self;
         _sys->onLog = [weakSelf](const std::string &s) {

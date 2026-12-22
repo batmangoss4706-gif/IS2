@@ -31,7 +31,9 @@
 // Handlers pass the accumulator and two constants along in vector registers and end in a
 // tail call. Clang guarantees that with musttail, GCC does it whenever it optimises. On
 // Windows (other calling convention) and in debug builds a plain loop calls them instead.
-#if defined(__clang__) && !defined(_WIN32)
+#if defined(VU_NO_THREADS)
+#define VU_THREADED 0
+#elif defined(__clang__) && !defined(_WIN32)
 #define VU_THREADED 1
 #define VU_TAIL [[clang::musttail]]
 #elif defined(__GNUC__) && defined(__OPTIMIZE__) && !defined(_WIN32)
