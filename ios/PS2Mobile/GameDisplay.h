@@ -1,0 +1,19 @@
+// The game's picture on screen: a Metal layer the emulator hands its frames to directly
+// (no images, no SwiftUI updates per frame), with smoothing, enlarging and sharpening on
+// the GPU (DisplayShader.h).
+#import <UIKit/UIKit.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface GameDisplay : UIView
+/// YES: smooth edges, no colour bands, sharpened. NO: the picture in plain squares.
+@property (atomic) BOOL smooth;
+/// Shows a picture (32-bit RGBX). Any thread; the pixels are copied. Returns at once: if the
+/// screen is still busy with earlier ones, this one is dropped.
+- (void)showPixels:(const uint32_t *)pixels width:(size_t)width height:(size_t)height;
+/// Pictures put on screen and dropped so far.
+@property (atomic, readonly) uint64_t shown;
+@property (atomic, readonly) uint64_t dropped;
+@end
+
+NS_ASSUME_NONNULL_END

@@ -1,0 +1,144 @@
+#import "GameDisplay.h"
+#import "CrashLog.h"
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <atomic>
+#include <string>
+#include "DisplayShader.h"
+
+namespace {
+struct DisplayInfo { float srcW, srcH, dstW, dstH, sharp, pad0, pad1, pad2; };   // as in the shader
+constexpr int kSlots = 3;
+}
+
+@implementation GameDisplay {
+    id<MTLDevice> _device;
+    id<MTLCommandQueue> _commands;
+    id<MTLRenderPipelineState> _smoothPipe, _enlargePipe, _sharpenPipe, _plainPipe;
+    id<MTLTexture> _frames[kSlots];              // pictures from the emulator, used in turn
+    id<MTLTexture> _clean, _big;                 // after smoothEdges; after enlarge
+    dispatch_queue_t _queue;                     // encodes; may wait for the screen
+    dispatch_semaphore_t _free;                  // free slots in _frames
+    int _next;
+    std::atomic<bool> _background;
+    std::atomic<uint64_t> _shown, _dropped;
+}
+
++ (Class)layerClass { return [CAMetalLayer class]; }
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.smooth = YES;
+    self.opaque = YES;
+    self.backgroundColor = UIColor.blackColor;
+    self.userInteractionEnabled = NO;
+    _queue = dispatch_queue_create("ps2.display", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    _free = dispatch_semaphore_create(kSlots);
+    _device = MTLCreateSystemDefaultDevice();
+    _commands = [_device newCommandQueue];
+    CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+    layer.device = _device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = YES;
+    layer.opaque = YES;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    layer.colorspace = space;
+    CGColorSpaceRelease(space);
+    NSError *err = nil;
+    MTLCompileOptions *opt = [MTLCompileOptions new];
+    id<MTLLibrary> lib = [_device newLibraryWithSource:[NSString stringWithUTF8String:kDisplayShader] options:opt error:&err];
+    if (!lib) { CrashLogAppend((std::string("[display] shader: ") + (err.localizedDescription.UTF8String ?: "?") + "\n").c_str()); return self; }
+    auto pipe = [&](NSString *name, MTLPixelFormat format) -> id<MTLRenderPipelineState> {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [lib newFunctionWithName:@"fullScreen"];
+        d.fragmentFunction = [lib newFunctionWithName:name];
+        d.colorAttachments[0].pixelFormat = format;
+        NSError *e = nil;
+        id<MTLRenderPipelineState> p = [self->_device newRenderPipelineStateWithDescriptor:d error:&e];
+        if (!p) CrashLogAppend((std::string("[display] ") + name.UTF8String + ": " + (e.localizedDescription.UTF8String ?: "?") + "\n").c_str());
+        return p;
+    };
+    _smoothPipe = pipe(@"smoothPass", MTLPixelFormatRGB10A2Unorm);
+    _enlargePipe = pipe(@"enlargePass", MTLPixelFormatRGB10A2Unorm);
+    _sharpenPipe = pipe(@"sharpenPass", MTLPixelFormatBGRA8Unorm);
+    _plainPipe = pipe(@"plainPass", MTLPixelFormatBGRA8Unorm);
+    // iOS stops apps that use the GPU while in the background.
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(wentToBackground) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [nc addObserver:self selector:@selector(cameBack) name:UIApplicationWillEnterForegroundNotification object:nil];
+    return self;
+}
+
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+- (void)wentToBackground { _background = true; }
+- (void)cameBack { _background = false; }
+- (uint64_t)shown { return _shown.load(); }
+- (uint64_t)dropped { return _dropped.load(); }
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    const CGFloat scale = self.window ? self.window.screen.nativeScale : 3.0;
+    self.contentScaleFactor = scale;
+    const CGSize size = CGSizeMake(MAX(1, round(self.bounds.size.width * scale)), MAX(1, round(self.bounds.size.height * scale)));
+    CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+    if (!CGSizeEqualToSize(layer.drawableSize, size)) layer.drawableSize = size;
+}
+
+- (id<MTLTexture>)textureLike:(id<MTLTexture>)old width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)format target:(BOOL)target {
+    if (old && old.width == w && old.height == h) return old;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    d.usage = target ? (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead) : MTLTextureUsageShaderRead;
+    d.storageMode = target ? MTLStorageModePrivate : MTLStorageModeShared;
+    return [_device newTextureWithDescriptor:d];
+}
+
+- (void)showPixels:(const uint32_t *)pixels width:(size_t)w height:(size_t)h {
+    if (!_plainPipe || _background || !w || !h) return;
+    if (dispatch_semaphore_wait(_free, DISPATCH_TIME_NOW) != 0) { ++_dropped; return; }
+    const int slot = _next;
+    _next = (_next + 1) % kSlots;
+    id<MTLTexture> t = _frames[slot] = [self textureLike:_frames[slot] width:w height:h format:MTLPixelFormatRGBA8Unorm target:NO];
+    if (!t) { dispatch_semaphore_signal(_free); return; }
+    [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels bytesPerRow:w * 4];
+    dispatch_async(_queue, ^{ @autoreleasepool { [self draw:t]; } });
+}
+
+- (void)draw:(id<MTLTexture>)frame {
+    dispatch_semaphore_t freeSlots = _free;
+    CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+    // Not on screen yet (no size), or in the background: nothing to draw to.
+    const bool visible = !_background && layer.drawableSize.width >= 2 && layer.drawableSize.height >= 2;
+    id<CAMetalDrawable> drawable = visible ? [layer nextDrawable] : nil;
+    id<MTLCommandBuffer> cb = drawable ? [_commands commandBuffer] : nil;
+    if (!cb) { ++_dropped; dispatch_semaphore_signal(freeSlots); return; }
+    const NSUInteger W = drawable.texture.width, H = drawable.texture.height;
+    DisplayInfo info{(float)frame.width, (float)frame.height, (float)W, (float)H, 0.7f, 0, 0, 0};
+    auto pass = [&](id<MTLRenderPipelineState> pipe, id<MTLTexture> from, id<MTLTexture> to) {
+        MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+        d.colorAttachments[0].texture = to;
+        d.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        d.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+        [e setRenderPipelineState:pipe];
+        [e setFragmentTexture:from atIndex:0];
+        [e setFragmentBytes:&info length:sizeof info atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+    };
+    BOOL smooth = self.smooth && _smoothPipe && _enlargePipe && _sharpenPipe;
+    if (smooth) {
+        _clean = [self textureLike:_clean width:frame.width height:frame.height format:MTLPixelFormatRGB10A2Unorm target:YES];
+        _big = [self textureLike:_big width:W height:H format:MTLPixelFormatRGB10A2Unorm target:YES];
+        smooth = _clean && _big;
+    }
+    if (smooth) {
+        pass(_smoothPipe, frame, _clean);
+        pass(_enlargePipe, _clean, _big);
+        pass(_sharpenPipe, _big, drawable.texture);
+    } else pass(_plainPipe, frame, drawable.texture);
+    [cb presentDrawable:drawable];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; dispatch_semaphore_signal(freeSlots); }];
+    [cb commit];
+    ++_shown;
+}
+@end

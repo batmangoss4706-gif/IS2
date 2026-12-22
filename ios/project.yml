@@ -24,6 +24,7 @@ targets:
     dependencies:
       - sdk: AVFoundation.framework
       - sdk: Metal.framework
+      - sdk: QuartzCore.framework
     info:
       path: PS2Mobile/Info.plist
       properties:

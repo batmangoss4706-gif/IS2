@@ -50,7 +50,8 @@ jobs:
           python3 tools/metal/check_shader.py --extract gs.metal
           # Xcode 26 ships without the Metal compiler: it is a separate download.
           xcrun -sdk iphoneos metal --version || xcodebuild -downloadComponent MetalToolchain || true
-          if xcrun -sdk iphoneos metal --version; then xcrun -sdk iphoneos metal -c gs.metal -o gs.air; else echo "no Metal compiler here"; fi
+          python3 -c "s=open('ios/PS2Mobile/DisplayShader.h').read(); open('display.metal','w').write(s[s.index('R\"MSL(')+6:s.index(')MSL\"')])"
+          if xcrun -sdk iphoneos metal --version; then xcrun -sdk iphoneos metal -c gs.metal -o gs.air; xcrun -sdk iphoneos metal -c display.metal -o display.air; else echo "no Metal compiler here"; fi
 
       - name: Generate Xcode project
         run: |

@@ -15,6 +15,7 @@ struct ContentView: View {
     @AppStorage("eeFast") private var eeBlocks = true
     @AppStorage("vuLag") private var vuLag = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
+    @AppStorage("smoothPicture") private var smoothPicture = true
 
     var body: some View {
         Group {
@@ -39,7 +40,7 @@ struct ContentView: View {
         } message: {
             Text(model.alertMessage ?? "")
         }
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setFrameSkip(frameSkip); model.setGpuRenderer(gpuRenderer); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
+        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setFrameSkip(frameSkip); model.setGpuRenderer(gpuRenderer); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
     }
 
     private var gameScreen: some View {
@@ -123,6 +124,13 @@ struct ContentView: View {
                 // Draw with Metal on the GPU, or on the CPU.
                 Text(gpuRenderer ? "GPU" : "CPU draw").font(.caption.bold())
             }
+            Button {
+                smoothPicture.toggle()
+                model.setSmoothPicture(smoothPicture)
+            } label: {
+                // Smoothed and sharpened picture, or the game's plain pixels.
+                Text(smoothPicture ? "Smooth" : "Pixels").font(.caption.bold())
+            }
             Spacer()
             if let name = model.controllerName {
                 Text(name).font(.caption).foregroundStyle(.green)
@@ -135,10 +143,8 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var screen: some View {
-        if let frame = model.frame {
-            Image(decorative: frame, scale: 1)
-                .interpolation(.none)
-                .resizable()
+        if model.hasPicture {
+            GameScreen(display: model.display)
                 .aspectRatio(4.0 / 3.0, contentMode: .fit)
                 .overlay(alignment: .topLeading) { if showStats { statsBadge } }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -178,6 +184,13 @@ struct ContentView: View {
             }
         }
     }
+}
+
+/// The emulator's own Metal view inside SwiftUI. It draws by itself; nothing here runs per frame.
+struct GameScreen: UIViewRepresentable {
+    let display: GameDisplay
+    func makeUIView(context: Context) -> GameDisplay { display }
+    func updateUIView(_ view: GameDisplay, context: Context) {}
 }
 
 /// The game menu: every imported disc, ready to start. Importing only adds a game here.

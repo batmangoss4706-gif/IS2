@@ -1,6 +1,7 @@
 // Objective-C wrapper around the C++ core so Swift can use it.
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import "GameDisplay.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -25,8 +26,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Whether drawing is on the GPU now (false if Metal couldn't be set up).
 @property (atomic, readonly) BOOL gpuActive;
 
-/// Called on the main thread with each finished frame.
-@property (nonatomic, copy, nullable) void (^frameHandler)(CGImageRef image);
+/// The view the game's pictures go to (straight from the emulator's thread).
+@property (nonatomic, readonly) GameDisplay *display;
+/// Called on the main thread when the first picture after a start is there.
+@property (nonatomic, copy, nullable) void (^firstPictureHandler)(void);
 /// Called on the main thread with console output and diagnostics.
 @property (nonatomic, copy, nullable) void (^logHandler)(NSString *text);
 /// Called on the main thread when the program exits or the CPU hits something it can't run.

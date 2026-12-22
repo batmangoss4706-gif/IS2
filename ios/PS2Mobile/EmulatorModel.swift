@@ -3,7 +3,10 @@ import Foundation
 import GameController
 
 final class EmulatorModel: ObservableObject {
-    @Published var frame: CGImage?
+    /// The game has drawn something since it was started.
+    @Published var hasPicture = false
+    /// The view the game's pictures go to.
+    var display: GameDisplay { emulator.display }
     @Published var logLines: [String] = []
     @Published var status = ""
     @Published var controllerName: String?
@@ -24,6 +27,7 @@ final class EmulatorModel: ObservableObject {
     func setFrameSkip(_ on: Bool) { emulator.frameSkip = on }
     func setEeBlocks(_ on: Bool) { emulator.eeBlocks = on }
     func setVuLag(_ on: Bool) { emulator.vuLag = on }
+    func setSmoothPicture(_ on: Bool) { emulator.display.smooth = on }
     func setGpuRenderer(_ on: Bool) { emulator.gpuRenderer = on }
     private var statsTimer: Timer?
     private var pendingLog = ""
@@ -35,7 +39,7 @@ final class EmulatorModel: ObservableObject {
     private var controllerAnalog: UInt32 = 0x80808080 { didSet { pushAnalog() } }
 
     init() {
-        emulator.frameHandler = { [weak self] image in self?.frame = image }
+        emulator.firstPictureHandler = { [weak self] in self?.hasPicture = true }
         emulator.logHandler = { [weak self] text in self?.appendLog(text) }
         emulator.stoppedHandler = { [weak self] reason in
             guard let self else { return }
@@ -218,7 +222,7 @@ final class EmulatorModel: ObservableObject {
     /// Stops the game and goes back to the menu.
     func backToLibrary() {
         releaseDisc()
-        frame = nil
+        hasPicture = false
         status = ""
         inGame = false
     }
@@ -234,7 +238,7 @@ final class EmulatorModel: ObservableObject {
         do {
             let data = try Data(contentsOf: url)
             logLines.removeAll()
-            frame = nil
+            hasPicture = false
             try emulator.loadELFData(data)
             emulator.start()
             inGame = true
@@ -250,7 +254,7 @@ final class EmulatorModel: ObservableObject {
         let scoped = url.startAccessingSecurityScopedResource()
         do {
             logLines.removeAll()
-            frame = nil
+            hasPicture = false
             try emulator.bootDisc(atPath: url.path(percentEncoded: false))
             if scoped { discURL = url }
             emulator.start()

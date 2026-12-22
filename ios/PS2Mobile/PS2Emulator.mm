@@ -35,11 +35,13 @@ using ps2::AudioRing;
     std::vector<std::pair<int, std::string>> _cardRequests;   // applied between frames
     NSString *_cardFolder;
     BOOL _gpuFailed;
+    BOOL _hadPicture;
 }
 
 - (instancetype)init {
     if ((self = [super init])) {
         self.analog = 0x80808080u;   // sticks centred
+        _display = [[GameDisplay alloc] initWithFrame:CGRectZero];
         _sys = std::make_unique<ps2::System>();
         // Memory card saves live in the app's Documents folder (visible in the Files app).
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -191,6 +193,7 @@ using ps2::AudioRing;
     if (self.running) return;
     [self startAudio];
     _stopFlag = false;
+    _hadPicture = NO;
     _thread = [[NSThread alloc] initWithTarget:self selector:@selector(runLoop) object:nil];
     _thread.name = @"PS2 Emotion Engine";
     _thread.qualityOfService = NSQualityOfServiceUserInteractive;
@@ -305,7 +308,8 @@ using ps2::AudioRing;
                     ? vm.phys_footprint / 1048576.0 : -1.0;
                 const std::string dbg = _sys->debugState() + "\n" + _sys->gsTimingSummary();
                 // heat: 0 normal, 1 warm, 2 hot (iOS starts slowing the chip down), 3 critical.
-                char mem[96]; snprintf(mem, sizeof mem, " | memory %.0f MB | heat %d", footMb, (int)NSProcessInfo.processInfo.thermalState);
+                char mem[160]; snprintf(mem, sizeof mem, " | memory %.0f MB | heat %d | screen shown=%llu dropped=%llu", footMb, (int)NSProcessInfo.processInfo.thermalState,
+                                               (unsigned long long)_display.shown, (unsigned long long)_display.dropped);
                 std::string full = std::string(status) + "\nstate: " + dbg + mem;
                 CrashLogSetStatus(full.c_str());
                 std::string line = "[status] " + std::string(status) + "\n[status] state: " + dbg + mem + "\n";
@@ -329,24 +333,12 @@ using ps2::AudioRing;
 - (void)deliverFrame {
     const std::vector<uint32_t> &fb = _sys->framebuffer();
     const size_t w = _sys->frameWidth(), h = _sys->frameHeight();
-    if (!w || !h) return;
-
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(fb.data()), fb.size() * 4);
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGImageRef image = CGImageCreate(w, h, 8, 32, w * 4, space,
-                                     static_cast<CGBitmapInfo>(kCGBitmapByteOrderDefault) |
-                                         static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast),
-                                     provider, nullptr, false, kCGRenderingIntentDefault);
-    CGColorSpaceRelease(space);
-    CGDataProviderRelease(provider);
-    CFRelease(data);
-    if (!image) return;
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.frameHandler) self.frameHandler(image);
-        CGImageRelease(image);
-    });
+    if (!w || !h || fb.size() < w * h) return;
+    [_display showPixels:fb.data() width:w height:h];
+    if (!_hadPicture) {
+        _hadPicture = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self.firstPictureHandler) self.firstPictureHandler(); });
+    }
 }
 
 @end
