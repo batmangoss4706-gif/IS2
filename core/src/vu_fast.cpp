@@ -437,7 +437,6 @@ template <class A, class B> void fuse(FuseMap& m) { m[{h1<A>, h1<B>}] = h2<A, B>
 const FuseMap& fusions() {
     static const FuseMap map = [] {
         FuseMap m;
-#include "vu_fast_fusions.inc"
         return m;
     }();
     return map;
