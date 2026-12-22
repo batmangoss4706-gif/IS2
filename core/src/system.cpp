@@ -1,3 +1,5 @@
+#include <cfenv>
+#include <cstdlib>
 #include "ps2core/system.h"
 #include <cstdlib>
 #include <chrono>
@@ -16,6 +18,7 @@ uint64_t sext(uint32_t v) { return static_cast<uint64_t>(static_cast<int64_t>(st
 System::System() : cpu_(bus_) {
     setupIopKernel();
     cpu_.onSyscall = [this](EE& ee) { handleSyscall(ee); };
+    cpu_.onNote = [this](const std::string& s) { emit(s); };
     cpu_.onInterruptEnable = [this]() { deliverPendingIntc(); };
     cpu_.onNotice = [this](const std::string& s) { emit(s); };
     cpu_.onVu0Micro = [this](uint32_t pc) { runVu0Micro(pc); };
@@ -133,8 +136,22 @@ bool System::bootDisc(const std::string& path, std::string* error) {
     return true;
 }
 
+namespace {
+// The R5900's FPU and VU0 cut results off (round toward zero) instead of rounding to the
+// nearest float. PS2_FPU_ROUND=nearest goes back to the host's default for comparison.
+struct Ps2Rounding {
+    int old = std::fegetround();
+    Ps2Rounding() {
+        static const bool nearest = [] { const char* e = std::getenv("PS2_FPU_ROUND"); return e && e[0] == 'n'; }();
+        if (!nearest) std::fesetround(FE_TOWARDZERO);
+    }
+    ~Ps2Rounding() { std::fesetround(old); }
+};
+}
+
 StopReason System::runFrame() {
     if (!loaded_ || halted_) return StopReason::Exit;
+    const Ps2Rounding rounding;
     for (;;) {
         // Run in short slices so timer events and newly enabled interrupts are
         // handled promptly, stopping exactly at the next scheduled event.

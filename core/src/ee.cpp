@@ -32,6 +32,15 @@ inline float ps2operand(float f) {
     std::memcpy(&f, &u, 4);
     return f;
 }
+// DIV/SQRT/RSQRT round to nearest while the rest of the FPU truncates: the double result is
+// rounded to a float by hand, whatever the host's rounding mode.
+inline float nearestf(double d) {
+    if (!(std::fabs(d) < 3.4e38)) return static_cast<float>(d);
+    uint64_t u; std::memcpy(&u, &d, 8);
+    u = (u + (1ull << 28)) & ~((1ull << 29) - 1);
+    std::memcpy(&d, &u, 8);
+    return static_cast<float>(d);
+}
 inline uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 inline float bitsf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 constexpr uint32_t kFcrCond = 1u << 23;
@@ -85,11 +94,17 @@ const uint32_t kMc3FindCode[] = {
     0x27BDFFE0u, 0xFFB10008u, 0xFFBF0010u, 0xFFB00000u, 0x8C900000u, 0x1200000Cu, 0x00A0882Du, 0x8E040000u,
     0x1091000Au, 0x26020004u, 0x0C10CA28u, 0x0220282Du, 0x54400003u, 0x8E10000Cu, 0x10000004u, 0x26020004u,
     0x5600FFF7u, 0x8E040000u, 0x0000102Du, 0xDFB00000u, 0xDFB10008u, 0xDFBF0010u, 0x03E00008u, 0x27BD0020u};
+// Midnight Club 3's logf. It doubles its argument until it reaches 1, so a negative one
+// (never passed on a real PS2) would loop forever.
+const uint32_t kMc3LogfCode[] = {
+    0x3C01B586u, 0x342137BDu, 0x44810000u, 0x460C0036u, 0x4500000Au, 0x00000000u, 0x3C013586u, 0x342137BDu,
+    0x44810000u, 0x46006036u, 0x00000000u, 0x45000003u, 0x3C020066u, 0x03E00008u, 0xC44041D4u, 0x3C014000u};
 struct LibRoutine { const uint32_t* code; size_t bytes; uint32_t id; const char* name; };
 const LibRoutine kRoutines[] = {
     {kStricmpCode, sizeof kStricmpCode, 1, "stricmp"},
     {kStrcmpCode, sizeof kStrcmpCode, 2, "strcmp"},
     {kMc3FindCode, sizeof kMc3FindCode, 3, "MC3 name lookup"},
+    {kMc3LogfCode, sizeof kMc3LogfCode, 4, "MC3 logf guard"},
 };
 }
 
@@ -145,6 +160,27 @@ void EE::hleCall(uint32_t id) {
         return;
     }
     if (id == 3) { nativeListFind(); return; }
+    if (id == 4) {                                            // logf: check the argument, then run the original
+        gpr[1].lo = sext32(0xB5860000u);                      // the instruction the hook replaced: lui at
+        const float x = ps2operand(fpr[12]);
+        if (x < -1e-6f) {
+            const uint32_t sp = static_cast<uint32_t>(gpr[29].lo);
+            if (onNote && logfNotes_ < 20) {
+                ++logfNotes_;
+                char b[512]; int k = std::snprintf(b, sizeof b, "[ee] logf(%g = %08X) from %08X, f13=%g f20=%g f21=%g f22=%g a0=%08X s0=%08X s1=%08X, stack:",
+                    x, fbits(fpr[12]), static_cast<uint32_t>(gpr[31].lo), fpr[13], fpr[20], fpr[21], fpr[22],
+                    static_cast<uint32_t>(gpr[4].lo), static_cast<uint32_t>(gpr[16].lo), static_cast<uint32_t>(gpr[17].lo));
+                int shown = 0;                                // likely return addresses, nearest first
+                for (uint32_t o = 0; o < 0x400 && shown < 10 && k < 480; o += 8) {
+                    const uint32_t v = bus.read32(sp + o);
+                    if (v >= 0x100000 && v < 0x700000 && !(v & 3) && (bus.read32(v - 8) >> 26) == 3) { k += std::snprintf(b + k, sizeof b - k, " %X", v); ++shown; }
+                }
+                onNote(std::string(b) + "\n");
+            }
+            fpr[12] = -x;                                     // carry on with a finite result
+        }
+        return;
+    }
     if (id != 1) { fail("unknown native routine", kHookOp | id); return; }
     const uint64_t n = nativeStricmp();
     pc = static_cast<uint32_t>(gpr[31].lo);
@@ -592,8 +628,8 @@ void EE::execCop1(uint32_t op) {
     case 0x01: fpr[fd] = clampf(a - b); break;                                               // SUB.S
     case 0x02: fpr[fd] = clampf(a * b); break;                                               // MUL.S
     case 0x03: fpr[fd] = b == 0.f ? (std::signbit(a) != std::signbit(b) ? -FLT_MAX : FLT_MAX)
-                                  : clampf(a / b); break;                                    // DIV.S
-    case 0x04: fpr[fd] = std::sqrt(std::fabs(b)); break;                                     // SQRT.S
+                                  : clampf(nearestf(static_cast<double>(a) / b)); break;                                    // DIV.S
+    case 0x04: fpr[fd] = nearestf(std::sqrt(std::fabs(static_cast<double>(b)))); break;                                     // SQRT.S
     case 0x05: fpr[fd] = std::fabs(a); break;                                                // ABS.S
     case 0x06: fpr[fd] = a; break;                                                           // MOV.S
     case 0x07: fpr[fd] = -a; break;                                                          // NEG.S
@@ -606,7 +642,7 @@ void EE::execCop1(uint32_t op) {
                   : r <= -2147483648.0f ? std::numeric_limits<int32_t>::min() : static_cast<int32_t>(r);
         fpr[fd] = bitsf(static_cast<uint32_t>(v));
         break; }
-    case 0x16: fpr[fd] = clampf(a / std::sqrt(std::fabs(b))); break;                         // RSQRT.S
+    case 0x16: fpr[fd] = clampf(nearestf(a / std::sqrt(std::fabs(static_cast<double>(b))))); break;                         // RSQRT.S
     case 0x18: acc = clampf(a + b); break;                                                   // ADDA.S
     case 0x19: acc = clampf(a - b); break;                                                   // SUBA.S
     case 0x1A: acc = clampf(a * b); break;                                                   // MULA.S

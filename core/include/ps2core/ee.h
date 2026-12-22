@@ -25,6 +25,8 @@ public:
 
     // Library routines recognised by their exact code are replaced by native versions
     // (same results, registers and cycle count). Returns how many were installed.
+    std::function<void(const std::string&)> onNote;      // one-line messages for the log
+    int logfNotes_ = 0;
     int installLibHooks(uint32_t lo, uint32_t hi, std::string* report = nullptr);
 
     // Runs until `maxInstructions` have executed or something stops the CPU.
