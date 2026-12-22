@@ -253,3 +253,9 @@ pairs (55-84% of a core at 40% speed), GPU waits 32-58 ms, IOP 11-18%, EE 33-59%
 - Songs dropped after one buffer: a voice's loop address written by software stuck to the next key on (SPU2). Note: in MC3 the D-pad (left/right) changes the song; test scripts that press it make it look like skipping.
 - GPU: kernels built per feature set (function constants, `gpuFeatures`), compiled in the background; the display is read out only when the shown buffer changed (MC3: once per two vblanks); texture decodes wait only for drawing that really overlaps; lines and points on the GPU; runs split where memory is drawn with two layouts (`layoutHazard`).
 - Checks: `tools/gpu_emu/build.sh` also builds `scene` (random scenes, MIX=1 for mixed layouts); PS2_GPU_EMU_SHUFFLE=1 draws the 8x8 squares in random order like a real GPU.
+
+## Picture and steadiness (22 Dec)
+- `GameDisplay` (Metal layer) takes the frames straight from the emulator thread; `DisplayShader.h`: band removal (the game shows 16-bit colour), edge smoothing, edge-aware enlarging, sharpening. Preview on a PC: `tools/display/preview.sh IN.ppm OUT.ppm W H 0.7 full|blocky`. Not yet compiled with Apple's tools.
+- Automatic frame skip (`GS::autoSkipped`): whole game frames, found by the copy into the shown buffer; only the main scene and what is made from it is left out. `PS2_BEHIND=1` forces it for tests.
+- The app's pacing makes up for late vblanks (up to 66 ms) instead of dropping them.
+- Real extra detail would need drawing at 2x: 4x the pixels, so only once the phone log shows the GPU has room.
