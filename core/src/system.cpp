@@ -138,7 +138,7 @@ bool System::bootDisc(const std::string& path, std::string* error) {
 
 namespace {
 // The R5900's FPU and VU0 cut results off (round toward zero) instead of rounding to the
-// nearest float. PS2_FPU_ROUND=nearest goes back to the host's default for comparison.
+// nearest float, divisions included (MC3 hangs otherwise). PS2_FPU_ROUND=nearest goes back to the host's default for comparison.
 struct Ps2Rounding {
     int old = std::fegetround();
     Ps2Rounding() {

@@ -48,5 +48,5 @@ fdiv: 266
 fcmp: 5
 fsqrt: 31622
 i2f2i: 50000
-harmonic: 518737
+harmonic: 518736
 done

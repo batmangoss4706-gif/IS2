@@ -213,3 +213,8 @@ EE block engine (core/src/ee.cpp, "Block engine" section; tests/ee_block_unit.cp
 - Bug found on the way: a queued CLUT load did not protect the palette's page from a direct
   upload. Seen as rare wrong road colours; random timing delays reproduced it (5/16 runs), 0/30 after.
 - Still software-checked only (tools/gpu_emu). Real Metal numbers: next phone log.
+
+- Race freeze (2026-12-22, phone + PC): MC3's tyre-sound code (0x268800) wraps a phase with
+  x - (int)(x/y)*y and passes it to powf/logf (0x41D0B0), which loops forever on a negative
+  number. Rounding to nearest made x/y round up to the next integer now and then. EE FPU and VU0
+  now round toward zero (Ps2Rounding in system.cpp); the logf guard stays as a net and logs "[ee] logf(".

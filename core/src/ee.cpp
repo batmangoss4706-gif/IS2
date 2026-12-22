@@ -32,15 +32,6 @@ inline float ps2operand(float f) {
     std::memcpy(&f, &u, 4);
     return f;
 }
-// DIV/SQRT/RSQRT round to nearest while the rest of the FPU truncates: the double result is
-// rounded to a float by hand, whatever the host's rounding mode.
-inline float nearestf(double d) {
-    if (!(std::fabs(d) < 3.4e38)) return static_cast<float>(d);
-    uint64_t u; std::memcpy(&u, &d, 8);
-    u = (u + (1ull << 28)) & ~((1ull << 29) - 1);
-    std::memcpy(&d, &u, 8);
-    return static_cast<float>(d);
-}
 inline uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 inline float bitsf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 constexpr uint32_t kFcrCond = 1u << 23;
@@ -95,7 +86,8 @@ const uint32_t kMc3FindCode[] = {
     0x1091000Au, 0x26020004u, 0x0C10CA28u, 0x0220282Du, 0x54400003u, 0x8E10000Cu, 0x10000004u, 0x26020004u,
     0x5600FFF7u, 0x8E040000u, 0x0000102Du, 0xDFB00000u, 0xDFB10008u, 0xDFBF0010u, 0x03E00008u, 0x27BD0020u};
 // Midnight Club 3's logf. It doubles its argument until it reaches 1, so a negative one
-// (never passed on a real PS2) would loop forever.
+// loops forever. Its tyre-sound code wraps a phase with x - (int)(x / y) * y, which only
+// stays >= 0 when the division truncates (see Ps2Rounding); this is the safety net.
 const uint32_t kMc3LogfCode[] = {
     0x3C01B586u, 0x342137BDu, 0x44810000u, 0x460C0036u, 0x4500000Au, 0x00000000u, 0x3C013586u, 0x342137BDu,
     0x44810000u, 0x46006036u, 0x00000000u, 0x45000003u, 0x3C020066u, 0x03E00008u, 0xC44041D4u, 0x3C014000u};
@@ -628,8 +620,8 @@ void EE::execCop1(uint32_t op) {
     case 0x01: fpr[fd] = clampf(a - b); break;                                               // SUB.S
     case 0x02: fpr[fd] = clampf(a * b); break;                                               // MUL.S
     case 0x03: fpr[fd] = b == 0.f ? (std::signbit(a) != std::signbit(b) ? -FLT_MAX : FLT_MAX)
-                                  : clampf(nearestf(static_cast<double>(a) / b)); break;                                    // DIV.S
-    case 0x04: fpr[fd] = nearestf(std::sqrt(std::fabs(static_cast<double>(b)))); break;                                     // SQRT.S
+                                  : clampf(a / b); break;                                    // DIV.S
+    case 0x04: fpr[fd] = std::sqrt(std::fabs(b)); break;                                     // SQRT.S
     case 0x05: fpr[fd] = std::fabs(a); break;                                                // ABS.S
     case 0x06: fpr[fd] = a; break;                                                           // MOV.S
     case 0x07: fpr[fd] = -a; break;                                                          // NEG.S
@@ -642,7 +634,7 @@ void EE::execCop1(uint32_t op) {
                   : r <= -2147483648.0f ? std::numeric_limits<int32_t>::min() : static_cast<int32_t>(r);
         fpr[fd] = bitsf(static_cast<uint32_t>(v));
         break; }
-    case 0x16: fpr[fd] = clampf(nearestf(a / std::sqrt(std::fabs(static_cast<double>(b))))); break;                         // RSQRT.S
+    case 0x16: fpr[fd] = clampf(a / std::sqrt(std::fabs(b))); break;                         // RSQRT.S
     case 0x18: acc = clampf(a + b); break;                                                   // ADDA.S
     case 0x19: acc = clampf(a - b); break;                                                   // SUBA.S
     case 0x1A: acc = clampf(a * b); break;                                                   // MULA.S
