@@ -168,12 +168,15 @@ private:
     // A host->local transfer as a self-contained state, so it can also run later on the render thread.
     struct Trx { uint64_t bitbltbuf, trxpos, trxreg; uint32_t x, y; bool active; uint64_t pending; int pendingBits; };
     void trxWord(Trx& t, uint64_t data, bool write);
+    void trxWords(Trx& t, const uint64_t* d, size_t n, bool write);
+    void writeRow(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t n, const uint8_t* src, size_t at);
+    static bool rowMap(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t y, void* out);
     void trxPixel(Trx& t, uint32_t v, bool write);
     bool trxDeferred_ = false;                    // the transfer in progress is queued for the render thread
     bool trxWaitFirst_ = false;                   // ...was handed over part-way: wait before writing the rest
     size_t trxOp_ = 0;
     void startTransfer();
-    void transferWord(uint64_t data);
+    void transferWords(const uint64_t* data, size_t n);
     void transferPixel(uint32_t v);
     void localToLocal();
 

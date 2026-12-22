@@ -254,10 +254,11 @@ void GS::gifData(const uint64_t* q, size_t count, int path) {
                 }
             }
         } else {                                                    // IMAGE
-            transferWord(lo);
-            transferWord(hi);
-            ++stats.uploadQwords;
-            if (--nloop_ == 0) inPacket_ = false;
+            const size_t run = std::min<size_t>(count - i, nloop_);
+            transferWords(q + i * 2, run * 2);
+            stats.uploadQwords += run;
+            i += run - 1;
+            if ((nloop_ -= static_cast<uint32_t>(run)) == 0) inPacket_ = false;
         }
     }
 }
@@ -355,7 +356,7 @@ void GS::writeReg(uint8_t reg, uint64_t v) {
         else if (trxdir_ == 2) localToLocal();
         else trxActive_ = false;
         break;
-    case 0x54: transferWord(v); break;
+    case 0x54: transferWords(&v, 1); break;
     case 0x60: {                                                    // SIGNAL: ID bits under mask
         const uint32_t id = static_cast<uint32_t>(v), mask = static_cast<uint32_t>(v >> 32);
         sigLblId_ = (sigLblId_ & ~static_cast<uint64_t>(mask)) | (id & mask);
@@ -445,6 +446,93 @@ void GS::readClut(uint64_t tex0, uint64_t texclut) {
 
 // ---------------------------------------------------------------- transfers
 
+// Where the pixels of a row lie in VRAM: pixel x is at base + (x / pw) * page + off[x % pw]
+// (in units of the pixel size). The tables come from the addr* functions.
+namespace {
+struct RowMap { uint32_t base; const uint16_t* off; uint32_t pw, page, mask; };
+struct PageTables {
+    uint16_t c32[32][64], z32[32][64], c16[4][64][64], t8[64][128], t4[128][128];
+};
+}
+bool GS::rowMap(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t y, void* out) {
+    static const PageTables* const tab = [] {
+        auto* t = new PageTables;
+        for (uint32_t y = 0; y < 128; ++y) for (uint32_t x = 0; x < 128; ++x) {
+            if (y < 32 && x < 64) { t->c32[y][x] = static_cast<uint16_t>(addr32(0, 1, x, y)); t->z32[y][x] = static_cast<uint16_t>(addr32Z(0, 1, x, y)); }
+            if (y < 64 && x < 64) for (int v = 0; v < 4; ++v) t->c16[v][y][x] = static_cast<uint16_t>(addr16(0, 1, x, y, v));
+            if (y < 64) t->t8[y][x] = static_cast<uint16_t>(addr8(0, 2, x, y));
+            t->t4[y][x] = static_cast<uint16_t>(addr4(0, 2, x, y));
+        }
+        return t;
+    }();
+    RowMap& r = *static_cast<RowMap*>(out);
+    bw = std::max(1u, bw);
+    const uint32_t half = std::max(1u, bw >> 1);                 // pages per row of the 128-pixel wide formats
+    switch (psm) {
+    case PSMCT32: case PSMCT24: case PSMT8H: case PSMT4HL: case PSMT4HH:
+        r = {bp * 64 + (y >> 5) * bw * 2048, tab->c32[y & 31], 64, 2048, kVramWords - 1}; return true;
+    case PSMZ32: case PSMZ24: r = {bp * 64 + (y >> 5) * bw * 2048, tab->z32[y & 31], 64, 2048, kVramWords - 1}; return true;
+    case PSMCT16: r = {bp * 128 + (y >> 6) * bw * 4096, tab->c16[0][y & 63], 64, 4096, kVramWords * 2 - 1}; return true;
+    case PSMCT16S: r = {bp * 128 + (y >> 6) * bw * 4096, tab->c16[1][y & 63], 64, 4096, kVramWords * 2 - 1}; return true;
+    case PSMZ16: r = {bp * 128 + (y >> 6) * bw * 4096, tab->c16[2][y & 63], 64, 4096, kVramWords * 2 - 1}; return true;
+    case PSMZ16S: r = {bp * 128 + (y >> 6) * bw * 4096, tab->c16[3][y & 63], 64, 4096, kVramWords * 2 - 1}; return true;
+    case PSMT8: r = {bp * 256 + (y >> 6) * half * 8192, tab->t8[y & 63], 128, 8192, kVramWords * 4 - 1}; return true;
+    case PSMT4: r = {bp * 512 + (y >> 7) * half * 16384, tab->t4[y & 127], 128, 16384, kVramWords * 8 - 1}; return true;
+    default: return false;
+    }
+}
+
+// Writes n pixels of an upload at (x, y): src holds them packed, starting at its pixel `at`.
+void GS::writeRow(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t n, const uint8_t* src, size_t at) {
+    RowMap r;
+    rowMap(psm, bp, bw, y, &r);
+    uint8_t* const v8 = reinterpret_cast<uint8_t*>(vram.data());
+    auto each = [&](auto put) {
+        for (uint32_t k = 0; k < n;) {                       // page by page
+            const uint32_t in = x & (r.pw - 1), run = std::min(n - k, r.pw - in);
+            const uint32_t base = r.base + (x / r.pw) * r.page;
+            for (uint32_t i = 0; i < run; ++i) put((base + r.off[in + i]) & r.mask, at + k + i);
+            k += run; x += run;
+        }
+    };
+    switch (psm) {
+    case PSMCT32: case PSMZ32: each([&](uint32_t a, size_t i) { std::memcpy(v8 + a * 4ull, src + i * 4, 4); }); break;
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: each([&](uint32_t a, size_t i) { std::memcpy(v8 + a * 2ull, src + i * 2, 2); }); break;
+    case PSMT8: each([&](uint32_t a, size_t i) { v8[a] = src[i]; }); break;
+    case PSMT8H: each([&](uint32_t a, size_t i) { v8[a * 4ull + 3] = src[i]; }); break;
+    case PSMT4: each([&](uint32_t a, size_t i) {
+        const uint8_t v = (src[i >> 1] >> ((i & 1) * 4)) & 15, sh = (a & 1) * 4;
+        uint8_t& d = v8[a >> 1]; d = static_cast<uint8_t>((d & ~(15u << sh)) | (v << sh)); }); break;
+    case PSMT4HL: each([&](uint32_t a, size_t i) { uint8_t& d = v8[a * 4ull + 3]; d = static_cast<uint8_t>((d & 0xF0) | ((src[i >> 1] >> ((i & 1) * 4)) & 15)); }); break;
+    case PSMT4HH: each([&](uint32_t a, size_t i) { uint8_t& d = v8[a * 4ull + 3]; d = static_cast<uint8_t>((d & 0x0F) | (((src[i >> 1] >> ((i & 1) * 4)) & 15) << 4)); }); break;
+    default: break;
+    }
+}
+
+// Many words of an upload at once: whole rows where the format allows, else word by word.
+void GS::trxWords(Trx& t, const uint64_t* d, size_t n, bool write) {
+    const uint32_t psm = bits(t.bitbltbuf, 56, 6), bp = bits(t.bitbltbuf, 32, 14), bw = bits(t.bitbltbuf, 48, 6);
+    const uint32_t x0 = bits(t.trxpos, 32, 11), y0 = bits(t.trxpos, 48, 11), w = bits(t.trxreg, 0, 12), h = bits(t.trxreg, 32, 12);
+    uint32_t bpp = 0;
+    switch (psm) {
+    case PSMCT32: case PSMZ32: bpp = 32; break;
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: bpp = 16; break;
+    case PSMT8: case PSMT8H: bpp = 8; break;
+    case PSMT4: case PSMT4HL: case PSMT4HH: bpp = 4; break;
+    default: break;                                          // 24-bit pixels straddle words
+    }
+    if (!bpp || x0 + w > 2048) { for (size_t k = 0; k < n && t.active; ++k) trxWord(t, d[k], write); return; }
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(d);
+    size_t at = 0;
+    const size_t total = n * (64 / bpp);
+    while (t.active && at < total) {
+        const uint32_t run = static_cast<uint32_t>(std::min<size_t>(total - at, x0 + w - t.x));
+        if (write) writeRow(psm, bp, bw, t.x, t.y & 2047, run, src, at);
+        at += run; t.x += run;
+        if (t.x >= x0 + w) { t.x = x0; if (++t.y >= y0 + h) t.active = false; }
+    }
+}
+
 void GS::startTransfer() {
     {   // queued primitives only matter if they drew where this transfer goes (or reads from)
         const int w = static_cast<int>(bits(trxreg_, 0, 12)), h = static_cast<int>(bits(trxreg_, 32, 12));
@@ -529,12 +617,15 @@ void GS::transferPixel(uint32_t v) {
     trxX_ = t.x; trxY_ = t.y; trxActive_ = t.active;
 }
 
-void GS::transferWord(uint64_t data) {
+void GS::transferWords(const uint64_t* data, size_t n) {
     if (!trxActive_) return;
     if (trxWaitFirst_) { waitIdle(kSyncUpload); trxWaitFirst_ = false; }
     Trx t{bitbltbuf_, trxpos_, trxreg_, trxX_, trxY_, trxActive_, trxPending_, trxPendingBits_};
-    if (trxDeferred_) decodes_[trxOp_].words.push_back(data);   // the render thread writes it, in order
-    trxWord(t, data, !trxDeferred_);
+    if (trxDeferred_) {                                      // the render thread writes it, in order
+        std::vector<uint64_t>& w = decodes_[trxOp_].words;
+        w.insert(w.end(), data, data + n);
+    }
+    trxWords(t, data, n, !trxDeferred_);
     trxX_ = t.x; trxY_ = t.y; trxActive_ = t.active; trxPending_ = t.pending; trxPendingBits_ = t.pendingBits;
     if (!trxActive_) trxDeferred_ = false;
 }
@@ -1106,7 +1197,7 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
         if (const uint64_t dep = dependsOn(d)) gpuFinish(dep);
         if (d.upload) {
             Trx t = d.trx;
-            for (uint64_t w : d.words) trxWord(t, w, true);
+            trxWords(t, d.words.data(), d.words.size(), true);
         } else if (d.display) {
             self->dispOk_ = readDisplay(d.words.data(), self->dispBuf_, self->dispW_, self->dispH_);
             self->dispReady_.store(true, std::memory_order_release);
@@ -1150,7 +1241,7 @@ uint64_t GS::renderBatch(const Batch& b) {
         total += renderJobs(b, start, d.at);
         if (d.upload) {
             Trx t = d.trx;
-            for (uint64_t w : d.words) trxWord(t, w, true);
+            trxWords(t, d.words.data(), d.words.size(), true);
         } else if (d.display) {
             GS* self = const_cast<GS*>(this);
             self->dispOk_ = readDisplay(d.words.data(), self->dispBuf_, self->dispW_, self->dispH_);
@@ -2305,12 +2396,28 @@ bool GS::readDisplay(const uint64_t* priv, std::vector<uint32_t>& out, uint32_t&
     if ((smode2 & 1) && (smode2 & 2)) h /= 2;   // interlaced, frame mode: one field's worth of lines
     if (!w || !h || w > 1024 || h > 1024) return false;
     out.resize(static_cast<size_t>(w) * h);
-    for (uint32_t y = 0; y < h; ++y)
+    const bool wide = psm == PSMCT32 || psm == PSMCT24, narrow = psm == PSMCT16 || psm == PSMCT16S;
+    for (uint32_t y = 0; y < h; ++y) {
+        uint32_t* o = &out[static_cast<size_t>(y) * w];
+        RowMap r;
+        if ((wide || narrow) && rowMap(psm, fbp, fbw, dby + y, &r)) {
+            for (uint32_t k = 0, x = dbx; k < w;) {              // page by page
+                const uint32_t in = x & 63, run = std::min(w - k, 64 - in), base = r.base + (x >> 6) * r.page;
+                if (wide) for (uint32_t i = 0; i < run; ++i) o[k + i] = vram[(base + r.off[in + i]) & r.mask] | 0xFF000000u;
+                else for (uint32_t i = 0; i < run; ++i) {
+                    const uint32_t a = (base + r.off[in + i]) & r.mask;
+                    o[k + i] = expand16((vram[a >> 1] >> ((a & 1) * 16)) & 0xFFFF, 0, false) | 0xFF000000u;
+                }
+                k += run; x += run;
+            }
+            continue;
+        }
         for (uint32_t x = 0; x < w; ++x) {
             uint32_t p = readPixel(psm, fbp, fbw, dbx + x, dby + y);
-            if (psm == PSMCT16 || psm == PSMCT16S) p = expand16(p, 0, false);
-            out[y * w + x] = p | 0xFF000000u;
+            if (narrow) p = expand16(p, 0, false);
+            o[x] = p | 0xFF000000u;
         }
+    }
     return true;
 }
 

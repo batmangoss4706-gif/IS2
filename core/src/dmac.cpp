@@ -455,7 +455,7 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
                 if (wl > cl && wl) reads = (cnt / wl) * cl + std::min(cnt % wl, cl);
                 v.need = (reads * bitsPer + 31) / 32;
                 v.buf.clear();
-                if (v.need == 0) vifUnpack(n);
+                if (v.need == 0) vifUnpack(n, nullptr, 0);
                 continue;
             }
             switch (cmd) {
@@ -489,6 +489,16 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
         // Data for the current command.
         const uint32_t cmd = (v.code >> 24) & 0x7F;
         if (cmd == 0x50 || cmd == 0x51) {                          // DIRECT: whole qwords straight to the GIF
+            const size_t whole = v.buf.empty() ? std::min<size_t>(v.need, count - i) / 4 : 0;
+            if (whole) {
+                if (reinterpret_cast<uintptr_t>(w + i) & 7) {      // the GIF reads 64-bit words
+                    vifAlign_.resize(whole * 2);
+                    std::memcpy(vifAlign_.data(), w + i, whole * 16);
+                    gifPath(vifAlign_.data(), whole, 2);
+                } else gifPath(reinterpret_cast<const uint64_t*>(w + i), whole, 2);
+                i += whole * 4; v.need -= static_cast<uint32_t>(whole * 4);
+                continue;
+            }
             v.buf.push_back(w[i++]);
             --v.need;
             if (v.buf.size() == 4 || v.need == 0) {
@@ -498,6 +508,12 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
             continue;
         }
         const size_t take = std::min<size_t>(v.need, count - i);
+        if (cmd >= 0x60 && take == v.need && v.buf.empty() && !(n == 1 && gs_.tracing)) {   // all here: unpack in place
+            v.need = 0;
+            vifUnpack(n, w + i, take);
+            i += take;
+            continue;
+        }
         v.buf.insert(v.buf.end(), w + i, w + i + take);
         i += take;
         v.need -= static_cast<uint32_t>(take);
@@ -521,7 +537,7 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
                     vifTrace_.push_back(0xDA7A0000u | static_cast<uint32_t>(std::min<size_t>(v.buf.size(), 24)));
                     for (size_t k = 0; k < v.buf.size() && k < 24; ++k) vifTrace_.push_back(v.buf[k]);
                 }
-                vifUnpack(n);
+                vifUnpack(n, v.buf.data(), v.buf.size());
             }
             break;
         }
@@ -529,7 +545,32 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
     }
 }
 
-void System::vifUnpack(int n) {
+namespace {
+// The usual UNPACK (no mask, no row addition, data for every write): N elements of type T
+// into each qword; N = 1 fills all four fields, 2 and 3 leave the rest alone.
+template <typename T, int N> void unpackPlain(uint8_t* mem, uint32_t memQw, uint32_t addr, uint32_t cnt, uint32_t cl, uint32_t wl, const uint8_t* src) {
+    uint32_t qw = addr, pos = 0;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        T e[N]; std::memcpy(e, src, sizeof e); src += sizeof e;
+        uint32_t o[4];
+        for (int k = 0; k < N; ++k) o[k] = static_cast<uint32_t>(static_cast<int32_t>(e[k]));   // sign-extends signed types
+        if (N == 1) o[1] = o[2] = o[3] = o[0];
+        std::memcpy(mem + (qw & (memQw - 1)) * 16, o, N == 1 ? 16 : N * 4);
+        ++qw;
+        if (++pos == wl) { pos = 0; qw += cl - wl; }           // skipping writes
+    }
+}
+template <typename T> void unpackPlainN(uint32_t vn, uint8_t* mem, uint32_t memQw, uint32_t addr, uint32_t cnt, uint32_t cl, uint32_t wl, const uint8_t* src) {
+    switch (vn) {
+    case 0: unpackPlain<T, 1>(mem, memQw, addr, cnt, cl, wl, src); break;
+    case 1: unpackPlain<T, 2>(mem, memQw, addr, cnt, cl, wl, src); break;
+    case 2: unpackPlain<T, 3>(mem, memQw, addr, cnt, cl, wl, src); break;
+    default: unpackPlain<T, 4>(mem, memQw, addr, cnt, cl, wl, src); break;
+    }
+}
+}
+
+void System::vifUnpack(int n, const uint32_t* src, size_t srcWords) {
     Vif& v = vif_[n];
     const uint32_t code = v.code, cmd = (code >> 24) & 0x7F;
     const uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3;
@@ -542,12 +583,23 @@ void System::vifUnpack(int n) {
     uint8_t* mem = vuMem(n, false);
     const uint32_t cl = (v.cycle & 0xFF), wl = ((v.cycle >> 8) & 0xFF);
     const uint32_t elemBits = 32u >> vl;
+    if (!masked && v.mode == 0 && vl != 3 && !(wl > cl)) {
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
+        const uint32_t c = wl ? cl : 1, l = wl ? wl : 1;       // no cycle set: one after the other
+        if (static_cast<size_t>(cnt) * (vn + 1) * elemBits <= srcWords * 32) {
+            if (vl == 0) unpackPlainN<uint32_t>(vn, mem, memQw, addr, cnt, c, l, b);
+            else if (vl == 1) { if (usn) unpackPlainN<uint16_t>(vn, mem, memQw, addr, cnt, c, l, b); else unpackPlainN<int16_t>(vn, mem, memQw, addr, cnt, c, l, b); }
+            else { if (usn) unpackPlainN<uint8_t>(vn, mem, memQw, addr, cnt, c, l, b); else unpackPlainN<int8_t>(vn, mem, memQw, addr, cnt, c, l, b); }
+            ++dmaStats_.unpacks[n];
+            return;
+        }
+    }
     size_t bitPos = 0;
     auto readBits = [&](uint32_t nb) -> uint32_t {
         const size_t word = bitPos / 32, sh = bitPos % 32;
         bitPos += nb;
-        uint64_t x = word < v.buf.size() ? v.buf[word] : 0;
-        if (word + 1 < v.buf.size()) x |= static_cast<uint64_t>(v.buf[word + 1]) << 32;
+        uint64_t x = word < srcWords ? src[word] : 0;
+        if (word + 1 < srcWords) x |= static_cast<uint64_t>(src[word + 1]) << 32;
         uint32_t val = static_cast<uint32_t>((x >> sh) & ((nb == 32) ? 0xFFFFFFFFull : ((1ull << nb) - 1)));
         if (!usn && nb < 32 && (val >> (nb - 1)) & 1) val |= ~((1u << nb) - 1);
         return val;

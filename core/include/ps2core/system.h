@@ -291,7 +291,8 @@ private:
     void gifPath(const uint64_t* q, size_t count, int path);
     uint8_t* vuMem(int unit, bool code);
     void vifData(int n, const uint32_t* words, size_t count);
-    void vifUnpack(int n);
+    void vifUnpack(int n, const uint32_t* src, size_t srcWords);
+    std::vector<uint64_t> vifAlign_;
     void vifMicroprogram(int n, uint32_t startAddr);
     void resetDma();
     int mfifoChannel() const;
