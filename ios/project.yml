@@ -33,6 +33,7 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         GCSupportsControllerUserInteraction: true
         UIRequiresFullScreen: true
+        UIDesignRequiresCompatibility: true      # same look whichever Xcode builds it
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
