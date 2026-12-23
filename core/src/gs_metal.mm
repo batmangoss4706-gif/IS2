@@ -186,7 +186,7 @@ private:
         return [dev newRenderPipelineStateWithDescriptor:d error:err];
     }
     void initRaster() {
-        if (![dev_ supportsFamily:MTLGPUFamilyApple4]) { rasterWhy_ = "not an Apple GPU"; return; }   // reads tile memory
+        if (![dev_ supportsFamily:MTLGPUFamilyApple4]) { rasterWhy_ = "not an Apple GPU"; NSLog(@"3D hardware drawing off: %s", rasterWhy_.c_str()); return; }   // reads tile memory
         NSError* err = nil;
         // Pixels in and out of tile memory: one version for 32/24-bit buffers, one for all.
         bool ok = true;
@@ -198,7 +198,10 @@ private:
         }
         if (ok) allRaster_ = rasterPipe(dev_, lib_, @"primVertex", @"drawPixel", kGsAllFeatures & ~kGsSwitches, &err);
         rasterOk_ = allRaster_ != nil;
-        if (!rasterOk_) rasterWhy_ = err ? err.localizedDescription.UTF8String : "no pipeline";
+        if (!rasterOk_) {
+            rasterWhy_ = err ? err.localizedDescription.UTF8String : "no pipeline";
+            NSLog(@"3D hardware drawing off: %s", rasterWhy_.c_str());
+        }
         raster_ = rasterOk_;
     }
     // As pipeFor: slimmed-down versions, made in the background one at a time.

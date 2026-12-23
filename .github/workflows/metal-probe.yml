@@ -17,5 +17,10 @@ jobs:
             -framework Metal -framework Foundation -o gpu_scene_test
       - name: Synthetic scenes drawn on the GPU match the CPU renderer
         run: |
-          PS2_WORKERS=0 ./gpu_scene_test 400 1
-          PS2_WORKERS=3 ./gpu_scene_test 400 2
+          bad=0
+          for m in 0 1; do
+            echo "== 3D hardware $m"
+            PS2_GPU_RASTER=$m PS2_WORKERS=0 ./gpu_scene_test 400 1 || bad=1
+            PS2_GPU_RASTER=$m PS2_WORKERS=3 ./gpu_scene_test 400 2 || bad=1
+          done
+          exit $bad

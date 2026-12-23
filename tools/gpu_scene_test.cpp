@@ -89,6 +89,7 @@ Scene makeScene() {
 } // namespace
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     const int scenes = argc > 1 ? std::atoi(argv[1]) : 200;
     rng.seed(argc > 2 ? std::atoi(argv[2]) : 1);
     ps2::GS cpu, gpu;
@@ -110,5 +111,7 @@ int main(int argc, char** argv) {
     }
     std::printf("%d of %d scenes differ; GPU runs %llu, CPU fallbacks %llu (%s)\n", failed, scenes,
                 (unsigned long long)gpu.gpuRuns, (unsigned long long)gpu.cpuRuns, why.empty() ? "GPU" : why.c_str());
+    std::printf("3D hardware: %s, %llu runs in %llu passes; GPU busy %.3f s\n", gpu.gpuRasterOn() ? "on" : "off",
+                (unsigned long long)gpu.gpuRasterRuns(), (unsigned long long)gpu.gpuRasterPasses(), gpu.gpuBusySeconds());
     return failed ? 1 : 0;
 }
