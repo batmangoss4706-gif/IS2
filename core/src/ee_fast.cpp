@@ -41,15 +41,19 @@ struct EeFast {
 #else
     using Fn = const Op* (*)(const Op*, EE*, uint8_t*, uint8_t*, uint64_t&);
 #endif
-    // d/s/t: byte offsets from the EE object (registers). x: instructions of the block up
-    // to and including this one (0 in a delay slot). For block ends: where to go next.
+    // A record: 16 bytes, so that four instructions share a cache line (a race goes through
+    // tens of thousands of them per frame). fn: the handler, as a distance from handler().
+    // d/s/t: byte offsets from the EE object (registers). x: instructions of the block up to
+    // and including this one (0 in a delay slot). Ends of blocks: where to go next, with the
+    // way to the next block's records once it is known (in records; 0: not yet).
     struct Op {
-        Fn fn;
+        int32_t fn;
         union {
-            struct { uint16_t d, s, t, x; int32_t imm; uint32_t pc; };
-            struct { const Op* a; const Op* b; };
+            struct { uint16_t d, s, t, x; int32_t imm; };
+            struct { uint32_t pc; int32_t link; uint32_t n; } go;
         };
     };
+    struct Ways { uint32_t takenPc, notPc; int32_t taken, notTaken; };      // the record after a branch
     struct Loop {                                              // a block that branches back to its own start
         uint32_t pc = 0, len = 0;
         uint8_t br = 0, rs = 0, rt = 0;
@@ -64,17 +68,28 @@ struct EeFast {
         u128 gpr[32], hi, lo; float fpr[32];
     };
     struct Block {
-        uint32_t pc = 0;
-        std::vector<Op> ops;
+        uint32_t pc = 0, count = 0;
+        Op* ops = nullptr;
         std::unique_ptr<Loop> loop;
+        bool dropped = false;
     };
+    // Records live in chunks, block after block. pcs: each record's address (for slow paths).
+    static constexpr uint32_t kChunk = 32768;
+    struct Chunk {
+        std::unique_ptr<Op[]> ops{new Op[kChunk]};
+        std::unique_ptr<uint32_t[]> pcs{new uint32_t[kChunk]};
+        std::vector<Block*> blocks;                            // in the order of their records
+        uint32_t used = 0;
+    };
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    Block* blockOf(const Op* op, uint32_t* pc);
     static constexpr uint32_t kCache = 4096;
+    static uint32_t cacheIndex(uint32_t pc) { return ((pc >> 2) ^ (pc >> 14)) & (kCache - 1); }
     struct CacheEntry { uint32_t pc = ~0u; const Op* op = nullptr; } cache[kCache];
     std::vector<Block*>* table[3][Bus::kCodePages] = {};   // [segment][RAM page] -> 1024 entries
     std::vector<Block*> pageBlocks[Bus::kCodePages];
     std::vector<std::unique_ptr<Block>> all;                   // dropped ones too: links may still point at them
     size_t dropped = 0;
-    std::unordered_map<const Op*, uint32_t> droppedAt;         // where dropped blocks started
     Op exitOp{};
 
     EeFast();
@@ -90,6 +105,7 @@ struct EeFast {
     void invalidate(EE& e, uint32_t page);
     void clear(EE& e);
 };
+static_assert(sizeof(EeFast::Op) == 16 && sizeof(EeFast::Ways) == 16, "EE records are 16 bytes");
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -102,6 +118,7 @@ struct EeFastAccess {
     static int64_t& left(EE* e) { return e->left_; }
     static uint32_t& jump(EE* e) { return e->fJump_; }
     static EeFast& fast(EE* e) { return *e->fast_; }
+    static uint8_t* pages(EE* e) { return e->bus.codePage; }
     static bool stopped(EE* e) { return e->stop_ != StopReason::None; }
     static void generic(EE* e, uint32_t op, uint32_t pc) { e->curPc_ = pc; e->pc = pc + 4; e->nextPc = pc + 8; e->execGeneric(op); endSoon(e); }
     // Something asked the CPU to stop: the block running is the last one, wherever in it
@@ -261,6 +278,7 @@ template <bool Slow, class T> EE_INLINE bool load(EE* e, uint8_t* ram, uint32_t 
 template <bool Slow, class T> EE_INLINE bool store(EE* e, uint8_t* ram, uint8_t* pages, uint32_t a, T v) {
     const uint32_t off = a & (Bus::kRamSize - 1);
     if (__builtin_expect(inRam(a, sizeof(T)) && !(pages[off >> 12] | pages[(off + sizeof(T) - 1) >> 12]), 1)) { std::memcpy(ram + off, &v, sizeof v); return true; }
+    if ((a & 0xFFFFC000u) == 0x70000000u && (a & 0x3FFF) <= 0x4000 - sizeof(T)) { std::memcpy(e->bus.scratch.data() + (a & 0x3FFF), &v, sizeof v); return true; }
     if constexpr (Slow) { slowWrite<T>(e, a, v); return true; }
     return false;
 }
@@ -290,6 +308,7 @@ template <class T> struct Store { MEMORY { return store<Slow>(e, ram, pages, add
 struct Sq { MEMORY {      // also SQC2
     const uint32_t a = addrOf(op, e) & ~15u, off = a & (Bus::kRamSize - 1);
     if (__builtin_expect(inRam(a, 16) && !pages[off >> 12], 1)) { const Quad q = rd<Quad>(e, op->t); std::memcpy(ram + off, &q, 16); return true; }
+    if ((a & 0xFFFFC000u) == 0x70000000u) { const Quad q = rd<Quad>(e, op->t); std::memcpy(e->bus.scratch.data() + (a & 0x3FFF), &q, 16); return true; }
     if constexpr (Slow) { store<true>(e, ram, pages, a, T64); store<true>(e, ram, pages, a + 8, rd<uint64_t>(e, op->t + 8u)); return true; }
     return false; } };
 struct Sdl { MEMORY { const uint32_t a = addrOf(op, e), s = a & 7; uint64_t m; if (!load<Slow>(e, ram, a & ~7u, m)) return false;
@@ -373,7 +392,7 @@ struct Por { BODY { wr<U4>(e, op->d, rd<U4>(e, op->s) | rd<U4>(e, op->t)); } };
 struct Pnor { BODY { wr<U4>(e, op->d, ~(rd<U4>(e, op->s) | rd<U4>(e, op->t))); } };
 struct Pextlw { BODY { const U4 s = rd<U4>(e, op->s), t = rd<U4>(e, op->t); wr<U4>(e, op->d, U4{t[0], s[0], t[1], s[1]}); } };
 struct Pextuw { BODY { const U4 s = rd<U4>(e, op->s), t = rd<U4>(e, op->t); wr<U4>(e, op->d, U4{t[2], s[2], t[3], s[3]}); } };
-struct Generic { BODY { X::generic(e, static_cast<uint32_t>(op->imm), op->pc); } };
+struct Generic { BODY { X::generic(e, static_cast<uint32_t>(op->imm), op[1].go.pc); } };     // two records
 struct SaveJump { BODY { X::jump(e) = S32; } };
 
 enum Cond { kEq, kNe, kLez, kGtz, kLtz, kGez, kFalse1, kTrue1 };
@@ -389,9 +408,12 @@ template <int C> EE_INLINE bool test([[maybe_unused]] EE* e, [[maybe_unused]] co
 template <int C> struct Test { BODY { cond = test<C>(e, op); } };
 
 // ---- dispatch ----
+void anchor() {}
+EE_INLINE EeFast::Fn handler(const Op* op) { return reinterpret_cast<EeFast::Fn>(reinterpret_cast<intptr_t>(&anchor) + op->fn); }
+int32_t distance(EeFast::Fn f) { return static_cast<int32_t>(reinterpret_cast<intptr_t>(f) - reinterpret_cast<intptr_t>(&anchor)); }
 #if EE_THREADED
 #define HANDLER(name) void name([[maybe_unused]] const Op* op, [[maybe_unused]] EE* e, [[maybe_unused]] uint8_t* ram, [[maybe_unused]] uint8_t* pages, [[maybe_unused]] uint64_t cond)
-#define GO(next) { const Op* go_ = (next); EE_TAIL return go_->fn(go_, e, ram, pages, cond); }
+#define GO(next) { const Op* go_ = (next); EE_TAIL return handler(go_)(go_, e, ram, pages, cond); }
 #define GIVE_TO(handler, at) { EE_TAIL return handler((at), e, ram, pages, cond); }
 #define STOP return
 #else
@@ -400,14 +422,22 @@ template <int C> struct Test { BODY { cond = test<C>(e, op); } };
 #define GIVE_TO(handler, at) { return handler((at), e, ram, pages, cond); }
 #define STOP return nullptr
 #endif
-// Did the instruction at op stop the CPU or drop the block it is in?
-EE_INLINE bool mustLeave(const Op* op, EE* e, const uint8_t* pages) { return op->x && (X::stopped(e) || !pages[(op->pc & (Bus::kRamSize - 1)) >> 12]); }
 // The complete form of an instruction. A store may have hit this very code or stopped the
 // CPU; the block is left right after it then.
+template <class A> constexpr int kRecords = std::is_same<A, Generic>::value ? 2 : 1;
+__attribute__((noinline)) bool leaveAfter(const Op* op, EE* e) {
+    if (!op->x) return false;                                  // a delay slot: the end of the block follows
+    uint32_t pc;
+    const EeFast::Block* b = X::fast(e).blockOf(op, &pc);
+    if (!X::stopped(e) && !b->dropped) return false;
+    X::left(e) -= op->x; e->pc = pc + 4; e->nextPc = pc + 8;
+    return true;
+}
 template <class A> __attribute__((noinline)) HANDLER(hFull) {
+    const size_t before = X::fast(e).dropped;
     A::run(op, e, ram, pages, cond);
-    if (__builtin_expect(mustLeave(op, e, pages), 0)) { X::left(e) -= op->x; e->pc = op->pc + 4; e->nextPc = op->pc + 8; STOP; }
-    GO(op + 1)
+    if (__builtin_expect(X::stopped(e) || X::fast(e).dropped != before, 0) && leaveAfter(op, e)) { STOP; }
+    GO(op + kRecords<A>)
 }
 template <class A> HANDLER(h1) {
     if constexpr (IsMemory<A>::value) { if (__builtin_expect(!A::fast(op, e, ram, pages), 0)) GIVE_TO(hFull<A>, op) }
@@ -433,43 +463,42 @@ __attribute__((noinline)) const Op* dispatch(EE* e) {
         X::step(e);                                            // a pending delay slot, or code outside RAM
     }
 }
-// Ends. op[0]: links; op[1]: {pc: target, imm: instructions if taken, raw fall-through}.
+// Ends.
 #define LEAVE_TO(to) { e->pc = (to); e->nextPc = e->pc + 4; STOP; }
-__attribute__((noinline)) const Op* linkTo(EE* e, const Op** slot, uint32_t pc) {
+__attribute__((noinline)) const Op* linkTo(EE* e, const Op* from, int32_t* link, uint32_t pc) {
     e->pc = pc; e->nextPc = pc + 4;
     const Op* t = X::fast(e).find(*e, pc);
     if (!t) return dispatch(e);
-    *slot = t;
+    *link = static_cast<int32_t>((reinterpret_cast<intptr_t>(t) - reinterpret_cast<intptr_t>(from)) / static_cast<intptr_t>(sizeof(Op)));
     return t;
 }
-__attribute__((noinline)) HANDLER(hLinkGoto) { GO(linkTo(e, &const_cast<Op*>(op)->a, op[1].pc)) }
+__attribute__((noinline)) HANDLER(hLinkGoto) { GO(linkTo(e, op, &const_cast<Op*>(op)->go.link, op->go.pc)) }
 HANDLER(hGoto) {
-    if (__builtin_expect((X::left(e) -= op[1].imm) <= 0, 0)) LEAVE_TO(op[1].pc)
-    const Op* t = op->a;
-    if (__builtin_expect(!t, 0)) GIVE_TO(hLinkGoto, op)
-    GO(t)
+    if (__builtin_expect((X::left(e) -= op->go.n) <= 0, 0)) LEAVE_TO(op->go.pc)
+    if (__builtin_expect(!op->go.link, 0)) GIVE_TO(hLinkGoto, op)
+    GO(op + op->go.link)
 }
-// op[1].pc: taken target, op[2].pc: fall-through; imm: instruction counts; op[3]: links.
-__attribute__((noinline)) HANDLER(hLinkTaken) { GO(linkTo(e, &const_cast<Op*>(op)[3].a, op[1].pc)) }
-__attribute__((noinline)) HANDLER(hLinkNot) { GO(linkTo(e, &const_cast<Op*>(op)[3].b, op[2].pc)) }
+// d: instructions of the block; the next record holds both ways on.
+EE_INLINE const EeFast::Ways* ways(const Op* op) { return reinterpret_cast<const EeFast::Ways*>(op + 1); }
+__attribute__((noinline)) HANDLER(hLinkTaken) { auto* w = const_cast<EeFast::Ways*>(ways(op)); GO(linkTo(e, op, &w->taken, w->takenPc)) }
+__attribute__((noinline)) HANDLER(hLinkNot) { auto* w = const_cast<EeFast::Ways*>(ways(op)); GO(linkTo(e, op, &w->notTaken, w->notPc)) }
 #define COND_END(c) \
+    const EeFast::Ways* w = ways(op); \
     if (c) { \
-        if (__builtin_expect((X::left(e) -= op[1].imm) <= 0, 0)) LEAVE_TO(op[1].pc) \
-        const Op* t = op[3].a; \
-        if (__builtin_expect(!t, 0)) GIVE_TO(hLinkTaken, op) \
-        GO(t) \
+        if (__builtin_expect((X::left(e) -= op->d) <= 0, 0)) LEAVE_TO(w->takenPc) \
+        if (__builtin_expect(!w->taken, 0)) GIVE_TO(hLinkTaken, op) \
+        GO(op + w->taken) \
     } \
-    if (__builtin_expect((X::left(e) -= op[2].imm) <= 0, 0)) LEAVE_TO(op[2].pc) \
-    const Op* t = op[3].b; \
-    if (__builtin_expect(!t, 0)) GIVE_TO(hLinkNot, op) \
-    GO(t)
+    if (__builtin_expect((X::left(e) -= op->d) <= 0, 0)) LEAVE_TO(w->notPc) \
+    if (__builtin_expect(!w->notTaken, 0)) GIVE_TO(hLinkNot, op) \
+    GO(op + w->notTaken)
 HANDLER(hCond) { COND_END(cond) }
 template <int C> HANDLER(hBranch) { COND_END(test<C>(e, op)) }
 // Likely branch not taken: the delay slot is skipped (imm: records to skip).
 template <int C> HANDLER(hLikely) { if (test<C>(e, op)) GO(op + 1) GO(op + op->imm) }
 __attribute__((noinline)) HANDLER(hFind) { GO(dispatch(e)) }
 #define JUMP_TO(to) { \
-    const EeFast::CacheEntry& c = X::fast(e).cache[((to) >> 2) & (EeFast::kCache - 1)]; \
+    const EeFast::CacheEntry& c = X::fast(e).cache[EeFast::cacheIndex(to)]; \
     if (__builtin_expect(c.pc == (to), 1)) GO(c.op) \
     e->pc = (to); e->nextPc = (to) + 4; \
     GIVE_TO(hFind, op) }
@@ -478,6 +507,20 @@ HANDLER(hJumpReg) {
     if (__builtin_expect((X::left(e) -= op->imm) <= 0, 0)) LEAVE_TO(to)
     JUMP_TO(to)
 }
+// A return to where this very block made the call: carry on. (imm: that address)
+HANDLER(hReturn) {
+    const uint32_t to = S32;
+    if (__builtin_expect(to == static_cast<uint32_t>(op->imm), 1)) GO(op + 1)
+    if ((X::left(e) -= op->x) <= 0) LEAVE_TO(to)
+    JUMP_TO(to)
+}
+#ifdef EE_EXACT_SLICES
+// For comparisons with blocks that end at every jump: the budget is looked at here too.
+HANDLER(hSeam) {
+    if ((X::left(e) -= op->go.n) <= 0) LEAVE_TO(op->go.pc)
+    GO(op + 1)
+}
+#endif
 HANDLER(hJumpSaved) {
     const uint32_t to = X::jump(e);
     if (__builtin_expect((X::left(e) -= op->imm) <= 0, 0)) LEAVE_TO(to)
@@ -485,17 +528,18 @@ HANDLER(hJumpSaved) {
 }
 // One instruction through the interpreter, then on from wherever that leads.
 HANDLER(hStep) {
-    e->pc = op->pc; e->nextPc = op->pc + 4;
+    e->pc = op->go.pc; e->nextPc = op->go.pc + 4;
     X::step(e);
     GO(dispatch(e))
 }
 // The first record of a block that was dropped: go to its new translation.
 HANDLER(hDropped) {
-    e->pc = X::fast(e).droppedAt.find(op)->second; e->nextPc = e->pc + 4;
+    uint32_t pc;
+    e->pc = X::fast(e).blockOf(op, &pc)->pc; e->nextPc = e->pc + 4;
     GO(dispatch(e))
 }
 void loopEntry(EE* e, EeFast::Loop& l);
-HANDLER(hLoop) { loopEntry(e, *const_cast<EeFast::Loop*>(reinterpret_cast<const EeFast::Loop*>(op->a))); GO(op + 1) }
+HANDLER(hLoop) { uint32_t pc; loopEntry(e, *X::fast(e).blockOf(op, &pc)->loop); GO(op + 1) }
 
 // ---- loops ----
 inline uint32_t ctz32(uint32_t v) { return v ? static_cast<uint32_t>(__builtin_ctz(v)) : 32; }
@@ -612,6 +656,8 @@ uint16_t F(uint32_t r) { return static_cast<uint16_t>(X::fpr + r * 4); }
 uint16_t V(uint32_t r) { return static_cast<uint16_t>(X::vf + r * 16); }        // vf is VU0's first member
 inline int32_t simm(uint32_t op) { return static_cast<int16_t>(op & 0xFFFF); }
 
+// A record being made: the handler still as a pointer. data: not an instruction.
+struct Draft { Fn fn = nullptr; uint16_t d = 0, s = 0, t = 0, x = 0; int32_t imm = 0; uint32_t pc = 0; bool data = false; EeFast::Ways ways{}; bool isGo = false; };
 enum Class { kPlain, kStoreOp, kGeneric, kNone };               // kNone: no record needed
 
 // Does this read VU0's MAC/status flags (or start a microprogram, which could)?
@@ -623,9 +669,9 @@ bool readsVu0Flags(uint32_t w) {
 template <VOp K, bool Bc> Fn arithFn(uint32_t mask) { return mask == 15 ? h1<VArith<K, Bc, true>> : h1<VArith<K, Bc, false>>; }
 // COP2 instructions with a handler of their own. False: none; o.fn is then null if nothing
 // needs doing at all.
-bool cop2For(uint32_t w, Op& o, bool flags) {
+bool cop2For(uint32_t w, Draft& o, bool flags) {
     const uint32_t rs = (w >> 21) & 31, rt = (w >> 16) & 31, rdr = (w >> 11) & 31, fd = (w >> 6) & 31, f = w & 0x3F, bc = w & 3, m = rs & 15;
-    o.fn = hExit;                                              // anything but null
+    o.fn = reinterpret_cast<Fn>(&anchor);                      // anything but null
     auto set = [&](Fn fn, uint32_t d, uint32_t s, uint32_t t, uint32_t im) {
         o.fn = fn; o.d = static_cast<uint16_t>(d); o.s = static_cast<uint16_t>(s); o.t = static_cast<uint16_t>(t); o.imm = static_cast<int32_t>(im); return true; };
     if (rs < 16) {
@@ -677,7 +723,7 @@ bool cop2For(uint32_t w, Op& o, bool flags) {
 }
 
 // The record for a straight-line instruction. flags: VU0's MAC/status flags matter.
-Class recordFor(uint32_t w, Op& o, bool flags) {
+Class recordFor(uint32_t w, Draft& o, bool flags) {
     const uint32_t rs = (w >> 21) & 31, rt = (w >> 16) & 31, rdr = (w >> 11) & 31, sa = (w >> 6) & 31;
     const int32_t imm = simm(w);
     auto set = [&](Fn f, uint16_t d, uint16_t s, uint16_t t, int32_t im) { o.fn = f; o.d = d; o.s = s; o.t = t; o.imm = im; return kPlain; };
@@ -862,58 +908,82 @@ Fn likelyFn(int c) { static const Fn t[] = {hLikely<0>, hLikely<1>, hLikely<2>, 
 
 } // namespace
 
-EeFast::EeFast() { exitOp.fn = hExit; }
+EeFast::EeFast() { exitOp.fn = distance(hExit); }
 EeFast::~EeFast() { for (auto& s : table) for (auto* t : s) delete t; }
 
 const Op* EeFast::find(EE& e, uint32_t pc) {
-    CacheEntry& c = cache[(pc >> 2) & (kCache - 1)];
+    CacheEntry& c = cache[cacheIndex(pc)];
     if (c.pc == pc) return c.op;
     const int seg = segmentOf(pc);
     if (seg < 0 || (pc & 3)) return nullptr;
     const auto* t = table[seg][(pc & (Bus::kRamSize - 1)) >> Bus::kCodePageShift];
     Block* b = t ? (*t)[(pc & 0xFFF) >> 2] : nullptr;
     if (!b) b = compile(e, pc);
-    c.pc = pc; c.op = b->ops.data();
+    c.pc = pc; c.op = b->ops;
     return c.op;
 }
 
+// The block an op belongs to, and the address of its instruction.
+EeFast::Block* EeFast::blockOf(const Op* op, uint32_t* pc) {
+    for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
+        Chunk& c = **it;
+        if (op < c.ops.get() || op >= c.ops.get() + c.used) continue;
+        *pc = c.pcs[static_cast<size_t>(op - c.ops.get())];
+        const auto b = std::upper_bound(c.blocks.begin(), c.blocks.end(), op, [](const Op* o, const Block* x) { return o < x->ops; });
+        return *(b - 1);
+    }
+    return nullptr;                                            // can't happen
+}
+
+// Straight-line code from pc on. Jumps and calls whose target is known are followed, and a
+// return is taken to go back to the call made in the same block (hReturn checks), so that
+// small functions run in one piece.
 EeFast::Block* EeFast::compile(EE& e, uint32_t pc) {
-    const uint32_t page = (pc & (Bus::kRamSize - 1)) >> Bus::kCodePageShift;
+    constexpr uint32_t kMost = 128, kMostJoined = 72, kMostParts = 8;
     all.push_back(std::make_unique<Block>());
     Block* b = all.back().get();
     b->pc = pc;
-    std::vector<Op>& ops = b->ops;
+    std::vector<Draft> ops;
+    ops.reserve(48);
     auto readOp = [&](uint32_t a) { uint32_t v; std::memcpy(&v, e.bus.ram.data() + (a & (Bus::kRamSize - 1)), 4); return v; };
-    auto add = [&](Fn fn, uint16_t d, uint16_t s, uint16_t t, int32_t imm, uint32_t at_) { Op o{}; o.fn = fn; o.d = d; o.s = s; o.t = t; o.imm = imm; o.pc = at_; ops.push_back(o); };
-    auto data = [&](uint32_t to, uint32_t count) { add(hExit, 0, 0, 0, static_cast<int32_t>(count), to); };   // read by the record before
-    auto links = [&]() { Op o{}; o.fn = hExit; o.a = o.b = nullptr; ops.push_back(o); };
+    auto add = [&](Fn fn, uint16_t d, uint16_t s, uint16_t t, int32_t imm, uint32_t at_) { Draft o; o.fn = fn; o.d = d; o.s = s; o.t = t; o.imm = imm; o.pc = at_; ops.push_back(o); };
+    auto goTo = [&](Fn fn, uint32_t to, uint32_t count) { Draft o; o.fn = fn; o.pc = to; o.imm = static_cast<int32_t>(count); o.isGo = true; ops.push_back(o); };
     std::vector<uint32_t> words;                               // straight-line instructions, then the delay slot
     bool pure = true;
-    auto put = [&](uint32_t w, uint32_t at_, uint32_t x) {
-        Op o{}; o.pc = at_; o.x = static_cast<uint16_t>(x);
+    // leaveAt: where to go on if the block has to be left right after this instruction.
+    auto put = [&](uint32_t w, uint32_t at_, uint32_t x, uint32_t leaveAt) {
+        Draft o;
         const Class c = recordFor(w, o, e.vu0FlagsRead);
-        o.pc = at_; o.x = static_cast<uint16_t>(x);
+        o.pc = leaveAt - 4; o.x = static_cast<uint16_t>(x);
         if (c == kNone) return;
         if (c != kPlain || (w >> 26) == 0x11 || (w >> 26) == 0x12) pure = false;
         ops.push_back(o);
+        if (c == kGeneric) { goTo(reinterpret_cast<Fn>(&anchor), at_, 0); ops.back().data = true; }
     };
-    uint32_t at_ = pc, n = 0;
-    const uint32_t pageEnd = (pc & ~0xFFFu) + 0x1000;
-    if (!e.vu0FlagsRead)
-        for (uint32_t a = pc, k = 0; a < pageEnd && k <= 128; a += 4, ++k) {
+    auto checkFlags = [&](uint32_t from) {
+        if (e.vu0FlagsRead) return;
+        for (uint32_t a = from, end = (from & ~0xFFFu) + 0x1000, k = 0; a < end && k <= kMost; a += 4, ++k) {
             const uint32_t v = readOp(a);
             if (readsVu0Flags(v)) { e.vu0FlagsRead = true; dropped = 1u << 30; break; }   // translate everything anew, with flags
             if (!straightLine(v)) break;
         }
-    enum { End, Branch, Step } kind = End;
-    uint32_t w = 0;
-    while (at_ < pageEnd && n < 128) {
-        w = readOp(at_);
-        if (!straightLine(w)) { kind = Branch; break; }
-        put(w, at_, n + 1); words.push_back(w);
-        ++n; at_ += 4;
-    }
-    if (kind == Branch) {
+    };
+    uint32_t parts[kMostParts] = {pc}, partCount = 1;
+    uint32_t calls[kMostParts], callCount = 0;                 // where the calls made so far return to
+    uint32_t at_ = pc, n = 0, w = 0;
+    uint32_t base = 0;                                         // instructions already taken off the budget (comparisons only)
+    enum { End, Branch, Step, Done } kind = End;
+    checkFlags(pc);
+    for (;;) {
+        kind = End;
+        const uint32_t pageEnd = (at_ & ~0xFFFu) + 0x1000;
+        while (at_ < pageEnd && n < kMost) {
+            w = readOp(at_);
+            if (!straightLine(w)) { kind = Branch; break; }
+            put(w, at_, n + 1 - base, at_ + 4); words.push_back(w);
+            ++n; at_ += 4;
+        }
+        if (kind != Branch) break;
         // A branch/jump this engine handles, with a straight-line delay slot in the same page?
         const uint32_t prim = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31, rdr = (w >> 11) & 31;
         bool ok = at_ + 4 < pageEnd && straightLine(readOp(at_ + 4));
@@ -940,93 +1010,132 @@ EeFast::Block* EeFast::compile(EE& e, uint32_t pc) {
             break;
         default: ok = false; break;
         }
+        if (!ok) { kind = n ? End : Step; break; }
         if (prim >= 0x14 && prim <= 0x17) likely = true;
         if (cond >= 0) target = btarget;
-        if (!ok) kind = n ? End : Step;
-        else {
-            const uint32_t slot = readOp(at_ + 4), slotW = writes(slot), done = n + 2;
-            const uint32_t next = at_ + 8;
-            const uint16_t so = G(rs), to = G(rt);
-            words.push_back(slot);
-            auto linkOp = [&]() { if (link) add(h1<Li>, G(linkReg), 0, 0, static_cast<int32_t>(at_ + 8), at_); };
-            // (a link address is a sign-extended 32-bit value, as Li makes it)
-            if (jumpReg) {
-                const bool hazard = (link && linkReg == rs) || (slotW && slotW == rs);
-                if (hazard) add(h1<SaveJump>, 0, so, 0, 0, at_);
-                linkOp();
-                put(slot, at_ + 4, 0);
-                add(hazard ? static_cast<Fn>(hJumpSaved) : static_cast<Fn>(hJumpReg), 0, so, 0, static_cast<int32_t>(done), at_);
-            } else if (cond < 0) {
-                linkOp();
-                put(slot, at_ + 4, 0);
-                add(hGoto, 0, 0, 0, 0, 0); ops.back().a = ops.back().b = nullptr;
-                data(target, done);
-            } else if (likely) {
-                const bool early = link && rs == 31;            // the test needs the old register
-                if (link && !early) linkOp();
-                add(likelyFn(cond), 0, so, to, 0, at_);
-                const size_t test = ops.size() - 1;
-                if (early) linkOp();
-                put(slot, at_ + 4, 0);
-                add(hGoto, 0, 0, 0, 0, 0); ops.back().a = ops.back().b = nullptr;
-                data(target, done);
-                ops[test].imm = static_cast<int32_t>(ops.size() - test);
-                if (early) linkOp();
-                add(hGoto, 0, 0, 0, 0, 0); ops.back().a = ops.back().b = nullptr;
-                data(next, done - 1);
-            } else {
-                const bool two = cond == kEq || cond == kNe, fp = cond >= kFalse1;
-                const bool hazard = fp ? changesFcr31(slot) : (link && rs == 31) || (slotW && (slotW == rs || (two && slotW == rt)));
-                if (hazard) add(condFn<Test>(cond), 0, so, to, 0, at_);
-                linkOp();
-                put(slot, at_ + 4, 0);
-                add(hazard ? static_cast<Fn>(hCond) : branchFn(cond), 0, so, to, 0, at_);
-                data(target, done); data(next, done);
-                links();
+        const bool toItself = cond >= 0 && target == pc && !link && partCount == 1;
+        if (cond == kEq && rs == rt && !toItself) { cond = -1; likely = false; }     // "b": always
+        const uint32_t slot = readOp(at_ + 4), slotW = writes(slot), done = n + 2, next = at_ + 8;
+        const uint16_t so = G(rs), to = G(rt);
+        auto linkOp = [&]() { if (link) add(h1<Li>, G(linkReg), 0, 0, static_cast<int32_t>(next), at_); };
+        // (a link address is a sign-extended 32-bit value, as Li makes it)
+        auto joins = [&](uint32_t t) {
+            if (done >= kMostJoined || partCount == kMostParts || (t & 3) || segmentOf(t) != segmentOf(pc)) return false;
+            for (uint32_t k = 0; k < partCount; ++k) if (parts[k] == t) return false;
+            return true;
+        };
+        const bool returns = jumpReg && !link && callCount && rs == 31 && slotW != 31 && joins(calls[callCount - 1]);
+        if (returns || (!jumpReg && cond < 0 && joins(target))) {
+            // Carry on there, in this block.
+            const uint32_t t = returns ? calls[--callCount] : target;
+            linkOp();
+            put(slot, at_ + 4, done - base, t);
+            if (returns) { add(hReturn, 0, so, 0, static_cast<int32_t>(t), at_); ops.back().x = static_cast<uint16_t>(done - base); }
+            else if (link) { if (callCount < kMostParts) calls[callCount++] = next; }
+#ifdef EE_EXACT_SLICES
+            goTo(hSeam, t, done - base);
+            base = done;
+#endif
+            n = done; at_ = t; parts[partCount++] = t;
+            checkFlags(t);
+            continue;
+        }
+        kind = Done;
+        words.push_back(slot);
+        if (jumpReg) {
+            const bool hazard = (link && linkReg == rs) || (slotW && slotW == rs);
+            if (hazard) add(h1<SaveJump>, 0, so, 0, 0, at_);
+            linkOp();
+            put(slot, at_ + 4, 0, next);
+            add(hazard ? static_cast<Fn>(hJumpSaved) : static_cast<Fn>(hJumpReg), 0, so, 0, static_cast<int32_t>(done - base), at_);
+        } else if (cond < 0) {
+            linkOp();
+            put(slot, at_ + 4, 0, next);
+            goTo(hGoto, target, done - base);
+        } else if (likely) {
+            const bool early = link && rs == 31;                // the test needs the old register
+            if (link && !early) linkOp();
+            add(likelyFn(cond), 0, so, to, 0, at_);
+            const size_t test = ops.size() - 1;
+            if (early) linkOp();
+            put(slot, at_ + 4, 0, next);
+            goTo(hGoto, target, done - base);
+            ops[test].imm = static_cast<int32_t>(ops.size() - test);
+            if (early) linkOp();
+            goTo(hGoto, next, done - 1 - base);
+        } else {
+            const bool two = cond == kEq || cond == kNe, fp = cond >= kFalse1;
+            const bool hazard = fp ? changesFcr31(slot) : (link && rs == 31) || (slotW && (slotW == rs || (two && slotW == rt)));
+            if (hazard) add(condFn<Test>(cond), 0, so, to, 0, at_);
+            linkOp();
+            put(slot, at_ + 4, 0, next);
+            add(hazard ? static_cast<Fn>(hCond) : branchFn(cond), static_cast<uint16_t>(done - base), so, to, 0, at_);
+            Draft o; o.fn = reinterpret_cast<Fn>(&anchor); o.data = true; o.ways = {target, next, 0, 0};
+            ops.push_back(o);
+        }
+        // A loop on itself?
+        if (toItself) {
+            auto l = std::make_unique<Loop>();
+            l->pc = pc; l->len = done; l->br = static_cast<uint8_t>(cond); l->rs = static_cast<uint8_t>(rs); l->rt = static_cast<uint8_t>(rt);
+            bool lin = true;
+            for (size_t k = 0; k < words.size(); ++k) {
+                const uint32_t o = words[k], a = (o >> 21) & 31, t = (o >> 16) & 31;
+                const bool post = k == words.size() - 1;
+                if (o == 0) continue;
+                if ((o >> 26) != 0x09 || a != t || !t) { lin = false; break; }
+                bool found = false;
+                for (auto& c : l->counters) if (c.reg == t) { (post ? c.post : c.pre) += simm(o); found = true; }
+                if (!found) l->counters.push_back({static_cast<uint8_t>(t), post ? 0 : simm(o), post ? simm(o) : 0});
             }
-            // A loop on itself?
-            if (cond >= 0 && target == pc && !link) {
-                auto l = std::make_unique<Loop>();
-                l->pc = pc; l->len = done; l->br = static_cast<uint8_t>(cond); l->rs = static_cast<uint8_t>(rs); l->rt = static_cast<uint8_t>(rt);
-                bool lin = true;
-                for (size_t k = 0; k < words.size(); ++k) {
-                    const uint32_t o = words[k], a = (o >> 21) & 31, t = (o >> 16) & 31;
-                    const bool post = k == words.size() - 1;
-                    if (o == 0) continue;
-                    if ((o >> 26) != 0x09 || a != t || !t) { lin = false; break; }
-                    bool found = false;
-                    for (auto& c : l->counters) if (c.reg == t) { (post ? c.post : c.pre) += simm(o); found = true; }
-                    if (!found) l->counters.push_back({static_cast<uint8_t>(t), post ? 0 : simm(o), post ? simm(o) : 0});
-                }
-                if (lin && !l->counters.empty() && cond < kFalse1) {
-                    bool x = false, y = false;
-                    for (auto& c : l->counters) { x |= c.reg == rs; y |= c.reg == rt; }
-                    l->linear = x && rs != 0 && ((cond != kEq && cond != kNe) || !y);
-                }
-                l->pure = pure;
-                for (uint32_t o : words) if (const uint32_t size = loadSize(o)) l->loads.push_back({static_cast<uint8_t>((o >> 21) & 31), static_cast<uint8_t>(size), simm(o)});
-                if (l->linear || l->pure) {
-                    Op head{}; head.fn = hLoop; head.a = reinterpret_cast<const Op*>(l.get()); head.b = nullptr;
-                    ops.insert(ops.begin(), head);
-                    b->loop = std::move(l);
-                }
+            if (lin && !l->counters.empty() && cond < kFalse1) {
+                bool x = false, y = false;
+                for (auto& c : l->counters) { x |= c.reg == rs; y |= c.reg == rt; }
+                l->linear = x && rs != 0 && ((cond != kEq && cond != kNe) || !y);
+            }
+            l->pure = pure;
+            for (uint32_t o : words) if (const uint32_t size = loadSize(o)) l->loads.push_back({static_cast<uint8_t>((o >> 21) & 31), static_cast<uint8_t>(size), simm(o)});
+            if (l->linear || l->pure) {
+                Draft head; head.fn = hLoop;
+                ops.insert(ops.begin(), head);
+                b->loop = std::move(l);
             }
         }
+        break;
     }
-    if (kind == End) { add(hGoto, 0, 0, 0, 0, 0); ops.back().a = ops.back().b = nullptr; data(at_, n); }
-    if (kind == Step) { add(hStep, 0, 0, 0, 0, pc); ++e.blockStats.stepRuns; }
+    if (kind == End) goTo(hGoto, at_, n - base);
+    if (kind == Step) { goTo(hStep, pc, 0); ++e.blockStats.stepRuns; }
     const FuseMap& fm = fusions();
     for (size_t k = 0; k + 1 < ops.size(); ++k) {
+        if (ops[k].data || ops[k].isGo || ops[k + 1].data || ops[k + 1].isGo) continue;
         const auto it = fm.find({ops[k].fn, ops[k + 1].fn});
         if (it == fm.end()) continue;
         ops[k].fn = it->second; ++k;
     }
-    // Register it: lookup table + the page it was made from.
+    // Into the chunk.
+    if (chunks.empty() || chunks.back()->used + ops.size() > kChunk) chunks.push_back(std::make_unique<Chunk>());
+    Chunk& c = *chunks.back();
+    b->ops = c.ops.get() + c.used; b->count = static_cast<uint32_t>(ops.size());
+    for (size_t k = 0; k < ops.size(); ++k) {
+        const Draft& o = ops[k];
+        Op& to = b->ops[k];
+        c.pcs[c.used + k] = o.pc;
+        to.fn = distance(o.fn);
+        if (o.isGo) { to.go.pc = o.pc; to.go.link = 0; to.go.n = static_cast<uint32_t>(o.imm); }
+        else if (o.data) std::memcpy(static_cast<void*>(&to), &o.ways, sizeof to);
+        else { to.d = o.d; to.s = o.s; to.t = o.t; to.x = o.x; to.imm = o.imm; }
+    }
+    c.used += b->count;
+    c.blocks.push_back(b);
+    // Register it: lookup table + the pages it was made from.
+    const uint32_t page = (pc & (Bus::kRamSize - 1)) >> Bus::kCodePageShift;
     auto*& t = table[segmentOf(pc)][page];
     if (!t) t = new std::vector<Block*>(1024, nullptr);
     (*t)[(pc & 0xFFF) >> 2] = b;
-    pageBlocks[page].push_back(b);
-    e.bus.codePage[page] = 1;
+    for (uint32_t k = 0; k < partCount; ++k) {
+        const uint32_t pg = (parts[k] & (Bus::kRamSize - 1)) >> Bus::kCodePageShift;
+        if (pageBlocks[pg].empty() || pageBlocks[pg].back() != b) pageBlocks[pg].push_back(b);
+        e.bus.codePage[pg] = 1;
+    }
     ++e.blockStats.compiled;
     return b;
 }
@@ -1035,13 +1144,15 @@ void EeFast::invalidate(EE& e, uint32_t page) {
     std::vector<Block*> list;
     list.swap(pageBlocks[page]);
     for (Block* b : list) {
-        (*table[segmentOf(b->pc)][page])[(b->pc & 0xFFF) >> 2] = nullptr;
-        CacheEntry& c = cache[(b->pc >> 2) & (kCache - 1)];
+        if (b->dropped) continue;                              // through another of its pages
+        b->dropped = true;
+        Block*& entry = (*table[segmentOf(b->pc)][(b->pc & (Bus::kRamSize - 1)) >> Bus::kCodePageShift])[(b->pc & 0xFFF) >> 2];
+        if (entry == b) entry = nullptr;
+        CacheEntry& c = cache[cacheIndex(b->pc)];
         if (c.pc == b->pc) c = CacheEntry{};
         // Links lead here from now on: to the dispatcher, which translates the code anew.
         // (Only the handler is changed: this very record may be the store that is running.)
-        b->ops[0].fn = hDropped;
-        droppedAt[b->ops.data()] = b->pc;
+        b->ops[0].fn = distance(hDropped);
         ++dropped; ++e.blockStats.invalidated;
     }
 }
@@ -1053,7 +1164,7 @@ void EeFast::clear(EE& e) {
         for (auto& s : table) if (s[pg]) std::fill(s[pg]->begin(), s[pg]->end(), nullptr);
     }
     for (CacheEntry& c : cache) c = CacheEntry{};
-    all.clear(); droppedAt.clear(); dropped = 0;
+    all.clear(); chunks.clear(); dropped = 0;
 }
 
 // ---- the parts that belong to EE ----
@@ -1105,9 +1216,9 @@ void EE::runFast(int64_t instructions) {
     const Op* op = dispatch(this);
     uint64_t cond = 0;
 #if EE_THREADED
-    op->fn(op, this, ram, pages, cond);
+    handler(op)(op, this, ram, pages, cond);
 #else
-    while (op) op = op->fn(op, this, ram, pages, cond);
+    while (op) op = handler(op)(op, this, ram, pages, cond);
 #endif
     ranTo_ -= left_;
     syncCount();

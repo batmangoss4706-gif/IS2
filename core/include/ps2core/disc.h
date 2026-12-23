@@ -44,7 +44,7 @@ private:
 
     // Partial discs, for testing away from the disc: with PS2_DISC_RECORD=FILE every sector the
     // game reads (and a few after it) is also written to FILE.1, FILE.2, ...; opening FILE.1
-    // later plays the disc from those. Sectors that were never recorded read as zeros.
+    // later plays the disc from those. Sectors that were never recorded read as the end of a movie.
     void record(uint32_t lba, uint32_t count);
     bool openPartial(const std::string& path, std::string* error);
     std::string recordPath_;

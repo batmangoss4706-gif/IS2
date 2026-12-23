@@ -215,8 +215,22 @@ bool Disc::readSectors(uint32_t lba, uint32_t count, uint8_t* out) {
                 if (seek64(f, static_cast<FileOffset>(it->off + static_cast<uint64_t>(want - it->lba) * kSectorSize), SEEK_SET) == 0 &&
                     std::fread(to, 1, kSectorSize, f) == kSectorSize) continue;
             }
-            std::memset(to, 0, kSectorSize);
+            // PS2_DISC_ALIAS=LO:HI:TO:COUNT: a stream missing between LO and HI plays the recorded one at TO instead.
+            static const std::vector<uint32_t> alias = [] {
+                std::vector<uint32_t> v;
+                for (const char* p = std::getenv("PS2_DISC_ALIAS"); p && *p; ++p) { char* end = nullptr; v.push_back(static_cast<uint32_t>(std::strtoul(p, &end, 10))); p = end; if (!*p) break; }
+                return v;
+            }();
+            if (alias.size() == 4 && want >= alias[0] && want < alias[1]) {
+                static uint32_t base = 0;
+                if (want < base || want >= base + 4000 || !base) base = want;
+                readSectors(alias[2] + (want - base) % alias[3], 1, to);
+                continue;
+            }
+            // MPEG "end of program" codes: a movie with a gap just ends there.
+            for (uint32_t k = 0; k < kSectorSize; k += 4) { static const uint8_t end[4] = {0, 0, 1, 0xB9}; std::memcpy(to + k, end, 4); }
             if (!missingSectors++) firstMissing = want;
+            if (missingSectors < 40 && std::getenv("PS2_DISC_TRACE")) std::printf("[disc] missing sector %u\n", want);
         }
         return true;
     }

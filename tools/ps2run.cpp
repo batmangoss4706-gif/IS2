@@ -379,6 +379,8 @@ int main(int argc, char** argv) {
         sys.dumpIpuInput(a, from);
     }
     for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--movie-log") movieLog = std::strtoull(argv[i + 1], nullptr, 10);
+    uint64_t hostLog = 0;
+    for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--host-log") hostLog = std::strtoull(argv[i + 1], nullptr, 10);
     while (sys.vblankCount() < frames && !sys.halted() && !(sys.gfxRecordingDone() && !recordSprites.empty())) {
         if (!presses.empty() || !holds.empty()) {
             uint32_t held = pad;
@@ -391,6 +393,19 @@ int main(int argc, char** argv) {
         if (movieLog && sys.vblankCount() % movieLog == 0) {
             std::printf("[movie] frame %llu pc=%08x %s\n", (unsigned long long)sys.vblankCount(), sys.cpu().pc, sys.dmaSummary().c_str());
             if (sys.iopKernel()) std::printf("[sound] frame %llu%s\n", (unsigned long long)sys.vblankCount(), sys.iopKernel()->describe().c_str());
+        }
+        // --host-log N: every N frames, host milliseconds per vblank of each part, and the slowest vblank for the EE thread
+        if (hostLog) {
+            static ps2::System::HostTime last = sys.hostTimes(), prev = last;
+            static double worst = 0;
+            const auto h = sys.hostTimes();
+            worst = std::max(worst, h.ee + h.iop - prev.ee - prev.iop); prev = h;
+            if (sys.vblankCount() % hostLog == 0) {
+                const double k = 1000.0 / hostLog;
+                std::printf("[host] frame %llu: EE %.2f IOP %.2f VU1 %.2f GS %.2f ms/vblank, slowest EE+IOP %.1f\n", (unsigned long long)sys.vblankCount(),
+                            (h.ee - last.ee) * k, (h.iop - last.iop) * k, (h.vu1 - last.vu1) * k, (h.gs - last.gs) * k, worst * 1000);
+                last = h; worst = 0;
+            }
         }
         if (wavPath) { auto a = sys.takeAudio(); audio.insert(audio.end(), a.begin(), a.end()); }
         for (uint64_t f : ramDumpAt)

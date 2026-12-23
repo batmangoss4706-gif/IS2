@@ -270,3 +270,11 @@ pairs (55-84% of a core at 40% speed), GPU waits 32-58 ms, IOP 11-18%, EE 33-59%
 - The CPU did the same work 1.6-1.8x slower than in the 707c3cb log. Not explained by the code: the log now has the core's real speed, watts, share of fast cores and Low Power Mode.
 - Hot phone (thermal state 2+): the picture filter drops to one light pass (`economy`).
 - `scene` with UPLOAD=1 tests uploads and palette loads between shapes. Known: UPLOAD=1 MIX=1 seed 6 scene 92 differs by 2 words, with the new path on or off.
+
+## Steady 30 (23 Dec): the EE thread
+- Phone log d2efef4: the EE takes ~31 of the 33 ms of a game frame in the city; every wait on top is a dip. The iPhone 16 has two fast cores.
+- Threads of the frame's main line have fixed priorities (`ThreadRole`, workpool.h); iOS otherwise takes priority away from the busiest one. The log shows the EE thread's priority and its core's lowest and highest speed.
+- `GameDisplay.frameTime`: pictures of a 30 fps game stay up for two refreshes each (`presentDrawable:afterMinimumDuration:`), so bursts are evened out. The log has "pace N of M pictures on time". Game Mode keys in Info.plist.
+- Running the real race away from the disc: `PS2_DISC_RECORD=FILE` (tester) keeps the sectors a run reads; the recording then opens like a disc. Repeatable with `PS2_VU_THREAD=0`; compare RAM dumps and `--host-log N`. `--time` is needed for the block engine. Never commit recordings.
+- EE per vblank there: 1.66 M instructions, 230 k blocks. Found and fixed: scratchpad writes (70 k per vblank) went the slow way; VU0 macro mode (matrices, clip tests) went through the interpreter (12x faster now; MAC/status flags only if some code reads them).
+- Block records are 16 bytes instead of 24 (a branch: 32 instead of 96), and blocks follow jumps, calls and returns. EE time in the driving scene: -30% (VU1 time as the yardstick). `-DEE_EXACT_SLICES` ends the budget where the old blocks did, for comparing; what still differs then are clock readings the game stores (a few cycles).

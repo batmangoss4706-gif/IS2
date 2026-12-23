@@ -169,6 +169,11 @@ int main(int argc, char** argv) {
         if (!f) { std::printf("can't read %s\n", argv[1]); return 2; }
         f.read(reinterpret_cast<char*>(a.bus.ram.data()), Bus::kRamSize);
         textHi = 0x00600000u;
+        // Native library hooks (left by the emulator the snapshot is from) would search random data forever.
+        for (uint32_t at = 0; at + 4 <= Bus::kRamSize; at += 4) {
+            uint32_t op; std::memcpy(&op, a.bus.ram.data() + at, 4);
+            if ((op >> 26) == 0x3B && at >= textLo && at < textHi) { op = 0; std::memcpy(a.bus.ram.data() + at, &op, 4); }
+        }
         if (argc > 2) cases = std::atol(argv[2]);
     } else {
         for (uint32_t at = textLo; at < textHi; at += 4) {
