@@ -26,50 +26,58 @@ void System::reportOnce(int32_t key, const std::string& message) {
     emit(message);
 }
 
-void System::resetKernel() {
+void System::resetKernel(bool keepIop) {
     semas_.clear();
     for (auto& v : intcHandlers_) v.clear();
     for (auto& v : dmacHandlers_) v.clear();
     nextHandlerId_ = 1;
     intcMask_ = intcStat_ = dmacMask_ = 0;
     heapEnd_ = 0;
-    gsImr_ = 0x7F00; gsCsr_ = 0;
-    std::memset(gsPriv_, 0, sizeof gsPriv_);
-    std::memset(vifRegs_, 0, sizeof vifRegs_);
     vsyncFlagPtr_ = vsyncCsrPtr_ = 0;
     userCalls_.clear();
-    cyclesInFrame_ = 0; vblanks_ = 0; vblankStartFired_ = false;
+    alarms_.clear();
+    exec_ = ExecRequest{};
     for (Timer& t : timers_) t = Timer{};
-    // IOP side of the SIF: reset done, command system ready, boot finished.
-    sifMscom_ = 0; sifMsflg_ = 0;
-    sifSmflg_ = 0x10000 | 0x20000 | 0x40000;
-    sifSmcom_ = 0x0001F000;             // where the IOP's command buffer would be
-    sifKernelRegs_.clear();
-    sifDmaId_ = 0;
-    sifSeenCommands_.clear();
-    sifSeenServices_.clear();
-    eeCmdBuffer_ = 0;
     waitingOnSema_ = 0;
-    iopRebootDoneAt_ = 0;
     iopReplies_.clear();
-    iopServices_.clear();
-    if (iopk_) iopk_->reset();
-    iopActive_ = false;
-    iopCycleDebt_ = 0;
-    bindRetries_.clear();
-    memcards.reset();
-    loggedRpcCalls_.clear();
     lastRpcPayload_.clear();
     lastRpcPayloadDest_ = 0;
-    iopHeapNext_ = 0;
-    nextModuleId_ = 0;
-    cdLastError_ = 0;
-    cdReads_ = 0;
     alarmIrqs_ = 0;
-    resetDma();
     for (Pad& p : pads_) p = Pad{};
     padStatBuf_ = 0; padFrame_ = 0;
-    loadedModules_.clear();
+    if (!keepIop) {                     // a new machine, not just a new program
+        gsImr_ = 0x7F00; gsCsr_ = 0;
+        std::memset(gsPriv_, 0, sizeof gsPriv_);
+        std::memset(vifRegs_, 0, sizeof vifRegs_);
+        cyclesInFrame_ = 0; vblanks_ = 0; vblankStartFired_ = false;
+        // IOP side of the SIF: reset done, command system ready, boot finished.
+        sifMscom_ = 0; sifMsflg_ = 0;
+        sifSmflg_ = 0x10000 | 0x20000 | 0x40000;
+        sifSmcom_ = 0x0001F000;         // where the IOP's command buffer would be
+        sifKernelRegs_.clear();
+        sifDmaId_ = 0;
+        sifSeenCommands_.clear();
+        sifSeenServices_.clear();
+        eeCmdBuffer_ = 0;
+        iopRebootDoneAt_ = 0;
+        iopServices_.clear();
+        if (iopk_) iopk_->reset();
+        iopActive_ = false;
+        iopCycleDebt_ = 0;
+        bindRetries_.clear();
+        memcards.reset();
+        loggedRpcCalls_.clear();
+        iopHeapNext_ = 0;
+        nextModuleId_ = 0;
+        cdLastError_ = 0;
+        cdReads_ = 0;
+        streamLsn_ = streamSize_ = 0;
+        searchLogged_ = 0;
+        eeFiles_.clear();
+        execLow_ = 0xFFFFFFFFu; execHigh_ = 0;
+        resetDma();
+        loadedModules_.clear();
+    }
     dmacStat_ = 0;
     threads_.assign(2, Thread{});       // index 1 = main thread, running at priority 0
     threads_[1].used = true;
@@ -145,7 +153,7 @@ void System::userFunctionReturned() {
     bool keepV0 = top.keepV0;
     const bool wasInterrupt = top.isInterrupt;
     userCalls_.pop_back();
-    restoreState(saved, keepV0);
+    restoreState(saved, keepV0 && !wasInterrupt);   // interrupted code gets every register back
     if (wasInterrupt) { cpu_.cop0[12] = saved.status; cpu_.cop0[14] = saved.epc; }
     if (userCalls_.empty() && needResched_) { needResched_ = false; schedule(); }
     deliverPendingIntc();
@@ -190,6 +198,7 @@ void System::deliverPendingIntc() {
             return;
         }
     }
+    if (!alarms_.empty() && deliverAlarm()) return;
     uint32_t pending = intcStat_ & intcMask_;
     while (pending) {
         uint32_t cause = 0;
@@ -514,6 +523,18 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
         eeCmdBuffer_ = bus_.read32(src + 16);
         queueIopReply(0x80000001, {0, 1});              // SET_SREG: index 0, value 1
     }
+    if (cid == 0x80000000 && size >= 20) {              // CHANGE_SADDR: a new program's receive buffer
+        eeCmdBuffer_ = bus_.read32(src + 16);
+        return;
+    }
+    if (cid == 0x8000000C && size >= 0x2C) {
+        // Read IOP memory (sceSifGetOtherData): { header, rec_id, pkt_addr, rpc_id, receive, src, dest, size }.
+        const uint32_t from = bus_.read32(src + 0x20) & 0x1FFFFF, to = bus_.read32(src + 0x24), n = bus_.read32(src + 0x28);
+        for (uint32_t i = 0; i < n && from + i < bus_.iopRam.size(); ++i) bus_.write8(to + i, bus_.iopRam[from + i]);
+        queueIopReply(0x80000008, {bus_.read32(src + 0x10), bus_.read32(src + 0x14), bus_.read32(src + 0x18),
+                                   bus_.read32(src + 0x1C), 0x8000000Cu, 0, 0, 0});
+        return;
+    }
     if (cid == 0x80000009 && size >= 0x24) {
         // RPC bind: { header, rec_id, pkt_addr, rpc_id, client, sid }. Reply with
         // RPC_END { header, rec_id, pkt_addr, rpc_id, client, cid, server, buff, cbuff };
@@ -602,11 +623,9 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
             return;
         }
         const uint64_t key = (static_cast<uint64_t>(sid) << 32) | fn;
-        const bool known = (sid == 0x80000003 && ((fn >= 1 && fn <= 2) || fn == 6 || fn == 7)) || (sid == 0x80000006 && (fn == 0 || fn == 255)) ||
-                           sid == 0x80000001 || (sid == 0x80000593 && (fn == 3 || fn == 4 || fn == 34)) ||
-                           (sid == 0x80000595 && fn == 1) || (sid == 0x046D046D && fn == 12) ||
-                           sid == 0x80000400 ||
-                           ((sid == 0x80000100 || sid == 0x80000101) && fn == 1);
+        const bool known = sid == 0x80000001 || sid == 0x80000006 || sid == 0x80000400 || (sid & 0xFFFFFFF0u) == 0x80000590u ||
+                           (sid == 0x80000003 && fn && fn != 4 && fn != 5) || (sid == 0x046D046D && fn == 12) ||
+                           ((sid == 0x80000100 || sid == 0x80000101 || sid == 0x8000010F || sid == 0x8000011F) && fn == 1);
         if (std::find(loggedRpcCalls_.begin(), loggedRpcCalls_.end(), key) == loggedRpcCalls_.end()) {
             loggedRpcCalls_.push_back(key);
             std::snprintf(buf, sizeof buf, "[iop] call to 0x%08X (%s) function %u: sends %u bytes, wants %u back%s\n",
@@ -749,13 +768,14 @@ bool System::runsOnIop(const std::string& path) {
         "FILEIO", "IOMAN", "SIOR", "RMMAN", "SECRMAN", "EESYNC", "UDNL",
     };
     for (const char* m : kHle) if (base.rfind(m, 0) == 0) return false;
-    return base.find(".IRX") != std::string::npos;
+    // Games name their modules as they like (.IRX, .MOD, .BIN...), but not the other files below.
+    return base.find(".IMG") == std::string::npos && base.find(".ELF") == std::string::npos;
 }
 
 // Services the HLE code answers itself; anything else belongs to a module on the IOP.
 bool System::hleService(uint32_t sid) {
     switch (sid) {
-    case 0x80000001: case 0x80000003: case 0x80000006: case 0x80000100: case 0x80000101: case 0x8000010F:
+    case 0x80000001: case 0x80000003: case 0x80000006: case 0x80000100: case 0x80000101: case 0x8000010F: case 0x8000011F:
     case 0x80000400: case 0x046D046D:
         return true;
     default:
@@ -782,6 +802,16 @@ void System::setupIopKernel() {
     iopk_->eeMemory = [this](uint32_t addr, uint32_t n) { dmaWatch("IOP access", addr, n, 0); return bus_.hostPointer(addr & 0x1FFFFFFF, n); };
     iopk_->readSectors = [this](uint32_t lsn, uint32_t n, uint8_t* out) { return disc_ && disc_->readSectors(lsn, n, out); };
     iopk_->dualLayer = iso_ && iso_->dualLayer();
+    // Games may load their drivers under any file name, or from memory: go by the name inside.
+    iopk_->hostProvides = [](const std::string& name) {
+        static const char* const kBuiltIn[] = {
+            "sio2man", "padman", "xpadman", "mtapman", "mcman", "xmcman", "mcserv", "cdvd_driver", "cdvd_ee_driver", "dev9", "usb_driver", "usbd",
+            "secrman", "rmman", "dbcman", "io/file_manager", "iox/file_manager", "fileio", "loadmodulebyee", "atad", "hdd", "pfs", "ps2ip",
+            "smap", "netman", "inet", "syncee", "rebootbyee",
+        };
+        for (const char* m : kBuiltIn) if (name.rfind(m, 0) == 0) return true;
+        return false;
+    };
     iopk_->layer1Start = iso_ ? iso_->layer1Start() : 0;
     iopk_->findFile = [this](const std::string& path, uint32_t& lsn, uint32_t& size) {
         DiscFile f;
@@ -835,8 +865,8 @@ void System::padUpdate() {
     for (int port = 0; port < 2; ++port) {
         Pad& p = pads_[port];
         if (!p.open || !p.area) continue;
-        const uint32_t base = p.area + ((padFrame_ & 1) ? 128 : 0);
-        for (uint32_t i = 0; i < 128; i += 4) bus_.write32(base + i, 0);
+        const uint32_t block = p.old ? 64 : 128, base = p.area + ((padFrame_ & 1) ? block : 0);
+        for (uint32_t i = 0; i < block; i += 4) bus_.write32(base + i, 0);
         const bool connected = port == 0;               // one DualShock 2 in port 1
         uint8_t data[32];
         std::memset(data, 0xFF, sizeof data);
@@ -849,6 +879,15 @@ void System::padUpdate() {
                                                  1u << 14, 1u << 15, 1u << 10, 1u << 11, 1u << 8, 1u << 9};
         for (int i = 0; i < 12; ++i) data[8 + i] = (buttons & kPressOrder[i]) ? 0xFF : 0x00;
         const uint32_t length = 2 + (mode & 0xF) * 2;
+        if (p.old) {                                                     // { frame, state, request state, ok, -, data[32], length, ... }
+            for (int i = 0; i < 32; ++i) bus_.write8(base + 8 + i, data[i]);
+            bus_.write32(base, padFrame_);
+            bus_.write8(base + 4, connected ? 6 : 0);                     // STABLE / DISCONNECTED
+            bus_.write8(base + 6, 1);
+            bus_.write32(base + 40, connected ? length : 0);
+            bus_.write8(base + 45, 2); bus_.write8(base + 46, 3);         // can be configured; DualShock 2
+            continue;
+        }
         for (int i = 0; i < 32; ++i) bus_.write8(base + i, data[i]);
         bus_.write8(base + 48, 0); bus_.write8(base + 52, 1);             // actuator info
         bus_.write16(base + 80, 4); bus_.write16(base + 82, 7);           // modes: digital, DualShock
@@ -895,6 +934,16 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             return true;
         }
         if (fn == 2 && iopk_) { iopk_->freeMemory(payload32(0)); reply32(0, 0); return true; }
+        if (fn == 3 && iopk_) {                         // load a file into it: { address; char path[252] }
+            DiscFile f;
+            std::vector<uint8_t> data;
+            const uint32_t at = payload32(0) & 0x1FFFFF;
+            const bool ok = iso_ && iso_->find(payloadString(4), &f) && iso_->readFile(f, &data, 2u << 20) && at + data.size() <= bus_.iopRam.size();
+            if (ok) std::copy(data.begin(), data.end(), bus_.iopRam.begin() + at);
+            else emit("[iop] couldn't load " + payloadString(4) + " into IOP memory\n");
+            reply32(0, ok ? 0 : static_cast<uint32_t>(-1));
+            return true;
+        }
         if (fn == 6 && iopk_) { reply32(0, iopk_->maxFreeMemory()); return true; }   // QueryMaxFreeMemSize
         if (fn == 7 && iopk_) { reply32(0, iopk_->totalFreeMemory()); return true; } // QueryTotalFreeMemSize
         if (fn == 1) {                                  // alloc(size) -> address
@@ -908,7 +957,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
         if (fn == 2) { reply32(0, 0); return true; }    // free
         return false;
     case 0x80000006:                                    // module loader
-        if (fn == 0) {                                  // load module: { int arg_len; int modres; char path[252]; char args[252] }
+        if (fn == 0 || fn == 4) {                       // load module: { int arg_len; int modres; char path[252]; char args[252] }
             std::string path = payloadString(8);
             if (runsOnIop(path)) {
                 std::string args;
@@ -927,6 +976,19 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             }
             reply32(0, 0x100 + ++nextModuleId_);        // module id (> 0 means success; apart from real ones)
             reply32(4, 0);                              // module's start result: stays resident
+            return true;
+        }
+        if (fn == 1 || fn == 5) {                       // load a program: { entry; gp; char path[252]; char section[252] } -> { entry, gp }
+            uint32_t entry = 0, gp = 0;
+            loadElfForGame(payloadString(8), &entry, &gp);
+            reply32(0, entry); reply32(4, gp);          // entry 0: couldn't load it
+            return true;
+        }
+        if (fn == 2 || fn == 3) {                       // write / read IOP memory: { address; size kind; value }
+            const uint32_t at = payload32(0) & 0x1FFFFF, kind = payload32(4), n = kind == 0 ? 1 : kind == 1 ? 2 : 4;
+            uint32_t v = fn == 2 ? payload32(8) : 0;
+            if (at + n <= bus_.iopRam.size()) { if (fn == 2) std::memcpy(&bus_.iopRam[at], &v, n); else std::memcpy(&v, &bus_.iopRam[at], n); }
+            reply32(0, fn == 2 ? 0 : v);
             return true;
         }
         if (fn == 6) {                                  // load from IOP memory: { void* ptr; int arg_len; char path[252]; char args[252] }
@@ -1003,6 +1065,13 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             std::string lower = name;
             for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             DiscFile f;
+            if (std::string rom = romFile(lower); !rom.empty()) {
+                const int fd = nextEeFd_++;
+                eeFiles_[fd] = EeFile{0, static_cast<uint32_t>(rom.size()), 0, rom};
+                emit("[file] open(\"" + name + "\") ok\n");
+                result(fd);
+                return true;
+            }
             const bool cd = lower.compare(0, 5, "cdrom") == 0;
             if (!cd || !iso_ || !iso_->find(name, &f) || f.isDirectory || (arg(0) & 3) == 2) {
                 if (fileLogged_ < 40) { ++fileLogged_; emit("[file] open(\"" + name + "\") failed\n"); }
@@ -1010,7 +1079,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
                 return true;
             }
             const int fd = nextEeFd_++;
-            eeFiles_[fd] = EeFile{f.lba, f.size, 0};
+            eeFiles_[fd] = EeFile{f.lba, f.size, 0, {}};
             if (fileLogged_ < 40) { ++fileLogged_; emit("[file] open(\"" + name + "\") ok\n"); }
             result(fd);
             return true; }
@@ -1024,6 +1093,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             const uint32_t ptr = arg(1), rd = sce ? 0 : arg(3);
             const uint32_t size = std::min(arg(2), ef.size - std::min(ef.pos, ef.size));
             uint32_t done = 0;
+            if (!ef.data.empty()) for (; done < size; ++done) bus_.write8(ptr + done, static_cast<uint8_t>(ef.data[ef.pos + done]));
             std::vector<uint8_t> sector(Disc::kSectorSize);
             while (done < size && disc_) {
                 const uint32_t off = ef.pos + done, lba = ef.lba + off / Disc::kSectorSize, in = off % Disc::kSectorSize;
@@ -1052,52 +1122,19 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             return true;
         }
     }
-    case 0x80000595:                                    // CD/DVD N-commands
-        if (fn == 1) {
-            // sceCdRead: { lsn, sectors, ee_buffer, mode, eeaddr1 (unaligned edges), eeaddr2 (progress) }.
-            // We write straight into EE memory, so the "unaligned edges" block reports nothing left over.
-            const uint32_t lsn = payload32(0), count = payload32(4), dest = payload32(8), mode = payload32(12);
-            const uint32_t edges = payload32(16);
-            const uint32_t pattern = (mode >> 16) & 0xFF;          // 0: 2048-byte sectors, 1: 2328, 2: 2340
-            const uint32_t sectorSize = pattern == 1 ? 2328 : pattern == 2 ? 2340 : 2048;
-            bool ok = disc_ && count > 0 && count <= 0x8000;
-            std::vector<uint8_t> sector(Disc::kSectorSize);
-            for (uint32_t i = 0; ok && i < count; ++i) {
-                if (!disc_->readSectors(lsn + i, 1, sector.data())) { ok = false; break; }
-                const uint32_t at = dest + i * sectorSize;
-                dmaWatch("sceCdRead", at, Disc::kSectorSize, lsn + i);
-                if (uint8_t* p = bus_.hostPointer(at, Disc::kSectorSize)) std::memcpy(p, sector.data(), Disc::kSectorSize);
-                else for (uint32_t k = 0; k < Disc::kSectorSize; ++k) bus_.write8(at + k, sector[k]);
-                for (uint32_t k = Disc::kSectorSize; k < sectorSize; ++k) bus_.write8(at + k, 0);
-            }
-            if (edges) for (uint32_t k = 0; k < 16; k += 4) bus_.write32(edges + k, 0);   // size1, size2, dest1, dest2
-            cdLastError_ = ok ? 0 : 0x32;                        // 0x32: read error
-            ++cdReads_;
-            if (rpcTracing()) {
-                char b[128];
-                std::snprintf(b, sizeof b, "[rpc f%llu] cd read %u sector(s) from %u into 0x%08X%s\n",
-                              static_cast<unsigned long long>(vblanks_), count, lsn, dest, ok ? "" : " FAILED");
-                emit(b);
-            }
-            if (cdReads_ <= 8 || !ok) {
-                char b[128];
-                std::snprintf(b, sizeof b, "[cd] read %u sector(s) from %u into 0x%08X%s\n", count, lsn, dest, ok ? "" : " FAILED");
-                emit(b);
-            } else if (cdReads_ == 9) {
-                emit("[cd] (further reads not listed; --rpc-log FROM:TO lists them)\n");
-            }
-            return true;
-        }
-        return false;
     case 0x80000100:                                    // controllers (PADMAN.IRX): command in the first word
-    case 0x80000101: {
+    case 0x80000101: case 0x8000010F: case 0x8000011F: {
         if (fn != 1) return false;
-        const uint32_t cmd = payload32(0), port = payload32(4) & 1;
+        // The console's own PADMAN (rom0:PADMAN) has other command numbers and a smaller state block.
+        const bool old = (payload32(0) & 0xFFFFFFF0u) == 0x80000100u;
+        static const uint8_t kOldCommands[16] = {0x01, 0, 0x82, 0x83, 0x84, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0};
+        const uint32_t cmd = old ? kOldCommands[payload32(0) & 15] : payload32(0), port = payload32(4) & 1;
         auto result = [&](uint32_t v) { reply32(12, v); reply32(16, v); reply32(20, v); };
         switch (cmd) {
         case 0x01:                                      // open port: pad data goes to the given EE buffer
             pads_[port].open = true;
-            pads_[port].area = payload32(16) & 0x01FFFFC0u;
+            pads_[port].area = payload32(16) & (old ? 0x01FFFFF0u : 0x01FFFFC0u);
+            pads_[port].old = old;
             pads_[port].analog = false; pads_[port].pressure = false;
             reply32(12, 1);
             reply32(20, 0x00009000 + port * 0x100);     // IOP-side buffer (not used by the EE)
@@ -1112,6 +1149,13 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             pads_[port].pressure = payload32(12) != 0;
             result(1);
             return true;
+        case 0x82: result(payload32(12) == 0xFFFFFFFFu ? 2 : 1); return true;   // motors: two, both plain
+        case 0x83: result(0); return true;              // combinations of motors
+        case 0x84: {                                    // modes: { port, slot, what, index }
+            const uint32_t what = payload32(12), index = payload32(16), now = pads_[port].analog ? 7 : 4;
+            result(what == 1 || what == 2 ? now : what == 3 ? (pads_[port].analog ? 1 : 0)
+                 : index == 0xFFFFFFFFu ? 2 : index == 0 ? 4 : index == 1 ? 7 : 0);
+            return true; }
         case 0x0C: result(2); return true;              // ports
         case 0x0D: result(1); return true;              // slots per port
         case 0x0E: pads_[port].open = false; result(1); return true;   // close
@@ -1148,18 +1192,8 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             return true;
         }
         return false;
-    case 0x80000593:                                    // CD/DVD S-commands
-        if (fn == 3) { reply32(0, disc_ && disc_->isDvd() ? 0x14 : 0x12); return true; }   // disk type: PS2 DVD / PS2 CD
-        if (fn == 4) { reply32(0, cdLastError_); return true; }   // last error
-        if (fn == 34) { reply32(0, 1); return true; }   // media mode set: ok
-        if (fn == 39) {                                 // sceCdReadDvdDualInfo -> { result, on_dual, layer 1 start }
-            const bool dual = iso_ && iso_->dualLayer();
-            reply32(0, 1); reply32(4, dual ? 1 : 0); reply32(8, dual ? iso_->layer1Start() : 0);
-            return true;
-        }
-        return false;
     default:
-        return false;
+        return cdService(sid, fn, recv, recvSize);
     }
 }
 
@@ -1168,13 +1202,14 @@ const char* System::iopServiceName(uint32_t sid) {
     case 0x80000001: return "file I/O";
     case 0x80000003: return "IOP memory";
     case 0x80000006: return "module loader";
-    case 0x80000100: case 0x80000101: case 0x8000010F: return "controllers";
+    case 0x80000100: case 0x80000101: case 0x8000010F: case 0x8000011F: return "controllers";
     case 0x80000400: return "memory cards";
     case 0x80000592: return "CD/DVD init";
     case 0x80000593: return "CD/DVD commands";
-    case 0x80000595: return "CD/DVD file search";
-    case 0x80000596: return "CD/DVD drive ready";
-    case 0x80000597: return "CD/DVD";
+    case 0x80000595: return "CD/DVD reads";
+    case 0x80000596: return "CD/DVD power button";
+    case 0x80000597: return "CD/DVD file search";
+    case 0x8000059A: return "CD/DVD drive ready";
     case 0x80000701: return "sound (libsd)";
     case 0x046D046D: return "Logitech wheel";
     default: return (sid & 0xFFFFFFF0u) == 0x80000590u ? "CD/DVD" : "unknown";
@@ -1256,6 +1291,17 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         gsCrt_[0] = arg(0); gsCrt_[1] = arg(1); gsCrt_[2] = arg(2);
         break;
 
+    // ---- other programs
+    case 0x06: requestLoadExec(arg(0), arg(1), arg(2)); break;     // LoadExecPS2(path, argc, argv)
+    case 0x07: requestExec(arg(0), arg(1), arg(2), arg(3)); break; // ExecPS2(entry, gp, argc, argv)
+    case 0x7B:                                          // ExecOSD: back to the console's menu
+        ee.requestStop(StopReason::Exit);
+        break;
+
+    // ---- alarms, in display lines (newer libraries bring their own version; see deliverPendingIntc)
+    case 0x18: case 0x1E: case 0xFC: case 0xFD: ret(setAlarm(arg(0), arg(1), arg(2))); break;
+    case 0x19: case 0x1F: case 0xFE: case 0xFF: ret(releaseAlarm(arg(0))); break;
+
     // ---- interrupts
     case 0x10: case 0x12: {                             // AddIntcHandler / AddDmacHandler(cause, fn, next, arg, flag)
         auto& list = handlerList(num == 0x12, arg(0));
@@ -1270,10 +1316,12 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         list.erase(it);
         ret(0);
         break; }
+    case 0x1A: case 0x1B: case 0x1C: case 0x1D:       // the same four, for use in interrupt handlers
     case 0x14: case 0x15: case 0x16: case 0x17: {     // _EnableIntc / _DisableIntc / _EnableDmac / _DisableDmac
-        uint32_t& mask = (num <= 0x15) ? intcMask_ : dmacMask_;
+        const int which = num >= 0x1A ? num - 0x1A : num - 0x14;
+        uint32_t& mask = which < 2 ? intcMask_ : dmacMask_;
         uint32_t bit = 1u << (arg(0) & 31);
-        bool enable = (num == 0x14 || num == 0x16);
+        bool enable = !(which & 1);
         bool changed = enable ? !(mask & bit) : (mask & bit) != 0;
         if (enable) mask |= bit; else mask &= ~bit;
         ret(changed ? 1 : 0);
@@ -1285,8 +1333,16 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         break;
     case 0x4A:                                          // SetOsdConfigParam
         break;
+    case 0x6E: ret(arg(1)); break;                      // SetOsdConfigParam2(data, size, offset)
+    case 0x6F:                                          // GetOsdConfigParam2(data, size, offset)
+        for (uint32_t i = 0; i < std::min<uint32_t>(arg(1), 128); ++i) bus_.write8(arg(0) + i, 0);
+        ret(arg(1));
+        break;
 
     // ---- SIF
+    case 0x6B:                                          // SifStopDma
+        ret(0);
+        break;
     case 0x76:                                          // SifDmaStat: report every transfer as finished
         ret(0xFFFFFFFFu);
         break;
@@ -1353,7 +1409,7 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         else { if (semas_.size() >= 256) { ret(0xFFFFFFFFu); break; } semas_.push_back(s); idx = semas_.size() - 1; }
         ret(static_cast<uint32_t>(idx + 1));
         break; }
-    case 0x41:                                          // DeleteSema: waiting threads are released with an error
+    case 0x41: case 0x49:                               // DeleteSema / iDeleteSema: waiting threads are released with an error
         if (Sema* s = sema(arg(0))) {
             s->used = false;
             for (uint32_t i = 1; i < threads_.size(); ++i) {
@@ -1364,7 +1420,7 @@ void System::builtinSyscall(EE& ee, int32_t n) {
                 }
             }
             ret(arg(0));
-            schedule();
+            if (num == 0x41) schedule(); else needResched_ = true;
         } else ret(0xFFFFFFFFu);
         break;
     case 0x42: case 0x43:                               // SignalSema / iSignalSema
@@ -1410,7 +1466,26 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         break;
 
     // ---- cache, GS, misc
-    case 0x64:                                          // FlushCache
+    case 0x64: case 0x68:                               // FlushCache / iFlushCache
+        ret(0);
+        break;
+    case 0x60: case 0x61: case 0x62: case 0x66: case 0x6A:   // KSeg0, EnableCache, DisableCache, CpuConfig
+        ret(0);
+        break;
+    case 0x63: case 0x67:                               // GetCop0 / iGetCop0(register)
+        ret(static_cast<uint32_t>(ee.cop0[arg(0) & 31]));
+        break;
+    case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x82:   // TLB: memory is mapped as at start-up
+        ret(0);
+        break;
+    case 0x5A: {                                        // Copy(dest, src, bytes)
+        for (uint32_t i = 0; i < std::min<uint32_t>(arg(2), Bus::kRamSize); i += 4) bus_.write32(arg(0) + i, bus_.read32(arg(1) + i));
+        ret(arg(0));
+        break; }
+    case 0x5B:                                          // GetEntryAddress(syscall)
+        ret(bus_.read32(kSyscallTable + (arg(0) & 0xFF) * 4));
+        break;
+    case 0x85: case 0x86:                               // SetMemoryMode / GetMemoryMode: normal
         ret(0);
         break;
     case 0x70:                                          // GsGetIMR

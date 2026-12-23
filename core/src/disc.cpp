@@ -143,6 +143,21 @@ bool Disc::openPartial(const std::string& path, std::string* error) {
     return false;
 }
 
+// What a file that isn't a disc image is, if it's one of the usual suspects: the text for the player.
+static const char* otherKind(const uint8_t* h, size_t n, const std::string& path) {
+    auto is = [&](const char* magic, size_t len) { return n >= len && std::memcmp(h, magic, len) == 0; };
+    if (is("MComprHD", 8)) return "this is a compressed CHD file, which the app can't read. Convert it to ISO first (chdman extractdvd or extractcd)";
+    if (is("CISO", 4) || is("ZISO", 4)) return "this is a compressed CSO/ZSO file, which the app can't read. Convert it to ISO first";
+    if (is("PK\x03\x04", 4) || is("PK\x05\x06", 4)) return "this is a ZIP file. Unpack it first (tap it in the Files app), then add the ISO inside";
+    if (is("7z\xBC\xAF", 4)) return "this is a 7-Zip file. Unpack it first, then add the ISO inside";
+    if (is("Rar!", 4)) return "this is a RAR file. Unpack it first, then add the ISO inside";
+    if (is("\x1F\x8B", 2)) return "this is a GZIP file. Unpack it first, then add the ISO inside";
+    std::string end = path.size() > 4 ? upper(path.substr(path.size() - 4)) : "";
+    if (is("FILE \"", 6) || end == ".CUE") return "this is only the list of tracks (CUE). Add the BIN file next to it instead";
+    if (end == ".MDS" || end == ".CCD" || end == ".SUB") return "this is only the disc's description. Add the big file next to it (MDF, IMG or BIN) instead";
+    return nullptr;
+}
+
 bool Disc::open(const std::string& path, std::string* error) {
     close();
     auto bad = [&](const std::string& why) { if (error) *error = why; close(); return false; };
@@ -155,15 +170,28 @@ bool Disc::open(const std::string& path, std::string* error) {
     uint8_t head[16] = {};
     if (std::fread(head, 1, sizeof head, file_) != sizeof head) return bad("file is too small to be a disc image");
     if (!std::memcmp(head, kPartialMagic, 8)) return openPartial(path, error);
-    static const uint8_t sync[12] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
-    if (std::memcmp(head, sync, 12) == 0 && size % 2352 == 0) {
-        rawSectorSize_ = 2352;                     // raw CD image (.bin)
-        dataOffset_ = head[15] == 2 ? 24 : 16;     // mode 2 form 1 vs mode 1
-        rawBuf_.resize(2352);
-    } else {
-        rawSectorSize_ = kSectorSize;              // plain .iso
-        dataOffset_ = 0;
+    // Go by what's inside, not by the file's name: the volume descriptor ("CD001") is in sector 16.
+    // Raw CD images keep more than the 2048 bytes of data per sector.
+    static const struct { uint32_t sector, data; } layouts[] = {
+        {2048, 0}, {2352, 24}, {2352, 16}, {2448, 24}, {2448, 16}, {2336, 8}, {2336, 0}, {2340, 12}, {2340, 4}, {2056, 8},
+    };
+    bool known = false;
+    for (const auto& l : layouts) {
+        uint8_t id[6] = {};
+        if (seek64(file_, static_cast<FileOffset>(16ull * l.sector + l.data), SEEK_SET) != 0 || std::fread(id, 1, 6, file_) != 6) continue;
+        if (std::memcmp(id + 1, "CD001", 5) != 0) continue;
+        rawSectorSize_ = l.sector; dataOffset_ = l.data;
+        known = true;
+        break;
     }
+    if (!known) {
+        if (const char* kind = otherKind(head, sizeof head, path)) return bad(kind);
+        static const uint8_t sync[12] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
+        const bool raw = std::memcmp(head, sync, 12) == 0;
+        rawSectorSize_ = raw ? 2352 : kSectorSize;
+        dataOffset_ = !raw ? 0 : head[15] == 2 ? 24 : 16;      // mode 2 form 1 vs mode 1
+    }
+    rawBuf_.resize(rawSectorSize_);
     sectors_ = static_cast<uint32_t>(size / rawSectorSize_);
     if (sectors_ < 17) return bad("file is too small to be a disc image");
     if (const char* rec = std::getenv("PS2_DISC_RECORD"); rec && *rec && rawSectorSize_ == kSectorSize) {
@@ -278,7 +306,7 @@ bool Iso9660::mount(std::string* error) {
         }
         return true;
     }
-    if (error) *error = "no ISO9660 file system found (is this a PS2 or PS1 disc image?)";
+    if (error) *error = "there's no PlayStation disc in this file: it isn't a disc image, or the copy is incomplete or damaged";
     return false;
 }
 

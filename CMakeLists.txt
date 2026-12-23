@@ -6,7 +6,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp core/src/disc.cpp core/src/ee_mmi.cpp core/src/ee_fast.cpp core/src/kernel.cpp core/src/timers.cpp core/src/vu0.cpp core/src/threads.cpp core/src/gs.cpp core/src/dmac.cpp
+add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp core/src/disc.cpp core/src/ee_mmi.cpp core/src/ee_fast.cpp core/src/kernel.cpp core/src/boot.cpp core/src/timers.cpp core/src/vu0.cpp core/src/threads.cpp core/src/gs.cpp core/src/dmac.cpp
   core/src/vuthread.cpp core/src/gs_gpu_null.cpp core/src/gfxrec.cpp core/src/vu.cpp core/src/vu_fast.cpp core/src/ipu.cpp core/src/iop.cpp
     core/src/iop_kernel.cpp
     core/src/iop_libs.cpp
@@ -39,3 +39,5 @@ add_executable(hle_unit tests/hle_unit.cpp)
 target_link_libraries(hle_unit ps2core)
 add_executable(ee_block_unit tests/ee_block_unit.cpp)
 target_link_libraries(ee_block_unit ps2core)
+add_executable(iop_libs_unit tests/iop_libs_unit.cpp)
+target_link_libraries(iop_libs_unit ps2core)

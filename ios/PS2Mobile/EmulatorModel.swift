@@ -46,7 +46,9 @@ final class EmulatorModel: ObservableObject {
         emulator.stoppedHandler = { [weak self] reason in
             guard let self else { return }
             self.status = "Stopped: \(reason)"
+            CrashLogAppend("[app] the game stopped: \(reason)\n")
             if reason != "Program exited." { self.alertMessage = "The game stopped:\n\(reason)" }
+            else if self.playing != nil { self.alertMessage = "The game closed itself, as if going back to the console's own menu. Settings > Share log shows what it was doing." }
         }
 
         NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] note in
@@ -225,8 +227,8 @@ final class EmulatorModel: ObservableObject {
     func importFiles(_ urls: [URL]) {
         var added: [String] = [], failed: [String] = []
         for url in urls {
-            let ext = url.pathExtension.lowercased()
-            if !["iso", "bin", "img"].contains(ext) {
+            // PS2 programs (homebrew) start right away; anything else is judged by what's in it.
+            if url.pathExtension.lowercased() == "elf" {
                 if urls.count == 1 { load(url: url) } else { failed.append("\(url.lastPathComponent): not a disc image") }
                 continue
             }
@@ -249,6 +251,8 @@ final class EmulatorModel: ObservableObject {
                 CrashLogAppend("[library] imported \(game.fileName) (\(gameID))\n")
             } catch {
                 failed.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
+                CrashLogAppend("[library] couldn't add \(url.lastPathComponent) (\(size) bytes): \(error.localizedDescription)\n")
             }
         }
         library.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
@@ -267,6 +271,7 @@ final class EmulatorModel: ObservableObject {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: game.bookmark, bookmarkDataIsStale: &stale) else {
             alertMessage = "Couldn't find \(game.fileName). It may have been moved or deleted; import it again."
+            CrashLogAppend("[library] \(game.fileName) isn't where it was\n")
             return
         }
         if let i = library.firstIndex(where: { $0.id == game.id }) {
@@ -295,8 +300,7 @@ final class EmulatorModel: ObservableObject {
     private var discURL: URL?   // kept accessible while a disc is in use
 
     func load(url: URL) {
-        let ext = url.pathExtension.lowercased()
-        if ["iso", "bin", "img"].contains(ext) { bootDisc(url: url); return }
+        if url.pathExtension.lowercased() != "elf" { bootDisc(url: url); return }
         releaseDisc()
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }

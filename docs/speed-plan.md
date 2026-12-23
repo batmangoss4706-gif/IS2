@@ -278,3 +278,34 @@ pairs (55-84% of a core at 40% speed), GPU waits 32-58 ms, IOP 11-18%, EE 33-59%
 - Running the real race away from the disc: `PS2_DISC_RECORD=FILE` (tester) keeps the sectors a run reads; the recording then opens like a disc. Repeatable with `PS2_VU_THREAD=0`; compare RAM dumps and `--host-log N`. `--time` is needed for the block engine. Never commit recordings.
 - EE per vblank there: 1.66 M instructions, 230 k blocks. Found and fixed: scratchpad writes (70 k per vblank) went the slow way; VU0 macro mode (matrices, clip tests) went through the interpreter (12x faster now; MAC/status flags only if some code reads them).
 - Block records are 16 bytes instead of 24 (a branch: 32 instead of 96), and blocks follow jumps, calls and returns. EE time in the driving scene: -30% (VU1 time as the yardstick). `-DEE_EXACT_SLICES` ends the budget where the old blocks did, for comparing; what still differs then are clock readings the game stores (a few cycles).
+
+## Cooler drawing (23 Dec, second log)
+
+The phone log of build 4b832e6: the game runs at 100 % speed, but the GPU is 75-89 % busy (drawing
+65-89 %, picture filter 10-20 %) and only 22-29 pictures a second arrive evenly. So the GPU makes
+the heat, not the CPU.
+
+- **Tile memory.** Drawing used one compute kernel that read and wrote main memory for every pixel.
+  `gs_metal.mm` now draws with the GPU's rasterizer and programmable blending: colour and depth live
+  in memoryless tile attachments, are loaded from the emulated VRAM when a pass starts and only the
+  changed pixels go back when it ends. The PS2's own rules (edges, depth, blending, formats) run in
+  the fragment function, so pictures are the same. Runs that read what they draw, and small jobs,
+  stay with the kernel (`rasterParts`). Check: `PS2_GPU_EMU_RASTER=1` with `tools/gpu_emu`.
+  Setting: "Cool drawing (3D hardware)".
+- **Pictures lost.** Two finished pictures arriving close together: the second replaced the first
+  before it was shown. They queue now (three at most).
+- **Filter.** Warm (heat 1): two thirds of the resolution. Hot (heat 2): plain blending as well.
+- **Log.** The once-a-second status line no longer waits for all drawing to finish.
+
+## Other games (23 Dec)
+
+Only what Midnight Club 3 uses had been built. Most games stopped at the start because of:
+`sceCdSearchFile` (always "not found"), `sceCdDiskReady`, `sceCdInit`, disc streaming, the clock;
+`LoadExecPS2`, `ExecPS2` and `SifLoadElf` (a small starter program that loads the game); kernel alarms and
+the interrupt-safe `iEnableIntc` family; the console's own PADMAN; on the IOP: message boxes, memory
+pools, heaps, alarms, vblank handlers, read callbacks. See `core/src/boot.cpp`, `iop_libs.cpp`; tests:
+`tests/exectest.c`, `tests/iop/libs.c`.
+
+Also fixed: after a timer 3 interrupt the interrupted code got `v0` back changed.
+Still missing: CD audio, multitap, USB, network, and whatever each game shows in its log as
+"not implemented", "not emulated yet" or "nothing provides".

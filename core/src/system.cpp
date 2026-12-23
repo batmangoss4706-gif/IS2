@@ -10,8 +10,6 @@
 namespace ps2 {
 
 namespace {
-uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
-uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 uint64_t sext(uint32_t v) { return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v))); }
 } // namespace
 
@@ -47,37 +45,11 @@ void System::emit(const std::string& s) {
 bool System::loadElf(const std::vector<uint8_t>& f, std::string* error) {
     auto bad = [&](const char* why) { if (error) *error = why; return false; };
     if (f.size() < 52 || std::memcmp(f.data(), "\x7F" "ELF", 4) != 0) return bad("not an ELF file");
-    if (f[4] != 1) return bad("not a 32-bit ELF");
-    if (f[5] != 1) return bad("not little-endian (PS2 ELFs are little-endian MIPS)");
-    if (rd16(&f[18]) != 8) return bad("not a MIPS executable");
-
-    const uint32_t entry = rd32(&f[24]);
-    const uint32_t phoff = rd32(&f[28]);
-    const uint16_t phentsize = rd16(&f[42]);
-    const uint16_t phnum = rd16(&f[44]);
-    if (phentsize < 32 || phoff + static_cast<uint64_t>(phnum) * phentsize > f.size())
-        return bad("corrupt program header table");
-
     vuSync();
     bus_.reset();
-    ElfInfo info; info.entry = entry;
-    int loadedSegments = 0;
-    for (uint16_t i = 0; i < phnum; ++i) {
-        const uint8_t* ph = &f[phoff + i * phentsize];
-        if (rd32(ph) != 1) continue; // PT_LOAD only
-        const uint32_t offset = rd32(ph + 4), vaddr = rd32(ph + 8);
-        const uint32_t filesz = rd32(ph + 16), memsz = rd32(ph + 20);
-        if (static_cast<uint64_t>(offset) + filesz > f.size() || filesz > memsz)
-            return bad("segment points outside the file");
-        uint8_t* dst = bus_.hostPointer(vaddr, memsz ? memsz : 1);
-        if (!dst) return bad("segment does not fit in PS2 RAM");
-        std::memcpy(dst, &f[offset], filesz);
-        std::memset(dst + filesz, 0, memsz - filesz);
-        info.lowest = std::min(info.lowest, vaddr);
-        info.highest = std::max(info.highest, vaddr + memsz);
-        ++loadedSegments;
-    }
-    if (!loadedSegments) return bad("no loadable segments");
+    ElfInfo info;
+    if (!loadSegments(f, &info, nullptr, error)) return false;
+    const uint32_t entry = info.entry;
     {
         std::string hooks;
         if (cpu_.installLibHooks(info.lowest, info.highest, &hooks)) emit(hooks);
@@ -128,6 +100,11 @@ bool System::bootDisc(const std::string& path, std::string* error) {
     disc_ = std::move(disc);
     iso_ = std::move(iso);
     bootInfo_ = info;
+    if (iopk_) {
+        iopk_->dualLayer = iso_->dualLayer();
+        iopk_->layer1Start = iso_->layer1Start();
+        iopk_->discType = disc_->isDvd() ? 0x14 : 0x12;
+    }
     char buf[200];
     std::snprintf(buf, sizeof buf, "Disc: %s (%s), %s, %u sectors%s\n", info.gameId.c_str(),
                   iso_->volumeId().c_str(), disc_->isDvd() ? "DVD" : "CD", disc_->sectorCount(),
@@ -163,6 +140,11 @@ StopReason System::runFrame() {
         if (timerAt != ~0ull) slice = std::min<uint64_t>(slice, timerAt > now() ? timerAt - now() : 1);
         const uint64_t before = cpu_.instructionCount;
         StopReason r;
+        if (exec_.pending && !applyExec()) {
+            halted_ = true;
+            emit("CPU stopped: " + cpu_.errorMessage + "\n");
+            return StopReason::Error;
+        }
         if (idle_ && (cpu_.pc == kIdleStub || cpu_.pc == kIdleStub + 4) && userCalls_.empty()) {
             // Every thread waits: the idle stub would only spin ("b .") until the end of
             // the slice, and interrupts are delivered between slices, so skip it.

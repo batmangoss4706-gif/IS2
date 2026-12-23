@@ -30,6 +30,9 @@ public:
     void reset();
 
     // ---- hooks to the rest of the machine (set by System)
+    // True for modules whose work the host does (by the name inside the module, lower case).
+    std::function<bool(const std::string& name)> hostProvides;
+    uint32_t discType = 0x14;          // PS2 DVD (0x12: CD)
     std::function<void(const std::string&)> log;
     std::function<uint8_t*(uint32_t eeAddr, uint32_t bytes)> eeMemory;     // EE RAM pointer
     std::function<bool(uint32_t lsn, uint32_t count, uint8_t* out)> readSectors;
@@ -132,6 +135,33 @@ private:
     std::map<int, Sema> semas_;
     struct EventFlag { uint32_t bits, attr, option; std::deque<int> waiters; };
     std::map<int, EventFlag> events_;
+    struct Mailbox { uint32_t attr, option; std::deque<uint32_t> messages; std::deque<int> waiters; };
+    std::map<int, Mailbox> boxes_;
+    // Memory pools: fixed-size blocks (thfpool), any size (thvpool), and heaps (heaplib).
+    struct Pool {
+        uint32_t attr = 0, option = 0, block = 0, size = 0;     // block: fixed block size, 0 = any size
+        bool grows = false;
+        std::vector<std::pair<uint32_t, uint32_t>> areas;       // memory it hands out: { address, bytes }
+        std::map<uint32_t, uint32_t> used;                      // address -> bytes
+        std::deque<std::pair<int, uint32_t>> waiters;           // thread, bytes wanted
+        uint32_t take(uint32_t bytes);
+        uint32_t freeBytes() const;
+    };
+    std::map<uint32_t, Pool> pools_;                            // by id, or by address for heaps
+    bool giveBack(Pool& p, uint32_t addr);
+    // Alarms and vertical blank handlers: code called at a given time, in interrupt context.
+    struct Alarm { uint32_t func, arg, gp; uint64_t at; };
+    std::vector<Alarm> alarms_;
+    struct VblankHandler { uint32_t atEnd, func, arg, gp; };
+    std::vector<VblankHandler> vblankHandlers_;
+    uint64_t nextVblank_ = 0;
+    bool timedCalls();
+    uint64_t nextTimedCall() const;
+    // disc: read-finished callback, streaming
+    uint32_t cdCallback_ = 0, cdCallbackGp_ = 0, stLsn_ = 0, stSize_ = 0;
+    void cdDone(int reason);
+    bool readDisc(uint32_t lsn, uint32_t n, uint32_t buf);
+    uint32_t strtokNext_ = 0;
     void checkEventWaiters(int id);
 
     // interrupts
@@ -233,6 +263,7 @@ private:
     void libSifman(int fn); void libSifcmd(int fn); void libCdvdman(int fn); void libIoman(int fn);
     void libTimrman(int fn); void libVblank(int fn); void libThmsgbx(int fn); void libModload(int fn);
     void libDmacman(int fn);
+    void libPool(int fn, bool fixedSize); void libHeaplib(int fn);
     void libLibsd(int fn);
 
     // built-in libsd state (only for games without their own LIBSD.IRX)

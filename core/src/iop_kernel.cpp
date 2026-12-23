@@ -1,5 +1,6 @@
 // Recreated IOP kernel: modules, threads, synchronisation, interrupts, memory.
 // The host-implemented libraries are in iop_libs.cpp.
+#include <cctype>
 #include <cstdlib>
 #include "ps2core/iop_kernel.h"
 #include <algorithm>
@@ -19,6 +20,7 @@ const char* const kHostLibs[] = {
     "loadcore", "sysmem", "thbase", "thsemap", "thevent", "intrman", "sysclib", "stdio",
     "sifman", "sifcmd", "cdvdman", "ioman", "timrman", "vblank", "thmsgbx", "modload", "dmacman",
     "libsd",     // used only when no module on the IOP exports it (games that load rom0:LIBSD)
+    "heaplib", "thfpool", "thvpool",
 };
 constexpr int kNumHostLibs = sizeof(kHostLibs) / sizeof(kHostLibs[0]);
 }
@@ -31,7 +33,8 @@ void IopKernel::reset() {
     blocks_.clear();
     blocks_.push_back({kHeapStart, kRamSize - kHeapStart, false});
     threads_.clear(); current_ = -1; nextId_ = 1; readySeq_ = 0; needResched_ = false;
-    semas_.clear(); events_.clear();
+    semas_.clear(); events_.clear(); boxes_.clear(); pools_.clear(); alarms_.clear(); vblankHandlers_.clear(); nextVblank_ = 0;
+    cdCallback_ = stLsn_ = stSize_ = strtokNext_ = 0;
     handlers_.clear(); irqEnabled_ = 0; pendingIrqs_ = 0; intrEnabled_ = true; inInterrupt_ = false; intrStack_.clear();
     deferredCalls_.clear();
     for (HwTimer& t : timers_) t = HwTimer{};
@@ -209,6 +212,7 @@ void IopKernel::run(uint64_t cycles) {
         while (!deferredCalls_.empty() && !inInterrupt_) {
             auto f = deferredCalls_.front(); deferredCalls_.pop_front(); f();
         }
+        if (!inInterrupt_ && intrEnabled_ && (!alarms_.empty() || !vblankHandlers_.empty())) timedCalls();
         dispatchInterrupts();
         if (needResched_) schedule();
         const bool polling = current_ == pollThread_ && cycles_ < pollSkipTo_;
@@ -220,6 +224,7 @@ void IopKernel::run(uint64_t cycles) {
             for (const HwTimer& t : timers_) if (t.used && t.running) next = std::min(next, t.next);
             for (uint64_t d : dmaDoneAt_) if (d) next = std::min(next, d);
             next = std::min(next, spuCycles_ + 768);
+            if (intrEnabled_ && (!alarms_.empty() || !vblankHandlers_.empty())) next = std::min(next, nextTimedCall());
             cycles_ = std::max(cycles_ + 1, std::min(next, end));
             continue;
         }
@@ -361,6 +366,18 @@ bool IopKernel::loadModule(const std::string& name, const std::vector<uint8_t>& 
     const uint32_t modinfoOff = rd32(phoff + 4);
     const uint32_t entryRel = rd32(modinfoOff + 4), gpRel = rd32(modinfoOff + 8);
     const uint32_t textSize = rd32(modinfoOff + 12), dataSize = rd32(modinfoOff + 16), bssSize = rd32(modinfoOff + 20);
+    std::string internal;
+    for (uint32_t i = 0; i < 64 && modinfoOff + 26 + i < img.size() && img[modinfoOff + 26 + i]; ++i)
+        internal += static_cast<char>(img[modinfoOff + 26 + i]);
+    std::string lower = internal;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (hostProvides && hostProvides(lower)) {                  // a driver for hardware we stand in for
+        const int id = nextModuleId_++;
+        modules_.push_back({id, name, internal, 0, 0, 0, 0, 0});
+        if (log) log("[iop] " + name + " (" + internal + ") is built in\n");
+        if (done) done(id, 0);
+        return true;
+    }
     const uint32_t loadOff = rd32(phoff + 32 + 4), fileSz = rd32(phoff + 32 + 16), memSz = rd32(phoff + 32 + 20);
     const uint32_t total = std::max(memSz, textSize + dataSize + bssSize);
     const uint32_t base = alloc(total + 16);
@@ -407,9 +424,6 @@ bool IopKernel::loadModule(const std::string& name, const std::vector<uint8_t>& 
         }
     }
     const int id = nextModuleId_++;
-    std::string internal;
-    for (uint32_t i = 0; i < 64 && modinfoOff + 26 + i < img.size() && img[modinfoOff + 26 + i]; ++i)
-        internal += static_cast<char>(img[modinfoOff + 26 + i]);
     linkImports(base, textSize, name);
     if (log) {
         char buf[200];
@@ -491,6 +505,7 @@ bool IopKernel::loadModuleAt(uint32_t addr, const std::string& args, std::functi
 bool IopKernel::stopModule(int id, std::function<void(int32_t)> done) {
     for (const Module& m : modules_) {
         if (m.id != id) continue;
+        if (!m.size) { if (done) done(1); return true; }          // built in: "stopped"
         runModuleThread(m.name + " stop", m.entry, m.gp, static_cast<uint32_t>(-1), m.argBlock, id,
                         [done](int32_t, int32_t r) { if (done) done(r); });
         return true;
@@ -502,6 +517,7 @@ bool IopKernel::unloadModule(int id) {
     for (size_t i = 0; i < modules_.size(); ++i) {
         const Module m = modules_[i];
         if (m.id != id) continue;
+        if (!m.size) { modules_.erase(modules_.begin() + static_cast<long>(i)); return true; }
         auto inside = [&](uint32_t a) { a &= 0x1FFFFF; return a >= m.text && a < m.text + m.size; };
         servers_.erase(std::remove_if(servers_.begin(), servers_.end(), [&](const Server& s) { return inside(s.sd) || inside(s.func); }), servers_.end());
         libs_.erase(std::remove_if(libs_.begin(), libs_.end(), [&](const Library& l) { return !l.host && !l.funcs.empty() && inside(l.funcs[0]); }), libs_.end());
@@ -672,6 +688,9 @@ void IopKernel::callHostLib(int lib, int fn) {
     case 15: libModload(fn); break;
     case 16: libDmacman(fn); break;
     case 17: libLibsd(fn); break;
+    case 18: libHeaplib(fn); break;
+    case 19: libPool(fn, true); break;
+    case 20: libPool(fn, false); break;
     default: ret(0); break;
     }
 }

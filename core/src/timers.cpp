@@ -63,6 +63,7 @@ void System::timerEvents() {
 
 uint64_t System::nextTimerEvent() const {
     uint64_t next = ~0ull;
+    for (const Alarm& a : alarms_) if (a.due > now()) next = std::min(next, a.due);
     for (const Timer& t : timers_) next = std::min(next, t.eventCycle);
     return next;
 }

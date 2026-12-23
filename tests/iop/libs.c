@@ -1,0 +1,52 @@
+// A small IOP module that uses the recreated kernel libraries the way sound drivers do:
+// message boxes, memory pools, heaps, alarms, strtok. Built by build.sh, run by iop_unit.
+int CreateThread(), StartThread(), DelayThread(), SetAlarm(), CancelAlarm(), GetThreadId(), CreateMbx(), SendMbx(), ReceiveMbx(), PollMbx();
+int CreateFpl(), AllocateFpl(), pAllocateFpl(), FreeFpl(), CreateVpl(), pAllocateVpl(), FreeVpl(), DeleteVpl(), CreateHeap(), AllocHeapMemory(), FreeHeapMemory(), HeapTotalFreeSize(), DeleteHeap();
+int printf(const char*, ...); char* strtok(char*, const char*);
+int sceCdCallback(), sceCdRead(), RegisterVblankHandler(), ReleaseVblankHandler(), sceCdStInit(), sceCdStStart(), sceCdStRead();
+
+struct Msg { struct Msg* next; unsigned char prio, pad[3]; int value; };
+static int box, box2, fpl; static struct Msg m1, m2, m3; static volatile int got, order[4], nOrder, alarms, vblanks, cdDone, waited;
+static void receiver(void* a) {
+    struct Msg* m; (void)a;
+    for (;;) { if (ReceiveMbx(&m, box) == 0) { got += m->value; order[nOrder++ & 3] = m->value; } }
+}
+static void poolWaiter(void* a) { (void)a; waited = AllocateFpl(fpl); }
+static unsigned onAlarm(void* a) { alarms += (int)a; return alarms < 30 ? 36864 : 0; }   // every ms, three times
+static int onVblank(void* a) { vblanks += (int)a; return 1; }
+static void onCd(int reason) { cdDone = reason; }
+static unsigned buf[1024];
+
+int _start(int argc, char** argv) {
+    struct { unsigned attr, option; } mb = {0, 0}, mbp = {4, 0};
+    struct { unsigned attr, option; void* entry; unsigned stack, prio; } th = {0x02000000, 0, receiver, 0x800, 20};
+    struct { unsigned attr, option, block, count; } fp = {0, 0, 64, 2};
+    struct { unsigned attr, option, size; } vp = {0, 0, 0x1000};
+    unsigned clock[2] = {36864, 0};
+    struct Msg* m; int ok = 1, t, a, b, c, v; char text[] = "one, two,,three";
+    (void)argc; (void)argv;
+#define CHECK(x) if (!(x)) { printf("FAILED line %d\n", __LINE__); ok = 0; }
+    box = CreateMbx(&mb); box2 = CreateMbx(&mbp);
+    CHECK(box > 0 && box2 > 0 && PollMbx(&m, box) == -424);
+    t = CreateThread(&th); CHECK(t > 0); StartThread(t, 0); DelayThread(1000);
+    m1.value = 5; m2.value = 7; SendMbx(box, &m1); SendMbx(box, &m2); DelayThread(1000);
+    CHECK(got == 12 && order[0] == 5 && order[1] == 7);
+    m1.prio = 9; m2.prio = 3; m3.prio = 5; SendMbx(box2, &m1); SendMbx(box2, &m2); SendMbx(box2, &m3);
+    CHECK(PollMbx(&m, box2) == 0 && m == &m2); CHECK(PollMbx(&m, box2) == 0 && m == &m3); CHECK(PollMbx(&m, box2) == 0 && m == &m1);
+    fpl = CreateFpl(&fp); a = AllocateFpl(fpl); b = pAllocateFpl(fpl); CHECK(a && b && a != b && !pAllocateFpl(fpl));
+    th.entry = poolWaiter; t = CreateThread(&th); StartThread(t, 0); DelayThread(1000); CHECK(!waited);
+    CHECK(FreeFpl(fpl, a) == 0); DelayThread(1000); CHECK(waited == a); CHECK(FreeFpl(fpl, a + 4) != 0);
+    v = CreateVpl(&vp); a = pAllocateVpl(v, 1000); b = pAllocateVpl(v, 2000); c = pAllocateVpl(v, 2000);
+    CHECK(a && b && !c); CHECK(FreeVpl(v, a) == 0); CHECK(FreeVpl(v, b) == 0); CHECK(pAllocateVpl(v, 3500)); CHECK(DeleteVpl(v) == 0);
+    a = CreateHeap(0x800, 1); b = AllocHeapMemory(a, 1000); c = AllocHeapMemory(a, 4000); CHECK(a && b && c);
+    CHECK(FreeHeapMemory(a, b) == 0 && FreeHeapMemory(a, c) == 0 && HeapTotalFreeSize(a) > 0); DeleteHeap(a);
+    CHECK(SetAlarm(clock, onAlarm, (void*)10) == 0); DelayThread(10000); CHECK(alarms == 30);
+    CHECK(SetAlarm(clock, onAlarm, (void*)10) == 0 && CancelAlarm(onAlarm, (void*)10) == 0); DelayThread(5000); CHECK(alarms == 30);
+    RegisterVblankHandler(0, 16, onVblank, (void*)1); DelayThread(50000); CHECK(vblanks >= 2 && vblanks <= 4);
+    ReleaseVblankHandler(0, onVblank); a = vblanks; DelayThread(50000); CHECK(vblanks == a);
+    sceCdCallback(onCd); CHECK(sceCdRead(3, 1, buf, 0) == 1); DelayThread(100); CHECK(cdDone == 1 && buf[0] == 3);
+    sceCdStInit(16, 2, 0); sceCdStStart(10, 0); a = 1; CHECK(sceCdStRead(2, buf, 1, &a) == 2 && !a && buf[0] == 10 && buf[512] == 11);
+    CHECK(strtok(text, ", ")[0] == 'o' && strtok(0, ", ")[1] == 'w' && strtok(0, ", ")[4] == 'e' && !strtok(0, ", "));
+    printf(ok ? "libraries ok\n" : "libraries FAILED\n");
+    return ok ? 0 : 2;
+}

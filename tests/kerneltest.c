@@ -205,7 +205,7 @@ int main(void) {
     kcall(0x77, (unsigned)x3, 1, 0, 0);
     while (rpcEnds == before) {}
     SHOW("rpc call finished", 1);
-    SHOW("reply buffer written", reply[0] == 0 && reply[1] == 0);
+    SHOW("reply buffer written", reply[0] == 1 && reply[1] == 0);
 
     // WaitSema blocks until an interrupt handler signals the semaphore.
     struct Sema zero = {0, 1, 0, 0, 0, 0};

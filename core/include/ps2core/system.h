@@ -150,7 +150,28 @@ private:
     void handleSyscall(EE& ee);
     void kernelCall(EE& ee, int32_t number);
     void reportOnce(int32_t key, const std::string& message);
-    void resetKernel();
+    void resetKernel(bool keepIop = false);
+
+    // ---- starting programs, disc services, alarms (boot.cpp)
+    bool loadSegments(const std::vector<uint8_t>& file, ElfInfo* info, uint32_t* gp, std::string* error);
+    bool loadElfForGame(const std::string& path, uint32_t* entry, uint32_t* gp);
+    std::vector<std::string> readArgs(uint32_t argc, uint32_t argv);
+    void requestLoadExec(uint32_t path, uint32_t argc, uint32_t argv);
+    void requestExec(uint32_t entry, uint32_t gp, uint32_t argc, uint32_t argv);
+    bool applyExec();
+    struct ExecRequest { bool pending = false, load = false; std::vector<uint8_t> elf; std::vector<std::string> args; uint32_t entry = 0, gp = 0; };
+    ExecRequest exec_;
+    uint32_t execLow_ = 0xFFFFFFFFu, execHigh_ = 0;   // RAM filled by programs the game loaded itself
+    struct Alarm { uint32_t id, lines, callback, arg, gp; uint64_t due; };
+    std::vector<Alarm> alarms_;
+    uint32_t setAlarm(uint32_t lines, uint32_t callback, uint32_t arg);
+    uint32_t releaseAlarm(uint32_t id);
+    bool deliverAlarm();
+    std::string romFile(const std::string& lowerPath) const;
+    bool discToEe(uint32_t lsn, uint32_t count, uint32_t dest, uint32_t sectorSize);
+    bool cdService(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvSize);
+    uint32_t streamLsn_ = 0, streamSize_ = 0;
+    int searchLogged_ = 0;
 
     // Calling into game code from the "kernel" (interrupt handlers, custom syscalls).
     // The CPU state is saved, the function runs with $ra pointing at a trampoline,
@@ -223,7 +244,7 @@ private:
     uint32_t alarmIrqs_ = 0;
     bool hostPresented_ = false;
     uint64_t gsTraceFrame_ = ~0ull;
-    struct Pad { bool open = false, analog = false, pressure = false; uint32_t area = 0; };
+    struct Pad { bool open = false, analog = false, pressure = false, old = false; uint32_t area = 0; };
     Pad pads_[2];
     uint32_t padStatBuf_ = 0, padFrame_ = 0;
     void padUpdate();
@@ -356,7 +377,7 @@ private:
     std::vector<uint8_t> lastRpcPayload_;
     uint64_t rpcTraceFrom_ = ~0ull, rpcTraceTo_ = 0;
     int mcLogged_ = 0;
-    struct EeFile { uint32_t lba, size, pos; };
+    struct EeFile { uint32_t lba, size, pos; std::string data; };   // data: a file that isn't on the disc
     std::map<int, EeFile> eeFiles_;                  // FILEIO handles (disc files opened by the EE)
     int nextEeFd_ = 3, fileLogged_ = 0;
 public:
