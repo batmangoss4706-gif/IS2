@@ -790,7 +790,7 @@ uint64_t GS::drawTriangleT(const DrawState& st, const Vertex& v0, const Vertex& 
     // triangle only on its top or left side.
     auto topLeft = [&](float ax, float ay, float bx, float by) {
         const float dy = (by - ay) * sign, dx = (bx - ax) * sign;
-        return (dy == 0 && dx < 0) || dy > 0;
+        return (dy == 0 && dx > 0) || dy < 0;
     };
     const bool tl0 = topLeft(x1, y1, x2, y2), tl1 = topLeft(x2, y2, x0, y0), tl2 = topLeft(x0, y0, x1, y1);
     // Edge functions: w(px,py) = (bx-ax)*(py-ay) - (by-ay)*(px-ax), times sign.
@@ -1142,6 +1142,11 @@ bool GS::shadowed(const Surf& s) {
 }
 
 uint64_t GS::renderBatchGpu(const Batch& b) {
+    if (const int want = gpuRaster.load(std::memory_order_relaxed); want != gpuRasterAsked_) {
+        GS* self = const_cast<GS*>(this);
+        gpuFinish();
+        self->gpuRasterAsked_ = want; self->gpuRasterOn_ = gpu_->setRaster(want != 0);
+    }
     // Pages the pending primitives draw into, and pages they read textures from.
     uint64_t total = 0, pages[8] = {}, reads[8] = {};
     size_t start = 0, seen = 0;
@@ -2855,7 +2860,7 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
             const float sign = area > 0 ? 1.0f : -1.0f;
             auto topLeft = [&](float ax, float ay, float bx, float by) {
                 const float dy = (by - ay) * sign, dx = (bx - ax) * sign;
-                return (dy == 0 && dx < 0) || dy > 0;
+                return (dy == 0 && dx > 0) || dy < 0;
             };
             g.tl = (topLeft(x1, y1, x2, y2) ? 1u : 0u) | (topLeft(x2, y2, x0, y0) ? 2u : 0u) | (topLeft(x0, y0, x1, y1) ? 4u : 0u);
             const float e0[4] = {x1, y1, (x2 - x1) * sign, (y2 - y1) * sign};

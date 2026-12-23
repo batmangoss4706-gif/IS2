@@ -85,6 +85,7 @@ using ps2::AudioRing;
         self.multithreadedVU = YES;
         self.eeCycleRate = 2.0;
         self.gpuRenderer = YES;
+        self.gpuRaster = YES;
         self.eeBlocks = YES;
         self.vuLag = YES;
         self.autoSkip = YES;
@@ -313,16 +314,17 @@ using ps2::AudioRing;
             {
                 // Record each settings change in the session log.
                 char cfg[240];
-                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s | frame overlap %s | picture %s%s\n",
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | picture %s%s\n",
                          self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.autoSkip ? "auto" : "off",
-                         self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.vuLag ? "on" : "off",
-                         _display.smooth ? "smooth" : "pixels", _display.economy ? " (light, phone is hot)" : "");
+                         self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.gpuRaster ? " (3D hardware)" : "", self.vuLag ? "on" : "off",
+                         _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "");
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
             if (_sys->eeCycleRate() != self.eeCycleRate) _sys->setEeCycleRate(self.eeCycleRate);
             if (_sys->eeBlocks() != (bool)self.eeBlocks) _sys->setEeBlocks(self.eeBlocks);
             if (_sys->vuLag() != (bool)self.vuLag) _sys->setVuLag(self.vuLag);
+            _sys->setGpuRaster(self.gpuRaster);
             if (self.gpuRenderer && !_sys->gpuOn() && !_gpuFailed) {
                 std::string why;
                 if (!_sys->setGpu(true, &why)) {
@@ -389,12 +391,12 @@ using ps2::AudioRing;
                 statHost = ht;
                 busy = 0;
                 // What the crash and session logs report (Documents/CrashLogs).
-                char status[2048];
+                char status[2400];
                 snprintf(status, sizeof status,
                          "game %s | vblank %llu | frames %llu | %.1f fps | speed %.0f%% | EE pc %08x | GPU %s | EE blocks %s | EE %.0f%% VU1 %.0f%% GS %.0f%% IOP %.0f%%\n%s",
                          _sys->bootInfo().gameId.c_str(), (unsigned long long)vbl, (unsigned long long)frames, _fps.load(), _speed.load(),
                          _sys->cpu().pc, _sys->gpuOn() ? "on" : "off", _sys->eeBlocks() ? "on" : "off",
-                         _pEe.load(), _pVu.load(), _pGs.load(), _pIop.load(), _sys->dmaSummary().c_str());
+                         _pEe.load(), _pVu.load(), _pGs.load(), _pIop.load(), _sys->dmaSummary(false).c_str());
                 // Memory the app is charged for (what iOS kills apps over).
                 task_vm_info_data_t vm{}; mach_msg_type_number_t vmCount = TASK_VM_INFO_COUNT;
                 const double footMb = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vmCount) == KERN_SUCCESS
@@ -403,8 +405,9 @@ using ps2::AudioRing;
                 // heat: 0 normal, 1 warm, 2 hot (iOS starts slowing the chip down), 3 critical.
                 const int heat = (int)NSProcessInfo.processInfo.thermalState;
                 // While the phone is hot, the picture filter does less. Back after a minute of cooler running.
-                if (heat >= 2) { coolFor = 0; _display.economy = YES; }
-                else if (_display.economy && ++coolFor > 60) _display.economy = NO;
+                const int light = std::min(heat, 2);
+                if (light >= _display.economy) { coolFor = 0; _display.economy = light; }
+                else if (++coolFor > 60) { coolFor = 0; _display.economy = _display.economy - 1; }
                 // Energy the app's processor cores used (watts) and their time on the fast cores.
                 task_power_info_v2_data_t pw{}; mach_msg_type_number_t pwCount = TASK_POWER_INFO_V2_COUNT;
                 double watts = -1, fast = -1;

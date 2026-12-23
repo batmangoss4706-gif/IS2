@@ -414,6 +414,13 @@ public:
     // Mirrors, maps, damage and other textures a game renders are still drawn, as it may do
     // that only once.
     std::atomic<bool> behind{false};
+    std::atomic<bool> gpuRaster{!(std::getenv("PS2_GPU_RASTER") && *std::getenv("PS2_GPU_RASTER") == '0')};   // the GPU's own rasterizer; any thread
+    bool gpuRasterOn() const { return gpuRasterOn_; }
+    uint64_t gpuRasterRuns() const { return gpu_ ? gpu_->rasterRuns() : 0; }
+    uint64_t gpuRasterPasses() const { return gpu_ ? gpu_->rasterPasses() : 0; }
+private:
+    int gpuRasterAsked_ = -1; bool gpuRasterOn_ = false;
+public:
     uint64_t framesSkipped = 0, framesSeen = 0;
     void noteShown(const uint64_t* priv);         // at each vblank, in drawing order
 private:

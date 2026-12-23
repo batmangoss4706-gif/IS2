@@ -18,6 +18,10 @@ typedef unsigned uint; typedef unsigned char uchar; typedef unsigned long ulong;
 #define threadgroup __attribute__((address_space(3)))
 #define thread
 #define kernel
+#define vertex
+#define fragment
+typedef float float4 __attribute__((ext_vector_type(4)));
+#define float4(a, b, c, d) (float4){a, b, c, d}
 typedef uint uint2 __attribute__((ext_vector_type(2))); typedef uint uint4 __attribute__((ext_vector_type(4)));
 typedef uchar uchar4 __attribute__((ext_vector_type(4)));
 struct atomic_uint { uint v; };
@@ -33,6 +37,7 @@ template <class V> struct vecOf;
 #define uint4(x) __builtin_convertvector(x, ::uint4)
 '''
 # const constant would be doubled by the macro
+msl = msl.replace('constant RasterInfo&', '__attribute__((address_space(2))) const RasterInfo&')
 msl = msl.replace('constant RunInfo&', '__attribute__((address_space(2))) const RunInfo&')
 with tempfile.NamedTemporaryFile('w', suffix='.cpp', delete=False) as f: f.write(pre + msl)
 r = subprocess.run(['clang++', '-std=c++17', '-fsyntax-only', '-Wall', '-Wno-unknown-attributes', '-Wno-ignored-attributes', '-Wno-unused', '-Wno-c++11-narrowing', f.name])

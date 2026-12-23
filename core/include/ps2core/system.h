@@ -201,8 +201,15 @@ private:
     void collectGsFrame(bool wait);
     // With the VU1 thread, the vblank readout runs there; finished pictures come back here.
     std::mutex fbMutex_;
-    std::vector<uint32_t> fbNext_; uint32_t fbNextW_ = 0, fbNextH_ = 0;
-    std::atomic<bool> fbNextReady_{false};
+    // Finished pictures on their way to the EE thread, which takes one per vblank. Drawing is
+    // sometimes late and then catches up, so two can arrive at once: both are shown.
+    struct Picture { std::vector<uint32_t> px; uint32_t w = 0, h = 0; };
+    std::deque<Picture> fbNext_; std::vector<std::vector<uint32_t>> fbSpare_;
+    std::atomic<uint32_t> fbNextReady_{0};
+    int fbBacklog_ = 0;
+public:
+    uint64_t picturesLost = 0;                               // more than the queue holds
+private:
     void vuShowFrame(const uint64_t* priv);           // on the VU1 thread
     void takeAsyncFrame();                            // on the EE thread
     uint32_t fbW_ = 0, fbH_ = 0;
@@ -307,7 +314,7 @@ private:
     void gfxRecordFrame();
     void gfxEvent(uint8_t type, const void* data, uint32_t count, uint32_t bytes);
 public:
-    std::string dmaSummary();
+    std::string dmaSummary(bool exact = true);
 private:
 
     // ---- SIF (link to the IOP). The IOP itself isn't emulated yet: its side reports
@@ -367,6 +374,8 @@ public:
     void setFrameSkip(bool on) { frameSkip_ = on; }
     // The caller can't keep up with real time because of drawing: leave out every second game
     // frame until told otherwise (see GS::behind). Any thread.
+    // The GPU's own rasterizer (tile memory), or the compute kernel for everything.
+    void setGpuRaster(bool on) { gs_.gpuRaster.store(on, std::memory_order_relaxed); }
     double gpuBusySeconds() const { return gs_.gpuBusySeconds(); }
     void setBehind(bool on) { gs_.behind.store(on, std::memory_order_relaxed); }
     // EE block engine (decoded blocks instead of instruction-by-instruction); same results.

@@ -40,6 +40,7 @@ constant uint kFlagBits = 0x1FFFFFu;
 #define ONLY_SPRITE ((kFeatures & (1u << 24)) == 0u)
 #define ONLY_WIDE ((kFeatures & (1u << 26)) == 0u)
 #define NO_REGION ((kFeatures & (1u << 27)) == 0u)
+#define ONE_TARGET ((kFeatures & (1u << 28)) == 0u)
 constant uint PSMCT32 = 0x00, PSMCT24 = 0x01, PSMCT16 = 0x02, PSMCT16S = 0x0A, PSMT8 = 0x13, PSMT4 = 0x14,
               PSMT8H = 0x1B, PSMT4HL = 0x24, PSMT4HH = 0x2C, PSMZ32 = 0x30, PSMZ24 = 0x31, PSMZ16 = 0x32, PSMZ16S = 0x3A;
 constant uint kVramWords = 1u << 20;
@@ -288,7 +289,7 @@ inline void drawPrim(thread Pix& q, device uint* vram, device atomic_uint* va, d
     device const GpuState& p = states[pr.state];
     const uint flags = p.flags & (kFeatures | ~kFlagBits), mode = p.mode;
     const uint ux = uint(x), uy = uint(y);
-    if (q.target != p.target || (flags & kAlias) != 0) {
+    if (!ONE_TARGET && (q.target != p.target || (flags & kAlias) != 0)) {
         pixStore(q, vram, va, ux, uy);
         q.target = p.target; q.fmt = p.fmt & 0xFFFFu; q.fbp = p.fbp; q.fbw = p.fbw; q.zbp = p.zbp;
         q.c = readPixel(vram, q.fmt & 255u, q.fbp, q.fbw, ux, uy);
@@ -453,6 +454,60 @@ kernel void drawRun(device uint* vram [[buffer(0)]], device atomic_uint* va [[bu
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     pixStore(q, vram, va, uint(x), uint(y));
+}
+
+// ---- the same drawing with the GPU's own rasterizer (gs_metal.mm, RasterPass) ----
+// The hardware finds the pixels; the frame and depth buffer values live in tile memory for
+// as long as the same buffers are drawn to, instead of going back and forth to VRAM. The
+// pixel rules are drawPrim's. Overlapping primitives reach a pixel in order, as reading the
+// colour attachments ("framebuffer fetch") guarantees.
+struct RasterInfo { uint width, height, fmt, fbp; uint fbw, zbp, useZ, pad; int x0, y0, x1, y1; };
+struct TilePix { uint c [[color(0)]]; uint z [[color(1)]]; uint f [[color(2)]]; };   // f: 1 colour written, 2 depth written, 4 loaded
+struct RasterVertex { float4 pos [[position]]; uint prim [[flat]]; };
+inline float4 onScreen(float x, float y, constant RasterInfo& r) {
+    return float4(x / float(r.width) * 2.0f - 1.0f, 1.0f - y / float(r.height) * 2.0f, 0.0f, 1.0f);
+}
+// vid: primitive * 4 + corner. The GS takes its samples at a pixel's top left, the GPU in the middle.
+vertex RasterVertex primVertex(uint vid [[vertex_id]], constant RasterInfo& r [[buffer(2)]], device const GpuPrim* prims [[buffer(4)]]) {
+    device const GpuPrim& p = prims[vid >> 2];
+    const uint c = vid & 3u;
+    RasterVertex o;
+    o.prim = vid >> 2;
+    if (p.type == 0) o.pos = onScreen(p.e[c][0] + 0.5f, p.e[c][1] + 0.5f, r);
+    else o.pos = onScreen(float((c & 1u) ? p.x1 : p.x0), float((c & 2u) ? p.y1 : p.y0), r);
+    return o;
+}
+vertex RasterVertex rectVertex(uint c [[vertex_id]], constant RasterInfo& r [[buffer(2)]]) {
+    RasterVertex o;
+    o.prim = 0;
+    o.pos = onScreen(float((c & 1u) ? r.x1 : r.x0), float((c & 2u) ? r.y1 : r.y0), r);
+    return o;
+}
+fragment TilePix loadPixel(RasterVertex in [[stage_in]], TilePix t, device const uint* vram [[buffer(0)]], constant RasterInfo& r [[buffer(2)]]) {
+    if (t.f & 4u) return t;
+    const uint x = uint(in.pos.x), y = uint(in.pos.y);
+    t.c = readPixel(vram, r.fmt & 255u, r.fbp, r.fbw, x, y);
+    t.z = r.useZ ? readPixel(vram, (r.fmt >> 8) & 255u, r.zbp, r.fbw, x, y) : 0u;
+    t.f = 4u;
+    return t;
+}
+fragment TilePix drawPixel(RasterVertex in [[stage_in]], TilePix t, device uint* vram [[buffer(0)]], device atomic_uint* va [[buffer(1)]],
+                           constant RasterInfo& r [[buffer(2)]], device const GpuState* states [[buffer(3)]], device const GpuPrim* prims [[buffer(4)]],
+                           device const uint* pals [[buffer(5)]], device const uint* texels [[buffer(8)]], device const uint* snap [[buffer(9)]]) {
+    Pix q;
+    q.target = 0; q.fmt = r.fmt & 0xFFFFu; q.fbp = r.fbp; q.fbw = r.fbw; q.zbp = r.zbp;
+    q.c = t.c; q.z = t.z; q.haveZ = true; q.setC = false; q.setZ = false;
+    drawPrim(q, vram, va, snap, states, pals, texels, prims[in.prim], int(in.pos.x), int(in.pos.y));
+    t.c = q.c; t.z = q.z; t.f |= (q.setC ? 1u : 0u) | (q.setZ ? 2u : 0u);
+    return t;
+}
+fragment TilePix storePixel(RasterVertex in [[stage_in]], TilePix t, device uint* vram [[buffer(0)]], device atomic_uint* va [[buffer(1)]],
+                            constant RasterInfo& r [[buffer(2)]]) {
+    const uint x = uint(in.pos.x), y = uint(in.pos.y);
+    if (t.f & 2u) writePixel(vram, va, (r.fmt >> 8) & 255u, r.zbp, r.fbw, x, y, t.z);
+    if (t.f & 1u) writePixel(vram, va, r.fmt & 255u, r.fbp, r.fbw, x, y, t.c);
+    t.f = 0u;
+    return t;
 }
 
 // Copies 8 KB pages of VRAM (for runs that draw over what they sample).

@@ -581,6 +581,7 @@ private struct SettingsScreen: View {
     @AppStorage("eeFast") private var eeBlocks = true
     @AppStorage("vuLag") private var vuLag = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
+    @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
 
     var body: some View {
@@ -602,6 +603,7 @@ private struct SettingsScreen: View {
                 }
                 Section {
                     Toggle("Draw with the graphics chip", isOn: $gpuRenderer)
+                    Toggle("Cool drawing (3D hardware)", isOn: $gpuRaster).disabled(!gpuRenderer)
                     Toggle("Fast processor engine", isOn: $eeBlocks)
                     Toggle("Separate graphics thread", isOn: $vuThread)
                     Toggle("Work ahead", isOn: $vuLag)
@@ -625,6 +627,7 @@ private struct SettingsScreen: View {
         .onChange(of: autoSkip) { _, on in model.setAutoSkip(on) }
         .onChange(of: eeCycleRate) { _, rate in model.setEeCycleRate(rate) }
         .onChange(of: gpuRenderer) { _, on in model.setGpuRenderer(on) }
+        .onChange(of: gpuRaster) { _, on in model.setGpuRaster(on) }
         .onChange(of: eeBlocks) { _, on in model.setEeBlocks(on) }
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }

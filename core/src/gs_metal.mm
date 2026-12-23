@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -22,6 +23,8 @@ namespace {
 
 
 struct RunInfo { int32_t left, top; uint32_t tilesX, tilesY; };
+struct RasterInfo { uint32_t width, height, fmt, fbp, fbw, zbp, useZ, pad; int32_t x0, y0, x1, y1; };
+constexpr MTLPixelFormat kTileFormats[3] = {MTLPixelFormatR32Uint, MTLPixelFormatR32Uint, MTLPixelFormatR8Uint};
 
 class MetalRenderer : public GpuRenderer {
 public:
@@ -50,6 +53,7 @@ public:
         vram_ = [dev_ newBufferWithBytesNoCopy:vram length:bytes options:MTLResourceStorageModeShared deallocator:nil];
         if (!vram_) { if (why) *why = "VRAM can't be shared with the GPU"; return false; }
         queue_ = [dev_ newCommandQueue];
+        initRaster();
         return true;
     }
 
@@ -77,6 +81,7 @@ public:
     bool submitRun(const GpuRun& run) {
         if (!run.nPrims) return true;
         if (run.right <= run.left || run.bottom <= run.top) return true;
+        if (raster_ && rasterRun(run)) return true;
         // Bin the primitives into 32x32 tiles, keeping their order. The grid starts on a
         // multiple of 8, so an 8x8 threadgroup never shares a VRAM word with another.
         const int left = run.left & ~7, top = run.top & ~7;
@@ -107,16 +112,7 @@ public:
             !put(pals, run.pals, std::max<uint32_t>(1, run.nPals) * 256 * 4) || !put(tileStart, counts_.data(), counts_.size() * 4) ||
             !put(tileList, list_.data(), list_.size() * 4) || !put(texels, run.texels, static_cast<size_t>(run.nTexels) * 4)) return false;
         if (!openEncoder()) return false;
-        if (run.nSnap) {                                     // copy what the run samples and draws over
-            uint32_t pages[512];
-            const uint32_t n = std::min<uint32_t>(run.nSnap, 512);
-            for (uint32_t k = 0; k < n; ++k) pages[k] = run.snapPages[k];
-            [enc_ setComputePipelineState:copyPipe_];
-            [enc_ setBuffer:snap_ offset:0 atIndex:1];       // buffer 0 is VRAM already
-            [enc_ setBytes:pages length:n * 4 atIndex:2];
-            [enc_ dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(n) * 512, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            [enc_ setBuffer:vram_ offset:0 atIndex:1];
-        }
+        if (run.nSnap && !copySnap(run)) return false;
         [enc_ setComputePipelineState:pipeFor(gpuFeatures(run))];
         [enc_ setBytes:&info length:sizeof info atIndex:2];
         [enc_ setBuffer:states.buf offset:states.off atIndex:3];
@@ -148,28 +144,215 @@ public:
         return true;
     }
     double busySeconds() const override { return busy_; }
+    bool setRaster(bool on) override { raster_ = on && rasterOk_; return raster_; }
+    uint64_t rasterRuns() const override { return rasterRuns_; }
+    uint64_t rasterPasses() const override { return rasterPasses_; }
     int kernels() const override { int n = 1; for (const auto& p : pipes_) if (p.second) ++n; return n; }
     const char* name() const override { return name_.c_str(); }
     std::string name_;
 
 private:
-    bool openEncoder() {
+    bool openBuffer() {
         if (open_) return true;
         open_ = [queue_ commandBuffer];
+        if (!open_) return false;
+        openFirst_ = seq_ + 1; openRuns_ = 0;
+        return true;
+    }
+    bool openEncoder() {
+        if (enc_) return true;
+        if (!openBuffer()) return false;
+        closePass();
         enc_ = [open_ computeCommandEncoder];                // serial: each dispatch sees the ones before it
-        if (!open_ || !enc_) { open_ = nil; enc_ = nil; return false; }
+        if (!enc_) return false;
         [enc_ setBuffer:vram_ offset:0 atIndex:0];
         [enc_ setBuffer:vram_ offset:0 atIndex:1];
         [enc_ setBuffer:snap_ offset:0 atIndex:9];
         [enc_ setThreadgroupMemoryLength:16 atIndex:0];      // one bit for each of 128 primitives
-        openFirst_ = seq_ + 1; openRuns_ = 0;
         return true;
     }
+
+    // ---- the GPU's own rasterizer (see the end of the shader) ----
+    struct TilePipes { id<MTLRenderPipelineState> load = nil, store = nil; };
+    struct RasterVariants { std::mutex m; int building = 0; std::unordered_map<uint32_t, id<MTLRenderPipelineState>> ready; };
+    static id<MTLRenderPipelineState> rasterPipe(id<MTLDevice> dev, id<MTLLibrary> lib, NSString* vertex, NSString* fragment, uint32_t features, NSError** err) {
+        MTLFunctionConstantValues* c = [MTLFunctionConstantValues new];
+        [c setConstantValue:&features type:MTLDataTypeUInt atIndex:0];
+        id<MTLFunction> v = [lib newFunctionWithName:vertex constantValues:c error:err], f = [lib newFunctionWithName:fragment constantValues:c error:err];
+        if (!v || !f) return nil;
+        MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = v; d.fragmentFunction = f;
+        for (int k = 0; k < 3; ++k) d.colorAttachments[k].pixelFormat = kTileFormats[k];
+        return [dev newRenderPipelineStateWithDescriptor:d error:err];
+    }
+    void initRaster() {
+        if (![dev_ supportsFamily:MTLGPUFamilyApple4]) { rasterWhy_ = "not an Apple GPU"; return; }   // reads tile memory
+        NSError* err = nil;
+        // Pixels in and out of tile memory: one version for 32/24-bit buffers, one for all.
+        bool ok = true;
+        for (int odd = 0; odd < 2 && ok; ++odd) {
+            const uint32_t features = odd ? kGsAllFeatures & ~kGsSwitches : 0u;
+            tilePipes_[odd].load = rasterPipe(dev_, lib_, @"rectVertex", @"loadPixel", features, &err);
+            tilePipes_[odd].store = rasterPipe(dev_, lib_, @"rectVertex", @"storePixel", features, &err);
+            ok = tilePipes_[odd].load && tilePipes_[odd].store;
+        }
+        if (ok) allRaster_ = rasterPipe(dev_, lib_, @"primVertex", @"drawPixel", kGsAllFeatures & ~kGsSwitches, &err);
+        rasterOk_ = allRaster_ != nil;
+        if (!rasterOk_) rasterWhy_ = err ? err.localizedDescription.UTF8String : "no pipeline";
+        raster_ = rasterOk_;
+    }
+    // As pipeFor: slimmed-down versions, made in the background one at a time.
+    id<MTLRenderPipelineState> rasterPipeFor(uint32_t features) {
+        const auto it = rasterReady_.find(features);
+        if (it != rasterReady_.end() && it->second) return it->second;
+        std::shared_ptr<RasterVariants> v = rasterVariants_;
+        {
+            std::lock_guard<std::mutex> lk(v->m);
+            if (it != rasterReady_.end()) {
+                const auto r = v->ready.find(features);
+                if (r == v->ready.end()) return allRaster_;
+                return it->second = r->second ? r->second : allRaster_;
+            }
+            if (rasterReady_.size() >= 64 || v->building > 0) return allRaster_;
+            ++v->building;
+        }
+        rasterReady_[features] = nil;
+        id<MTLDevice> dev = dev_; id<MTLLibrary> lib = lib_;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
+            id<MTLRenderPipelineState> p = rasterPipe(dev, lib, @"primVertex", @"drawPixel", features, nullptr);
+            std::lock_guard<std::mutex> lk(v->m);
+            --v->building;
+            v->ready[features] = p;
+        } });
+        return allRaster_;
+    }
+    bool openPass(const RasterPart& part) {
+        if (renc_ && part.fbp == pass_.fbp && part.fbw == pass_.fbw && part.fpsm == pass_.fpsm &&
+            (!part.useZ || (pass_.useZ && part.zbp == pass_.zbp && part.zpsm == pass_.zpsm)) && part.right <= passW_ && part.bottom <= passH_) {
+            pass_.left = std::min(pass_.left, part.left); pass_.top = std::min(pass_.top, part.top);
+            pass_.right = std::max(pass_.right, part.right); pass_.bottom = std::max(pass_.bottom, part.bottom);
+            return true;
+        }
+        if (!openBuffer()) return false;
+        closePass();
+        if (enc_) { [enc_ endEncoding]; enc_ = nil; }
+        pass_ = part;
+        // Tile memory only: these pictures never exist in main memory.
+        rasterSize(part, passW_, passH_);
+        const uint32_t size = static_cast<uint32_t>(passW_) << 16 | static_cast<uint32_t>(passH_);
+        auto& tex = tiles_[size];
+        for (int k = 0; k < 3 && !tex[k]; ++k) {
+            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kTileFormats[k] width:static_cast<NSUInteger>(passW_) height:static_cast<NSUInteger>(passH_) mipmapped:NO];
+            d.usage = MTLTextureUsageRenderTarget;
+            d.storageMode = MTLStorageModeMemoryless;
+            tex[k] = [dev_ newTextureWithDescriptor:d];
+        }
+        if (!tex[2]) return false;
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        for (int k = 0; k < 3; ++k) {
+            rp.colorAttachments[k].texture = tex[k];
+            rp.colorAttachments[k].loadAction = k == 2 ? MTLLoadActionClear : MTLLoadActionDontCare;
+            rp.colorAttachments[k].storeAction = MTLStoreActionDontCare;
+        }
+        rp.colorAttachments[2].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        renc_ = [open_ renderCommandEncoderWithDescriptor:rp];
+        if (!renc_) return false;
+        ++rasterPasses_;
+        [renc_ setFragmentBuffer:vram_ offset:0 atIndex:0];
+        [renc_ setFragmentBuffer:vram_ offset:0 atIndex:1];
+        [renc_ setFragmentBuffer:snap_ offset:0 atIndex:9];
+        [renc_ setCullMode:MTLCullModeNone];
+        return true;
+    }
+    const TilePipes& tilePipe() const {
+        auto wide = [](uint32_t psm) { return psm == 0x00 || psm == 0x01 || psm == 0x30 || psm == 0x31; };
+        return tilePipes_[wide(pass_.fpsm) && (!pass_.useZ || wide(pass_.zpsm)) ? 0 : 1];
+    }
+    void passInfo(int x0, int y0, int x1, int y1) {
+        const RasterInfo r{static_cast<uint32_t>(passW_), static_cast<uint32_t>(passH_), pass_.fpsm | (pass_.zpsm << 8), pass_.fbp, pass_.fbw, pass_.zbp,
+                           pass_.useZ ? 1u : 0u, 0, x0, y0, x1, y1};
+        [renc_ setVertexBytes:&r length:sizeof r atIndex:2];
+        [renc_ setFragmentBytes:&r length:sizeof r atIndex:2];
+    }
+    // What was drawn goes back to VRAM, and the pass ends.
+    void closePass() {
+        if (!renc_) return;
+        [renc_ setRenderPipelineState:tilePipe().store];
+        passInfo(pass_.left, pass_.top, pass_.right, pass_.bottom);
+        [renc_ drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [renc_ endEncoding];
+        renc_ = nil;
+    }
+    bool rasterRun(const GpuRun& run) {
+        if (!rasterParts(run, parts_)) return false;
+        if (run.right > 2048 || run.bottom > 2048) return false;
+        Slice states, prims, pals, texels, index;
+        if (!put(states, run.states, run.nStates * sizeof(GpuState)) || !put(prims, run.prims, run.nPrims * sizeof(GpuPrim)) ||
+            !put(pals, run.pals, std::max<uint32_t>(1, run.nPals) * 256 * 4) || !put(texels, run.texels, static_cast<size_t>(run.nTexels) * 4) ||
+            !put(index, nullptr, run.nPrims * 6ull * 4)) return false;
+        // Textures sampled straight from VRAM may be what an open pass has drawn and not stored yet.
+        bool readsVram = run.nSnap != 0;
+        for (uint32_t i = 0; i < run.nStates; ++i) readsVram |= (run.states[i].flags & kGsTexVram) != 0;
+        if (readsVram) closePass();
+        if (run.nSnap && !copySnap(run)) return false;
+        id<MTLRenderPipelineState> pipe = rasterPipeFor(gpuFeatures(run) & ~kGsSwitches);
+        uint32_t* const idx = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(index.buf.contents) + index.off);
+        uint32_t n = 0;
+        for (const RasterPart& part : parts_) {
+            if (!openPass(part)) return false;               // (nothing of this part is queued then)
+            [renc_ setRenderPipelineState:tilePipe().load];
+            passInfo(part.left, part.top, part.right, part.bottom);
+            [renc_ drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            const uint32_t from = n;
+            for (uint32_t i = part.first; i < part.first + part.count; ++i) {
+                const uint32_t v = i * 4;
+                idx[n] = v; idx[n + 1] = v + 1; idx[n + 2] = v + 2; n += 3;
+                if (run.prims[i].type != 0) { idx[n] = v + 2; idx[n + 1] = v + 1; idx[n + 2] = v + 3; n += 3; }
+            }
+            [renc_ setRenderPipelineState:pipe];
+            [renc_ setVertexBuffer:prims.buf offset:prims.off atIndex:4];
+            [renc_ setFragmentBuffer:states.buf offset:states.off atIndex:3];
+            [renc_ setFragmentBuffer:prims.buf offset:prims.off atIndex:4];
+            [renc_ setFragmentBuffer:pals.buf offset:pals.off atIndex:5];
+            [renc_ setFragmentBuffer:texels.buf offset:texels.off atIndex:8];
+            [renc_ drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:n - from indexType:MTLIndexTypeUInt32
+                             indexBuffer:index.buf indexBufferOffset:index.off + from * 4ull];
+        }
+        ++rasterRuns_;
+        queued();
+        return true;
+    }
+    bool copySnap(const GpuRun& run) {                       // copy what the run samples and draws over
+        if (!openEncoder()) return false;
+        uint32_t pages[512];
+        const uint32_t n = std::min<uint32_t>(run.nSnap, 512);
+        for (uint32_t k = 0; k < n; ++k) pages[k] = run.snapPages[k];
+        [enc_ setComputePipelineState:copyPipe_];
+        [enc_ setBuffer:snap_ offset:0 atIndex:1];           // buffer 0 is VRAM already
+        [enc_ setBytes:pages length:n * 4 atIndex:2];
+        [enc_ dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(n) * 512, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc_ setBuffer:vram_ offset:0 atIndex:1];
+        return true;
+    }
+    bool raster_ = false, rasterOk_ = false;
+    std::string rasterWhy_;
+    id<MTLRenderPipelineState> allRaster_ = nil;
+    TilePipes tilePipes_[2];                                 // [1]: formats other than 32/24-bit
+    std::unordered_map<uint32_t, id<MTLRenderPipelineState>> rasterReady_;
+    std::shared_ptr<RasterVariants> rasterVariants_ = std::make_shared<RasterVariants>();
+    std::unordered_map<uint32_t, std::array<id<MTLTexture>, 3>> tiles_;
+    id<MTLRenderCommandEncoder> renc_ = nil;                 // the open pass...
+    RasterPart pass_{};                                      // ...its buffers and the pixels it covers so far
+    int passW_ = 0, passH_ = 0;
+    std::vector<RasterPart> parts_;
+    uint64_t rasterRuns_ = 0, rasterPasses_ = 0;
+
     void queued() {                                          // one more run in the open command buffer
         ++seq_; ++openRuns_;
         while (!flights_.empty() && flights_.front().cb.status >= MTLCommandBufferStatusCompleted) retire();
         // Send it when the GPU has nothing to do, or enough has piled up.
-        if (flights_.empty() || openRuns_ >= 32 || openBytes_ > (24u << 20)) commitOpen();
+        // (With the rasterizer a few are worth waiting for: their pixels can stay in tile memory.)
+        if ((flights_.empty() && (!renc_ || openRuns_ >= 4)) || openRuns_ >= 32 || openBytes_ > (24u << 20)) commitOpen();
         // Keep the memory queued bounded.
         while (flights_.size() > 6) { [flights_.front().cb waitUntilCompleted]; retire(); }
     }
@@ -257,7 +440,8 @@ private:
     }
     void commitOpen() {
         if (!open_) return;
-        [enc_ endEncoding];
+        closePass();
+        if (enc_) [enc_ endEncoding];
         [open_ commit];
         Flight f; f.cb = open_; f.first = openFirst_; f.chunks.swap(openChunks_);
         flights_.push_back(std::move(f));

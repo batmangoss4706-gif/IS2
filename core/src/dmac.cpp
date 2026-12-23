@@ -815,7 +815,8 @@ std::string System::gsTimingSummary() const {
                   (unsigned long long)gs_.gpuWaitCount[2], gs_.gpuWaitFor[2], (unsigned long long)gs_.gpuWaitCount[3], gs_.gpuWaitFor[3],
                   (unsigned long long)gs_.gpuUploads, (unsigned long long)gs_.gpuShadowReads);
     out += b;
-    std::snprintf(b, sizeof b, " | EE waits:");
+    std::snprintf(b, sizeof b, " | hardware rasterizer: %s, %llu runs in %llu passes, pictures lost %llu | EE waits:", gs_.gpuRasterOn() ? "on" : "off",
+                  (unsigned long long)gs_.gpuRasterRuns(), (unsigned long long)gs_.gpuRasterPasses(), (unsigned long long)picturesLost);
     out += b;
     for (int i = 0; i < kVsCount; ++i)
         if (vuSyncWait[i] > 0.01) { std::snprintf(b, sizeof b, " [%d] %llux %.2fs", i, (unsigned long long)vuSyncs[i], vuSyncWait[i]); out += b; }
@@ -824,8 +825,8 @@ std::string System::gsTimingSummary() const {
     return out;
 }
 
-std::string System::dmaSummary() {
-    vuSync();
+std::string System::dmaSummary(bool exact) {
+    if (exact) vuSync();                                     // (waits for all drawing: never while playing)
     std::string out = "dma:";
     char buf[96];
     if (disc_) {

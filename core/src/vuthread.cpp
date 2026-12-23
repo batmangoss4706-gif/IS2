@@ -149,10 +149,12 @@ void System::vuShowFrame(const uint64_t* priv) {
     // for it only if there is another one to read out.)
     std::vector<uint32_t> pic;
     uint32_t w = 0, h = 0;
+    { std::lock_guard<std::mutex> lock(fbMutex_); if (!fbSpare_.empty()) { pic = std::move(fbSpare_.back()); fbSpare_.pop_back(); } }
     if (gs_.takeDisplay(pic, w, h, fresh)) {
         std::lock_guard<std::mutex> lk(fbMutex_);
-        fbNext_.swap(pic); fbNextW_ = w; fbNextH_ = h;
-        fbNextReady_.store(true, std::memory_order_release);
+        if (fbNext_.size() >= 3) { fbSpare_.push_back(std::move(fbNext_.front().px)); fbNext_.pop_front(); ++picturesLost; }
+        fbNext_.push_back({std::move(pic), w, h});
+        fbNextReady_.store(static_cast<uint32_t>(fbNext_.size()), std::memory_order_release);
     }
     if (!fresh) return;
     gs_.drewSinceRead = false;
@@ -187,8 +189,15 @@ void System::gsDisplayMarker(const uint64_t* priv) {
 void System::takeAsyncFrame() {
     if (!fbNextReady_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(fbMutex_);
-    fb_.swap(fbNext_); fbW_ = fbNextW_; fbH_ = fbNextH_;
-    fbNextReady_.store(false, std::memory_order_relaxed);
+    if (fbNext_.empty()) return;
+    // A queue that never empties (a game with a new picture every vblank) would only be a
+    // delay: after half a second, one is left out.
+    fbBacklog_ = fbNext_.size() > 1 ? fbBacklog_ + 1 : 0;
+    if (fbBacklog_ >= 30) { fbBacklog_ = 0; fbNext_.pop_front(); ++picturesLost; }
+    fb_.swap(fbNext_.front().px); fbW_ = fbNext_.front().w; fbH_ = fbNext_.front().h;
+    if (fbSpare_.size() < 4) fbSpare_.push_back(std::move(fbNext_.front().px));
+    fbNext_.pop_front();
+    fbNextReady_.store(static_cast<uint32_t>(fbNext_.size()), std::memory_order_relaxed);
     ++frames_;
     ++gsFramesShown_;
 }

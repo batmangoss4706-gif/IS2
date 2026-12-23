@@ -29,6 +29,7 @@ final class EmulatorModel: ObservableObject {
     func setVuLag(_ on: Bool) { emulator.vuLag = on }
     func setSmoothPicture(_ on: Bool) { emulator.display.smooth = on }
     func setGpuRenderer(_ on: Bool) { emulator.gpuRenderer = on }
+    func setGpuRaster(_ on: Bool) { emulator.gpuRaster = on }
     private var statsTimer: Timer?
     private var pendingLog = ""
 

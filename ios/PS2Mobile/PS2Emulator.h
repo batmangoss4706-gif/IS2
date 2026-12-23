@@ -25,6 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic) BOOL vuLag;
 /// Draw with Metal on the GPU instead of the CPU (applied between frames).
 @property (atomic) BOOL gpuRenderer;
+/// With it: use the GPU's own 3D hardware and tile memory where possible, instead of a compute
+/// program for everything (cooler; the pictures are the same).
+@property (atomic) BOOL gpuRaster;
 /// Whether drawing is on the GPU now (false if Metal couldn't be set up).
 @property (atomic, readonly) BOOL gpuActive;
 

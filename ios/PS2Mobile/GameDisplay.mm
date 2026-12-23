@@ -23,6 +23,7 @@ constexpr int kSlots = 3;
     dispatch_semaphore_t _free;                  // free slots in _frames
     int _next;
     std::atomic<bool> _background;
+    std::atomic<int> _economy;
     std::atomic<uint64_t> _shown, _dropped, _gpuMicros;
     std::mutex _paceMutex;                       // for the three below
     double _lastOnScreen, _longest;
@@ -99,10 +100,17 @@ constexpr int kSlots = 3;
     _even = _total = 0; _longest = 0;
 }
 
+- (int)economy { return _economy.load(); }
+- (void)setEconomy:(int)level {
+    if (_economy.exchange(level) == level) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self setNeedsLayout]; });
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
-    const CGFloat scale = self.window ? self.window.screen.nativeScale : 3.0;
-    self.contentScaleFactor = scale;
+    const CGFloat native = self.window ? self.window.screen.nativeScale : 3.0;
+    self.contentScaleFactor = native;
+    const CGFloat scale = _economy > 0 ? MIN(native, 2.0) : native;      // iOS stretches it the rest of the way
     const CGSize size = CGSizeMake(MAX(1, round(self.bounds.size.width * scale)), MAX(1, round(self.bounds.size.height * scale)));
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
     if (!CGSizeEqualToSize(layer.drawableSize, size)) layer.drawableSize = size;
@@ -150,7 +158,7 @@ constexpr int kSlots = 3;
         [e endEncoding];
     };
     BOOL smooth = self.smooth && _smoothPipe && _enlargePipe && _sharpenPipe;
-    const BOOL soft = smooth && self.economy && _softPipe;
+    const BOOL soft = smooth && _economy >= 2 && _softPipe;
     if (smooth) {
         _clean = [self textureLike:_clean width:frame.width height:frame.height format:MTLPixelFormatRGB10A2Unorm target:YES];
         if (!soft) _big = [self textureLike:_big width:W height:H format:MTLPixelFormatRGB10A2Unorm target:YES];

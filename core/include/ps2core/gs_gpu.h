@@ -77,6 +77,7 @@ enum : uint32_t {
     kGsHasTri = 1u << 24, kGsHasSprite = 1u << 25,
     kGsOddFormat = 1u << 26,                      // buffers or VRAM textures that aren't 32/24-bit
     kGsRegionWrap = 1u << 27,                     // region clamp/repeat
+    kGsSwitches = 1u << 28,                       // pixels move between buffers within a run (the compute kernel only)
     kGsAllFeatures = ~0u,
 };
 inline uint32_t gpuFeatures(const GpuRun& run) {
@@ -93,10 +94,59 @@ inline uint32_t gpuFeatures(const GpuRun& run) {
     // Only the costly parts are told apart, so that a handful of versions covers a game.
     const uint32_t rare = kGsPabe | kGsFba | kGsAem | kGsDate | kGsDatm | kGsAlias | kGsFb16 | kGsRegionWrap | kGsOddFormat;
     const uint32_t cheap = kGsFst | kGsAbe | kGsLinear | kGsTcc | kGsColclamp | kGsZmsk | kGsGouraud;
-    f |= vramFmt | cheap;
+    f |= vramFmt | cheap | kGsSwitches;
     if (f & rare) f |= rare;
     if (f & kGsTexSnap) f |= kGsTexVram;
     return f;
+}
+
+// A stretch of a run's primitives that all draw into the same buffers: what the hardware
+// rasterizer can do in one go, with the pixels in tile memory.
+struct RasterPart {
+    uint32_t first, count;                        // primitives
+    uint32_t fbp, fbw, fpsm, zbp, zpsm;
+    bool useZ;
+    int32_t left, top, right, bottom;
+    bool sameBuffers(const RasterPart& o) const {
+        return fbp == o.fbp && fbw == o.fbw && fpsm == o.fpsm && useZ == o.useZ && (!useZ || (zbp == o.zbp && zpsm == o.zpsm));
+    }
+};
+// Cuts a run into parts. False: leave it to the compute kernel (frame and depth buffer in
+// the same place, or buffers changing all the time).
+template <class Parts> inline bool rasterParts(const GpuRun& run, Parts& out) {
+    out.clear();
+    uint32_t last = ~0u;
+    for (uint32_t i = 0; i < run.nPrims; ++i) {
+        const GpuPrim& p = run.prims[i];
+        const GpuState& s = run.states[p.state];
+        if (p.state != last) {
+            last = p.state;
+            if (s.flags & kGsAlias) return false;
+            const bool z = (s.flags & kGsZte) && (((s.mode >> 5) & 3) >= 2 || !(s.flags & kGsZmsk));
+            const uint32_t fpsm = s.fmt & 255, zpsm = (s.fmt >> 8) & 255;
+            bool joins = false;
+            if (!out.empty()) {
+                RasterPart& r = out.back();
+                joins = r.fbp == s.fbp && r.fbw == s.fbw && r.fpsm == fpsm && (!z || !r.useZ || (r.zbp == s.zbp && r.zpsm == zpsm));
+                if (joins && z && !r.useZ) { r.useZ = true; r.zbp = s.zbp; r.zpsm = zpsm; }
+            }
+            if (!joins) {
+                if (out.size() >= 24) return false;
+                out.push_back({i, 0, s.fbp, s.fbw, fpsm, s.zbp, zpsm, z, p.x0, p.y0, p.x1, p.y1});
+            }
+        }
+        RasterPart& r = out.back();
+        ++r.count;
+        if (p.x0 < r.left) r.left = p.x0;
+        if (p.y0 < r.top) r.top = p.y0;
+        if (p.x1 > r.right) r.right = p.x1;
+        if (p.y1 > r.bottom) r.bottom = p.y1;
+    }
+    // A pass costs something to begin and end. Small jobs (copies in strips, a pixel read back
+    // for a lens flare) are done quicker by the compute kernel, in one go.
+    uint64_t area = 0;
+    for (const RasterPart& r : out) area += static_cast<uint64_t>(r.right - r.left) * static_cast<uint64_t>(r.bottom - r.top);
+    return area >= 4096 * out.size() && !(out.size() >= 4 && area < 32768 * out.size());
 }
 
 class GpuRenderer {
@@ -122,6 +172,20 @@ public:
     virtual double busySeconds() const { return 0; }
     // How many versions of the kernel are in use (see gpuFeatures).
     virtual int kernels() const { return 0; }
+    // Use the GPU's own rasterizer where possible (true), or the compute kernel for everything.
+    // Returns whether the rasterizer is used from now on. passes(): how many times pixels went into tile memory.
+    virtual bool setRaster(bool on) { (void)on; return false; }
+    virtual uint64_t rasterRuns() const { return 0; }
+    virtual uint64_t rasterPasses() const { return 0; }
+    // The size of the picture a pass needs for a part.
+    static void rasterSize(const RasterPart& p, int& w, int& h) {
+        // A whole screen's buffer: the next runs probably draw elsewhere in it.
+        const bool screen = p.fbw * 64 >= 448 && p.right <= static_cast<int>(p.fbw) * 64 && p.right - p.left >= 64;
+        w = ((screen ? static_cast<int>(p.fbw) * 64 : p.right) + 63) & ~63;
+        h = ((screen && p.bottom < 448 ? 448 : p.bottom) + 63) & ~63;
+        if (w > 2048) w = 2048;
+        if (h > 2048) h = 2048;
+    }
     virtual const char* name() const = 0;
     // vram must stay valid and page aligned, bytes a multiple of the page size.
     static std::unique_ptr<GpuRenderer> create(uint32_t* vram, size_t bytes, std::string* why);
