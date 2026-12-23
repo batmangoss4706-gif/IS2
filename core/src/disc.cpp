@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <sys/types.h>
@@ -79,9 +80,67 @@ bool parseRecord(const uint8_t* r, DiscFile* out) {
 Disc::~Disc() { close(); }
 
 void Disc::close() {
+    for (std::FILE* f : parts_) if (f != file_) std::fclose(f);
+    parts_.clear(); extents_.clear();
+    if (recordTo_) std::fclose(recordTo_);
+    recordTo_ = nullptr; recorded_.clear();
     if (file_) std::fclose(file_);
     file_ = nullptr;
     sectors_ = 0;
+}
+
+// ---- partial discs: "IS2DISC1", sector count, then [lba, count, count * 2048 bytes]... ----
+
+static const char kPartialMagic[8] = {'I', 'S', '2', 'D', 'I', 'S', 'C', '1'};
+
+void Disc::record(uint32_t lba, uint32_t count) {
+    constexpr uint32_t kAhead = 48;                // timing differs a little from run to run
+    constexpr uint64_t kPartBytes = 380ull << 20;
+    const uint32_t end = std::min(sectors_, lba + count + kAhead);
+    std::vector<uint8_t> buf;
+    for (uint32_t a = lba; a < end;) {
+        if (recorded_[a]) { ++a; continue; }
+        uint32_t b = a;
+        while (b < end && !recorded_[b]) ++b;
+        buf.resize(static_cast<size_t>(b - a) * kSectorSize);
+        if (!readAt(static_cast<uint64_t>(a) * kSectorSize, buf.data(), buf.size())) return;
+        if (!recordTo_ || recordBytes_ + buf.size() > kPartBytes) {
+            if (recordTo_) std::fclose(recordTo_);
+            recordTo_ = std::fopen((recordPath_ + "." + std::to_string(++recordPart_)).c_str(), "wb");
+            if (!recordTo_) { recorded_.clear(); return; }
+            std::fwrite(kPartialMagic, 1, 8, recordTo_);
+            std::fwrite(&sectors_, 4, 1, recordTo_);
+            recordBytes_ = 12;
+        }
+        const uint32_t head[2] = {a, b - a};
+        std::fwrite(head, 4, 2, recordTo_);
+        std::fwrite(buf.data(), 1, buf.size(), recordTo_);
+        recordBytes_ += 8 + buf.size();
+        for (; a < b; ++a) recorded_[a] = true;
+    }
+}
+
+bool Disc::openPartial(const std::string& path, std::string* error) {
+    const std::string base = path.size() > 2 && path[path.size() - 2] == '.' ? path.substr(0, path.size() - 1) : path + ".";
+    for (uint32_t n = 1;; ++n) {
+        std::FILE* f = n == 1 ? file_ : openUtf8(base + std::to_string(n));
+        if (!f) break;
+        parts_.push_back(f);
+        uint64_t off = 12;
+        for (;;) {
+            uint32_t head[2];
+            if (seek64(f, static_cast<FileOffset>(off), SEEK_SET) != 0 || std::fread(head, 4, 2, f) != 2) break;
+            extents_.push_back({head[0], head[1], n - 1, off + 8});
+            off += 8 + static_cast<uint64_t>(head[1]) * kSectorSize;
+        }
+        if (n == 1) { seek64(f, 8, SEEK_SET); if (std::fread(&sectors_, 4, 1, f) != 1) break; }
+    }
+    std::sort(extents_.begin(), extents_.end(), [](const Extent& a, const Extent& b) { return a.lba < b.lba; });
+    rawSectorSize_ = kSectorSize; dataOffset_ = 0;
+    if (!extents_.empty() && sectors_ > 16) return true;
+    if (error) *error = "the partial disc is empty";
+    close();
+    return false;
 }
 
 bool Disc::open(const std::string& path, std::string* error) {
@@ -95,6 +154,7 @@ bool Disc::open(const std::string& path, std::string* error) {
 
     uint8_t head[16] = {};
     if (std::fread(head, 1, sizeof head, file_) != sizeof head) return bad("file is too small to be a disc image");
+    if (!std::memcmp(head, kPartialMagic, 8)) return openPartial(path, error);
     static const uint8_t sync[12] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
     if (std::memcmp(head, sync, 12) == 0 && size % 2352 == 0) {
         rawSectorSize_ = 2352;                     // raw CD image (.bin)
@@ -106,6 +166,10 @@ bool Disc::open(const std::string& path, std::string* error) {
     }
     sectors_ = static_cast<uint32_t>(size / rawSectorSize_);
     if (sectors_ < 17) return bad("file is too small to be a disc image");
+    if (const char* rec = std::getenv("PS2_DISC_RECORD"); rec && *rec && rawSectorSize_ == kSectorSize) {
+        recordPath_ = rec;
+        recorded_.assign(sectors_, false);
+    }
     return true;
 }
 
@@ -140,7 +204,24 @@ bool Disc::readAt(uint64_t off, uint8_t* out, size_t len) {
 bool Disc::readSectors(uint32_t lba, uint32_t count, uint8_t* out) {
     if (!file_ || count == 0 || lba >= sectors_ || count > sectors_ - lba) return false;
     bool ok = true;
+    if (!extents_.empty()) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t want = lba + i;
+            uint8_t* to = out + static_cast<size_t>(i) * kSectorSize;
+            auto it = std::upper_bound(extents_.begin(), extents_.end(), want, [](uint32_t v, const Extent& e) { return v < e.lba; });
+            if (it != extents_.begin() && want < (it - 1)->lba + (it - 1)->count) {
+                --it;
+                std::FILE* f = parts_[it->part];
+                if (seek64(f, static_cast<FileOffset>(it->off + static_cast<uint64_t>(want - it->lba) * kSectorSize), SEEK_SET) == 0 &&
+                    std::fread(to, 1, kSectorSize, f) == kSectorSize) continue;
+            }
+            std::memset(to, 0, kSectorSize);
+            if (!missingSectors++) firstMissing = want;
+        }
+        return true;
+    }
     if (rawSectorSize_ == kSectorSize) {
+        if (!recorded_.empty()) record(lba, count);
         ok = readAt(static_cast<uint64_t>(lba) * kSectorSize, out, static_cast<size_t>(count) * kSectorSize);
     } else {
         for (uint32_t i = 0; i < count && ok; ++i) {

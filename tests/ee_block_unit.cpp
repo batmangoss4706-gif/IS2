@@ -51,7 +51,12 @@ void randomState(EE& a, uint32_t textLo, uint32_t textHi) {
     a.hi.lo = r64(); a.lo.lo = r64(); a.hi.hi = r64(); a.lo.hi = r64();
     a.sa = r64() % 16;
     for (int i = 0; i < 32; ++i) a.fpr[i] = static_cast<float>(static_cast<int32_t>(r64() % 2000) - 1000) / 7.0f;
-    for (int i = 1; i < 32; ++i) for (int k = 0; k < 4; ++k) a.vu0.vf[i][k] = static_cast<float>(static_cast<int32_t>(r64() % 2000) - 1000) / 3.0f;
+    for (int i = 1; i < 32; ++i) for (int k = 0; k < 4; ++k) {
+        a.vu0.vf[i][k] = static_cast<float>(static_cast<int32_t>(r64() % 2000) - 1000) / 3.0f;
+        if (r64() % 8 == 0) { const uint32_t bits = static_cast<uint32_t>(r64()) | (r64() % 2 ? 0x7F000000u : 0u); std::memcpy(&a.vu0.vf[i][k], &bits, 4); }
+        if (r64() % 16 == 0) { const uint32_t bits = static_cast<uint32_t>(r64()) & 0x80FFFFFFu; std::memcpy(&a.vu0.vf[i][k], &bits, 4); }
+    }
+    for (int k = 0; k < 4; ++k) a.vu0.acc[k] = static_cast<float>(static_cast<int32_t>(r64() % 2000) - 1000) / 5.0f;
     for (int i = 1; i < 16; ++i) a.vu0.vi[i] = static_cast<uint16_t>(r64());
 }
 
@@ -77,8 +82,7 @@ bool same(const EE& a, const EE& b, std::string& why) {
     if (a.sa != b.sa) { why = "sa"; return false; }
     if (std::memcmp(a.fpr, b.fpr, sizeof a.fpr) || a.acc != b.acc || a.fcr31 != b.fcr31) { why = "fpu"; return false; }
     if (std::memcmp(a.vu0.vf, b.vu0.vf, sizeof a.vu0.vf) || std::memcmp(a.vu0.vi, b.vu0.vi, sizeof a.vu0.vi) ||
-        std::memcmp(a.vu0.acc, b.vu0.acc, sizeof a.vu0.acc) || a.vu0.q != b.vu0.q || a.vu0.status != b.vu0.status ||
-        a.vu0.mac != b.vu0.mac || a.vu0.clip != b.vu0.clip) { why = "vu0"; return false; }
+        std::memcmp(a.vu0.acc, b.vu0.acc, sizeof a.vu0.acc) || a.vu0.q != b.vu0.q || a.vu0.clip != b.vu0.clip) { why = "vu0"; return false; }
     if (std::memcmp(a.cop0, b.cop0, sizeof a.cop0)) { why = "cop0"; return false; }
     if (a.instructionCount != b.instructionCount) {
         std::snprintf(buf, sizeof buf, "cycles %llu vs %llu", (unsigned long long)a.instructionCount, (unsigned long long)b.instructionCount);
@@ -114,6 +118,22 @@ uint32_t randomOp(uint32_t at, uint32_t textLo, uint32_t textHi) {
         static const uint32_t f[] = {0x00, 0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x18, 0x19, 0x1C, 0x1D, 0x30, 0x32, 0x34, 0x36};
         if (r64() % 3 == 0) return (0x11u << 26) | ((r64() % 2 ? 0x00u : 0x04u) << 21) | (rt << 16) | (rd << 11);  // MFC1/MTC1
         return (0x11u << 26) | (0x10u << 21) | (rt << 16) | (rd << 11) | (sa << 6) | f[r64() % (sizeof f / 4)];
+    }
+    if (k < 88 && r64() % 2) {                                                      // VU0 macro mode, 128-bit integers
+        if (r64() % 4 == 0) {
+            static const uint32_t f[] = {0x09 | 0x0E << 6, 0x29 | 0x0E << 6, 0x09 | 0x12 << 6, 0x29 | 0x12 << 6, 0x29 | 0x13 << 6, 0x08 | 0x12 << 6, 0x28 | 0x12 << 6};
+            return (0x1Cu << 26) | (rs << 21) | (rt << 16) | (rd << 11) | f[r64() % 7];
+        }
+        static const uint32_t t1[] = {0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F};
+        static const uint32_t t2[] = {0x00, 0x04, 0x08, 0x0C, 0x18, 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x2E, 0x1F, 0x2F, 0x30, 0x31, 0x38, 0x3B, 0x1D, 0x10, 0x14};
+        static const uint32_t moves[] = {0x01, 0x05, 0x02, 0x06};
+        const uint32_t mask = r64() % 2 ? 15u : static_cast<uint32_t>(r64() % 16);
+        const uint32_t head = (0x12u << 26) | ((16u | mask) << 21) | (rt << 16) | (rd << 11);
+        const uint32_t which = static_cast<uint32_t>(r64() % 5);
+        if (which == 0) { const uint32_t mv = moves[r64() % 4]; return (0x12u << 26) | (mv << 21) | (rt << 16) | ((mv & 2 ? 18u : rd) << 11); }
+        if (which < 3) { uint32_t f = t1[r64() % 15]; if (f < 0x1C) f += static_cast<uint32_t>(r64() % 4); return head | (sa << 6) | f; }
+        uint32_t f = t2[r64() % 20]; if (f < 0x1C) f += static_cast<uint32_t>(r64() % 4);
+        return head | ((f >> 2) << 6) | 0x3C | (f & 3);
     }
     if (k < 84) return 0;                                                           // NOP
     const uint32_t off = static_cast<uint32_t>(static_cast<int32_t>(r64() % 64) - 32) & 0xFFFF;

@@ -75,7 +75,7 @@ void System::gsSync() {
 
 void System::gsThreadLoop() {
     tOnGsThread = true;
-    promoteThread();
+    promoteThread(kGsThread);
     std::unique_lock<std::mutex> lk(gqMutex_);
     for (;;) {
         gqWake_.wait(lk, [&] { return gqQuit_ || !gq_.empty(); });
@@ -202,7 +202,7 @@ void System::applyVuEvents() {
 
 void System::vuThreadLoop() {
     tOnVuThread = true;
-    promoteThread();
+    promoteThread(kVuThread);
     std::unique_lock<std::mutex> lk(vqMutex_);
     for (;;) {
         vqWake_.wait(lk, [&] { return vqQuit_ || !vq_.empty(); });

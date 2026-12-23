@@ -1572,7 +1572,7 @@ uint64_t GS::renderRangeCpu(const Batch& b, size_t from, size_t to) {
 }
 
 void GS::renderLoop() {
-    promoteThread();
+    promoteThread(kGsRenderThread);
     // Batches go to the GPU as soon as they arrive, and each is reported done as soon as the
     // GPU has finished with it, so that the GS thread fills the next one while the GPU still
     // draws. (Reporting them all together made the two take turns: one slept while the

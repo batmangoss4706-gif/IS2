@@ -11,6 +11,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// Shows a picture (32-bit RGBX). Any thread; the pixels are copied. Returns at once: if the
 /// screen is still busy with earlier ones, this one is dropped.
 - (void)showPixels:(const uint32_t *)pixels width:(size_t)width height:(size_t)height;
+/// Seconds each picture stays up at least (1/30 for a 30 fps game). Pictures that come in a
+/// burst after a slow one are then shown evenly instead of faster than the game runs, and the
+/// ones waiting cover for the next slow one. 0: as they come.
+@property (atomic) double frameTime;
+/// How even the pictures were since the last call: how many stayed up for the right time, how
+/// many in all, and the longest any stayed up (milliseconds).
+- (void)takePaceEven:(int *)even total:(int *)total longest:(int *)longestMs;
 /// Pictures put on screen and dropped so far.
 @property (atomic, readonly) uint64_t shown;
 @property (atomic, readonly) uint64_t dropped;

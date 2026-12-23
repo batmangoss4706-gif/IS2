@@ -74,6 +74,9 @@ public:
         uint32_t status = 0, mac = 0, clip = 0;
         uint32_t cmsar0 = 0, fbrst = 0;
     } vu0;
+    // Whether anything the game runs looks at VU0's MAC/status flags. Until such code turns up
+    // the block engine doesn't work them out (most games never read them).
+    bool vu0FlagsRead = false;
     // Runs a VU0 microprogram (VCALLMS/VCALLMSR) starting at byte address pc, sharing vu0's registers.
     std::function<void(uint32_t pc)> onVu0Micro;
     // Reports things the emulator can't do yet (e.g. VU microprograms) without stopping.

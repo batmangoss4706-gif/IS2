@@ -97,6 +97,7 @@ struct EeFast {
 #endif
 struct EeFastAccess {
     static constexpr uint32_t gpr = offsetof(EE, gpr), fpr = offsetof(EE, fpr), acc = offsetof(EE, acc), vf = offsetof(EE, vu0);
+    static constexpr uint32_t vacc = offsetof(EE, vu0.acc), vi = offsetof(EE, vu0.vi), clip = offsetof(EE, vu0.clip);
     static constexpr uint32_t hi = offsetof(EE, hi), lo = offsetof(EE, lo), sink = offsetof(EE, fSink_);
     static int64_t& left(EE* e) { return e->left_; }
     static uint32_t& jump(EE* e) { return e->fJump_; }
@@ -299,6 +300,79 @@ struct Sdr { MEMORY { const uint32_t a = addrOf(op, e), s = a & 7; uint64_t m; i
     return store<Slow, uint64_t>(e, ram, pages, a & ~7u, (T64 << (8 * s)) | (m & mask)); } };
 template <class A, class = void> struct IsMemory : std::false_type {};
 template <class A> struct IsMemory<A, std::void_t<decltype(A::kMemory)>> : std::true_type {};
+struct Lwl { MEMORY { const uint32_t a = addrOf(op, e), s = 8 * (a & 3); uint32_t m; if (!load<Slow>(e, ram, a & ~3u, m)) return false;
+    wr<uint64_t>(e, op->d, sext((T32 & (0x00FFFFFFu >> s)) | (m << (24 - s)))); return true; } };
+struct Lwr { MEMORY { const uint32_t a = addrOf(op, e), s = 8 * (a & 3); uint32_t m; if (!load<Slow>(e, ram, a & ~3u, m)) return false;
+    if (s == 0) wr<uint64_t>(e, op->d, sext(m)); else wr<uint32_t>(e, op->d, (T32 & ~(0xFFFFFFFFu >> s)) | (m >> s));
+    return true; } };
+struct Swl { MEMORY { const uint32_t a = addrOf(op, e), s = 8 * (a & 3); uint32_t m; if (!load<Slow>(e, ram, a & ~3u, m)) return false;
+    return store<Slow, uint32_t>(e, ram, pages, a & ~3u, (T32 >> (24 - s)) | (m & ~(0xFFFFFFFFu >> (24 - s)))); } };
+struct Swr { MEMORY { const uint32_t a = addrOf(op, e), s = 8 * (a & 3); uint32_t m; if (!load<Slow>(e, ram, a & ~3u, m)) return false;
+    return store<Slow, uint32_t>(e, ram, pages, a & ~3u, (T32 << s) | (m & ((1u << s) - 1))); } };
+
+// ---- VU0 in macro mode (COP2) and 128-bit integer operations ----
+// Four fields at a time. d/s/t: registers (t: the broadcast field itself); imm: field mask.
+// The MAC/status flags aren't worked out: see EE::vu0FlagsRead.
+typedef float V4 __attribute__((vector_size(16)));
+typedef uint32_t U4 __attribute__((vector_size(16)));
+alignas(16) constexpr uint32_t kFields[16][4] = {
+    {0, 0, 0, 0}, {0, 0, 0, ~0u}, {0, 0, ~0u, 0}, {0, 0, ~0u, ~0u}, {0, ~0u, 0, 0}, {0, ~0u, 0, ~0u}, {0, ~0u, ~0u, 0}, {0, ~0u, ~0u, ~0u},
+    {~0u, 0, 0, 0}, {~0u, 0, 0, ~0u}, {~0u, 0, ~0u, 0}, {~0u, 0, ~0u, ~0u}, {~0u, ~0u, 0, 0}, {~0u, ~0u, 0, ~0u}, {~0u, ~0u, ~0u, 0}, {~0u, ~0u, ~0u, ~0u}};
+EE_INLINE U4 all4(uint32_t v) { return U4{v, v, v, v}; }
+EE_INLINE V4 operand4(U4 u) {                                    // as operand(): no infinities, NaNs or denormals
+    const U4 ex = u & 0x7F800000u;
+    const U4 big = (U4)(ex == all4(0x7F800000u)), zero = (U4)(ex == all4(0));
+    return (V4)((u & (~(big | zero) | 0x80000000u)) | (big & 0x7F7FFFFFu));
+}
+EE_INLINE U4 result4(V4 f) {
+    const U4 u = (U4)f, inf = (U4)((u & 0x7F800000u) == all4(0x7F800000u));
+    return (u & (~inf | 0x80000000u)) | (inf & 0x7F7FFFFFu);
+}
+template <bool Full> EE_INLINE void put4(EE* e, const Op* op, U4 v) {
+    if constexpr (!Full) {
+        U4 m; std::memcpy(&m, kFields[op->imm], 16);
+        v = (v & m) | (rd<U4>(e, op->d) & ~m);
+    }
+    wr<U4>(e, op->d, v);
+}
+enum VOp { vAdd, vSub, vMul, vMadd, vMsub };
+template <VOp K, bool Bc, bool Full> struct VArith { BODY {
+    const V4 a = operand4(rd<U4>(e, op->s));
+    V4 b;
+    if constexpr (Bc) { const float f = operand(T32); b = V4{f, f, f, f}; } else b = operand4(rd<U4>(e, op->t));
+    V4 r;
+    if constexpr (K == vAdd) r = a + b;
+    else if constexpr (K == vSub) r = a - b;
+    else if constexpr (K == vMul) r = a * b;
+    else {
+        const V4 acc = operand4(rd<U4>(e, X::vacc)), p = a * b;
+        if constexpr (K == vMadd) r = acc + p; else r = acc - p;
+    }
+    put4<Full>(e, op, result4(r)); } };
+template <bool Full> struct VMove { BODY { put4<Full>(e, op, rd<U4>(e, op->s)); } };
+template <bool Full> struct VMr32 { BODY { const U4 v = rd<U4>(e, op->s); put4<Full>(e, op, U4{v[1], v[2], v[3], v[0]}); } };
+// The outer product's halves: ACC = s.yzx * t.zxy; d = ACC - s.yzx * t.zxy. Only xyz.
+template <bool Sub> struct VOuter { BODY {
+    const V4 a = operand4(rd<U4>(e, op->s)), b = operand4(rd<U4>(e, op->t));
+    V4 r = V4{a[1], a[2], a[0], 0.f} * V4{b[2], b[0], b[1], 0.f};
+    if constexpr (Sub) r = operand4(rd<U4>(e, X::vacc)) - r;
+    const uint32_t keep = rd<uint32_t>(e, op->d + 12u);
+    wr<U4>(e, op->d, result4(r)); wr<uint32_t>(e, op->d + 12u, keep); } };
+struct VClip { BODY {
+    const V4 a = operand4(rd<U4>(e, op->s));
+    const float w = std::fabs(FT);
+    const uint32_t c = static_cast<uint32_t>(a[0] > w) | static_cast<uint32_t>(a[0] < -w) << 1 | static_cast<uint32_t>(a[1] > w) << 2 |
+                       static_cast<uint32_t>(a[1] < -w) << 3 | static_cast<uint32_t>(a[2] > w) << 4 | static_cast<uint32_t>(a[2] < -w) << 5;
+    wr<uint32_t>(e, X::clip, ((rd<uint32_t>(e, X::clip) << 6) | c) & 0xFFFFFFu); } };
+struct Mov128 { BODY { wr<U4>(e, op->d, rd<U4>(e, op->s)); } };   // QMFC2, QMTC2
+struct ToClip { BODY { wr<uint32_t>(e, X::clip, S32 & 0xFFFFFFu); } };
+struct Pcpyld { BODY { const Quad q{T64, S64}; wr<Quad>(e, op->d, q); } };
+struct Pcpyud { BODY { const Quad q{rd<uint64_t>(e, op->s + 8u), rd<uint64_t>(e, op->t + 8u)}; wr<Quad>(e, op->d, q); } };
+struct Pand { BODY { wr<U4>(e, op->d, rd<U4>(e, op->s) & rd<U4>(e, op->t)); } };
+struct Por { BODY { wr<U4>(e, op->d, rd<U4>(e, op->s) | rd<U4>(e, op->t)); } };
+struct Pnor { BODY { wr<U4>(e, op->d, ~(rd<U4>(e, op->s) | rd<U4>(e, op->t))); } };
+struct Pextlw { BODY { const U4 s = rd<U4>(e, op->s), t = rd<U4>(e, op->t); wr<U4>(e, op->d, U4{t[0], s[0], t[1], s[1]}); } };
+struct Pextuw { BODY { const U4 s = rd<U4>(e, op->s), t = rd<U4>(e, op->t); wr<U4>(e, op->d, U4{t[2], s[2], t[3], s[3]}); } };
 struct Generic { BODY { X::generic(e, static_cast<uint32_t>(op->imm), op->pc); } };
 struct SaveJump { BODY { X::jump(e) = S32; } };
 
@@ -522,6 +596,11 @@ const FuseMap& fusions() {
         fuse<Sd, Sd>(m); fuse<Sw, Sw>(m);
         Each<Lw, Mov, Li, Addiu, Lwc1, Addu>::with<Sw, Sd>(m);
         Each<Sw, Sd>::with<Lw, Mov, Li, Addiu, Lwc1, Addu, Ld>(m);
+        // Matrix times vector or matrix, visibility tests, and copies of 16 bytes at a time.
+        using Mula = VArith<vMul, true, true>; using Madda = VArith<vMadd, true, true>;
+        Each<Mula, Madda>::with<Mula, Madda>(m);
+        fuse<Madda, VClip>(m); fuse<Lq, Lq>(m); fuse<Sq, Sq>(m); fuse<Lq, Sq>(m); fuse<Lq, Mula>(m); fuse<Madda, Sq>(m);
+        fuse<Mov128, Mov128>(m); fuse<Lwl, Lwr>(m); fuse<Lwr, Lwl>(m); fuse<Swl, Swr>(m);
         return m;
     }();
     return map;
@@ -535,8 +614,70 @@ inline int32_t simm(uint32_t op) { return static_cast<int16_t>(op & 0xFFFF); }
 
 enum Class { kPlain, kStoreOp, kGeneric, kNone };               // kNone: no record needed
 
-// The record for a straight-line instruction.
-Class recordFor(uint32_t w, Op& o) {
+// Does this read VU0's MAC/status flags (or start a microprogram, which could)?
+bool readsVu0Flags(uint32_t w) {
+    if ((w >> 26) != 0x12) return false;
+    const uint32_t rs = (w >> 21) & 31, rdr = (w >> 11) & 31;
+    return (rs == 0x02 && (rdr == 16 || rdr == 17)) || (rs >= 16 && ((w & 0x3F) == 0x38 || (w & 0x3F) == 0x39));
+}
+template <VOp K, bool Bc> Fn arithFn(uint32_t mask) { return mask == 15 ? h1<VArith<K, Bc, true>> : h1<VArith<K, Bc, false>>; }
+// COP2 instructions with a handler of their own. False: none; o.fn is then null if nothing
+// needs doing at all.
+bool cop2For(uint32_t w, Op& o, bool flags) {
+    const uint32_t rs = (w >> 21) & 31, rt = (w >> 16) & 31, rdr = (w >> 11) & 31, fd = (w >> 6) & 31, f = w & 0x3F, bc = w & 3, m = rs & 15;
+    o.fn = hExit;                                              // anything but null
+    auto set = [&](Fn fn, uint32_t d, uint32_t s, uint32_t t, uint32_t im) {
+        o.fn = fn; o.d = static_cast<uint16_t>(d); o.s = static_cast<uint16_t>(s); o.t = static_cast<uint16_t>(t); o.imm = static_cast<int32_t>(im); return true; };
+    if (rs < 16) {
+        if (rs == 0x01 && rt) return set(h1<Mov128>, G(rt), V(rdr), 0, 0);
+        if (rs == 0x05 && rdr) return set(h1<Mov128>, V(rdr), G(rt), 0, 0);
+        if (rs == 0x02 && rt && rdr == 18) return set(h1<MovW>, G(rt), X::clip, 0, 0);
+        if (rs == 0x06 && rdr == 18) return set(h1<ToClip>, 0, G(rt), 0, 0);
+        return false;
+    }
+    if (flags) return false;
+    const uint32_t s = V(rdr), t = V(rt), tb = t + 4 * bc;
+    if (f < 0x3C) {
+        if (fd == 0) return false;
+        const uint32_t d = V(fd);
+        switch (f) {
+        case 0x00: case 0x01: case 0x02: case 0x03: return set(arithFn<vAdd, true>(m), d, s, tb, m);
+        case 0x04: case 0x05: case 0x06: case 0x07: return set(arithFn<vSub, true>(m), d, s, tb, m);
+        case 0x08: case 0x09: case 0x0A: case 0x0B: return set(arithFn<vMadd, true>(m), d, s, tb, m);
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: return set(arithFn<vMsub, true>(m), d, s, tb, m);
+        case 0x18: case 0x19: case 0x1A: case 0x1B: return set(arithFn<vMul, true>(m), d, s, tb, m);
+        case 0x28: return set(arithFn<vAdd, false>(m), d, s, t, m);
+        case 0x29: return set(arithFn<vMadd, false>(m), d, s, t, m);
+        case 0x2A: return set(arithFn<vMul, false>(m), d, s, t, m);
+        case 0x2C: return set(arithFn<vSub, false>(m), d, s, t, m);
+        case 0x2D: return set(arithFn<vMsub, false>(m), d, s, t, m);
+        case 0x2E: return set(h1<VOuter<true>>, d, s, t, 0);
+        default: return false;
+        }
+    }
+    const uint32_t acc = X::vacc;
+    switch ((fd << 2) | bc) {
+    case 0x00: case 0x01: case 0x02: case 0x03: return set(arithFn<vAdd, true>(m), acc, s, tb, m);
+    case 0x04: case 0x05: case 0x06: case 0x07: return set(arithFn<vSub, true>(m), acc, s, tb, m);
+    case 0x08: case 0x09: case 0x0A: case 0x0B: return set(arithFn<vMadd, true>(m), acc, s, tb, m);
+    case 0x0C: case 0x0D: case 0x0E: case 0x0F: return set(arithFn<vMsub, true>(m), acc, s, tb, m);
+    case 0x18: case 0x19: case 0x1A: case 0x1B: return set(arithFn<vMul, true>(m), acc, s, tb, m);
+    case 0x28: return set(arithFn<vAdd, false>(m), acc, s, t, m);
+    case 0x29: return set(arithFn<vMadd, false>(m), acc, s, t, m);
+    case 0x2A: return set(arithFn<vMul, false>(m), acc, s, t, m);
+    case 0x2C: return set(arithFn<vSub, false>(m), acc, s, t, m);
+    case 0x2D: return set(arithFn<vMsub, false>(m), acc, s, t, m);
+    case 0x2E: return set(h1<VOuter<false>>, acc, s, t, 0);
+    case 0x1F: return set(h1<VClip>, 0, s, t + 12, 0);
+    case 0x2F: case 0x3B: o.fn = nullptr; return false;       // VNOP, VWAITQ
+    case 0x30: if (rt == 0) return false; return set(m == 15 ? h1<VMove<true>> : h1<VMove<false>>, t, s, 0, m);
+    case 0x31: if (rt == 0) return false; return set(m == 15 ? h1<VMr32<true>> : h1<VMr32<false>>, t, s, 0, m);
+    default: return false;
+    }
+}
+
+// The record for a straight-line instruction. flags: VU0's MAC/status flags matter.
+Class recordFor(uint32_t w, Op& o, bool flags) {
     const uint32_t rs = (w >> 21) & 31, rt = (w >> 16) & 31, rdr = (w >> 11) & 31, sa = (w >> 6) & 31;
     const int32_t imm = simm(w);
     auto set = [&](Fn f, uint16_t d, uint16_t s, uint16_t t, int32_t im) { o.fn = f; o.d = d; o.s = s; o.t = t; o.imm = im; return kPlain; };
@@ -592,6 +733,20 @@ Class recordFor(uint32_t w, Op& o) {
         default: return generic();
         } }
     case 0x2F: case 0x33: return kNone;                         // CACHE, PREF
+    case 0x12: return cop2For(w, o, flags) ? kPlain : (o.fn ? generic() : kNone);
+    case 0x1C: {
+        if (rdr == 0) return generic();
+        const uint32_t f = w & 0x3F;
+        if (f == 0x09 && sa == 0x0E) return set(h1<Pcpyld>, G(rdr), G(rs), G(rt), 0);
+        if (f == 0x29 && sa == 0x0E) return set(h1<Pcpyud>, G(rdr), G(rs), G(rt), 0);
+        if (f == 0x09 && sa == 0x12) return set(h1<Pand>, G(rdr), G(rs), G(rt), 0);
+        if (f == 0x29 && sa == 0x12) return set(h1<Por>, G(rdr), G(rs), G(rt), 0);
+        if (f == 0x29 && sa == 0x13) return set(h1<Pnor>, G(rdr), G(rs), G(rt), 0);
+        if (f == 0x08 && sa == 0x12) return set(h1<Pextlw>, G(rdr), G(rs), G(rt), 0);
+        if (f == 0x28 && sa == 0x12) return set(h1<Pextuw>, G(rdr), G(rs), G(rt), 0);
+        return generic(); }
+    case 0x2A: return storeOp(h1<Swl>, G(rt));
+    case 0x2E: return storeOp(h1<Swr>, G(rt));
     case 0x28: return storeOp(h1<Store<uint8_t>>, G(rt));
     case 0x29: return storeOp(h1<Store<uint16_t>>, G(rt));
     case 0x2B: return storeOp(h1<Sw>, G(rt));
@@ -648,6 +803,8 @@ Class recordFor(uint32_t w, Op& o) {
     case 0x0F: return set(h1<Li>, G(rt), 0, 0, static_cast<int32_t>(w << 16));
     case 0x1A: return set(h1<Ldl>, G(rt), G(rs), G(rt), imm);
     case 0x1B: return set(h1<Ldr>, G(rt), G(rs), G(rt), imm);
+    case 0x22: return set(h1<Lwl>, G(rt), G(rs), G(rt), imm);
+    case 0x26: return set(h1<Lwr>, G(rt), G(rs), G(rt), imm);
     case 0x20: return set(h1<Load<int8_t, int64_t>>, G(rt), G(rs), 0, imm);
     case 0x21: return set(h1<Load<int16_t, int64_t>>, G(rt), G(rs), 0, imm);
     case 0x23: return set(h1<Lw>, G(rt), G(rs), 0, imm);
@@ -662,7 +819,7 @@ Class recordFor(uint32_t w, Op& o) {
 uint32_t loadSize(uint32_t w) {
     switch (w >> 26) {
     case 0x20: case 0x24: return 1; case 0x21: case 0x25: return 2;
-    case 0x23: case 0x27: case 0x31: return 4; case 0x37: return 8; case 0x1E: return 16;
+    case 0x22: case 0x23: case 0x26: case 0x27: case 0x31: return 4; case 0x37: return 8; case 0x1E: return 16;
     default: return 0;
     }
 }
@@ -734,14 +891,20 @@ EeFast::Block* EeFast::compile(EE& e, uint32_t pc) {
     bool pure = true;
     auto put = [&](uint32_t w, uint32_t at_, uint32_t x) {
         Op o{}; o.pc = at_; o.x = static_cast<uint16_t>(x);
-        const Class c = recordFor(w, o);
+        const Class c = recordFor(w, o, e.vu0FlagsRead);
         o.pc = at_; o.x = static_cast<uint16_t>(x);
         if (c == kNone) return;
-        if (c != kPlain || (w >> 26) == 0x11) pure = false;
+        if (c != kPlain || (w >> 26) == 0x11 || (w >> 26) == 0x12) pure = false;
         ops.push_back(o);
     };
     uint32_t at_ = pc, n = 0;
     const uint32_t pageEnd = (pc & ~0xFFFu) + 0x1000;
+    if (!e.vu0FlagsRead)
+        for (uint32_t a = pc, k = 0; a < pageEnd && k <= 128; a += 4, ++k) {
+            const uint32_t v = readOp(a);
+            if (readsVu0Flags(v)) { e.vu0FlagsRead = true; dropped = 1u << 30; break; }   // translate everything anew, with flags
+            if (!straightLine(v)) break;
+        }
     enum { End, Branch, Step } kind = End;
     uint32_t w = 0;
     while (at_ < pageEnd && n < 128) {

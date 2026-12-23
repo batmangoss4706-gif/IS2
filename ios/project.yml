@@ -33,6 +33,9 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         GCSupportsControllerUserInteraction: true
+        LSApplicationCategoryType: public.app-category.games
+        LSSupportsGameMode: true                  # iOS 26: more processor time for the game
+        GCSupportsGameMode: true                  # the same on iOS 18
         UIRequiresFullScreen: true
         UIDesignRequiresCompatibility: true      # same look whichever Xcode builds it
         UISupportedInterfaceOrientations:

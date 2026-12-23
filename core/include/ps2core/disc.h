@@ -41,6 +41,23 @@ private:
     uint32_t rawSectorSize_ = kSectorSize;
     uint32_t dataOffset_ = 0;      // where the 2048 user bytes start inside a raw sector
     std::vector<uint8_t> rawBuf_;
+
+    // Partial discs, for testing away from the disc: with PS2_DISC_RECORD=FILE every sector the
+    // game reads (and a few after it) is also written to FILE.1, FILE.2, ...; opening FILE.1
+    // later plays the disc from those. Sectors that were never recorded read as zeros.
+    void record(uint32_t lba, uint32_t count);
+    bool openPartial(const std::string& path, std::string* error);
+    std::string recordPath_;
+    std::FILE* recordTo_ = nullptr;
+    uint32_t recordPart_ = 0;
+    uint64_t recordBytes_ = 0;
+    std::vector<bool> recorded_;
+    std::vector<std::FILE*> parts_;
+    struct Extent { uint32_t lba, count; uint32_t part; uint64_t off; };
+    std::vector<Extent> extents_;                 // sorted by lba
+public:
+    uint64_t missingSectors = 0;                  // reads of sectors a partial disc doesn't have
+    uint32_t firstMissing = 0;
 };
 
 struct DiscFile {

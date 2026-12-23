@@ -3,6 +3,8 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <atomic>
+#include <cmath>
+#include <mutex>
 #include <string>
 #include "DisplayShader.h"
 
@@ -22,6 +24,9 @@ constexpr int kSlots = 3;
     int _next;
     std::atomic<bool> _background;
     std::atomic<uint64_t> _shown, _dropped, _gpuMicros;
+    std::mutex _paceMutex;                       // for the three below
+    double _lastOnScreen, _longest;
+    int _even, _total;
 }
 
 + (Class)layerClass { return [CAMetalLayer class]; }
@@ -76,6 +81,23 @@ constexpr int kSlots = 3;
 - (uint64_t)shown { return _shown.load(); }
 - (uint64_t)dropped { return _dropped.load(); }
 - (double)gpuSeconds { return _gpuMicros.load() * 1e-6; }
+
+- (void)onScreenAt:(double)time wanted:(double)wanted {
+    if (time <= 0) return;                       // never made it to the screen
+    std::lock_guard<std::mutex> lock(_paceMutex);
+    const double up = time - _lastOnScreen;
+    _lastOnScreen = time;
+    if (up <= 0 || up > 1 || wanted <= 0) return;    // the first one, or after a pause
+    ++_total;
+    if (std::fabs(up - wanted) < 0.006) ++_even;
+    if (up > _longest) _longest = up;
+}
+
+- (void)takePaceEven:(int *)even total:(int *)total longest:(int *)longestMs {
+    std::lock_guard<std::mutex> lock(_paceMutex);
+    *even = _even; *total = _total; *longestMs = (int)std::lround(_longest * 1000);
+    _even = _total = 0; _longest = 0;
+}
 
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -142,7 +164,11 @@ constexpr int kSlots = 3;
         pass(_enlargePipe, _clean, _big);
         pass(_sharpenPipe, _big, drawable.texture);
     } else pass(_plainPipe, frame, drawable.texture);
-    [cb presentDrawable:drawable];
+    const double hold = self.frameTime;
+    __weak GameDisplay *weakSelf = self;
+    [drawable addPresentedHandler:^(id<MTLDrawable> d) { [weakSelf onScreenAt:d.presentedTime wanted:hold]; }];
+    if (hold > 0) [cb presentDrawable:drawable afterMinimumDuration:hold];
+    else [cb presentDrawable:drawable];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         self->_gpuMicros += (uint64_t)(MAX(0.0, done.GPUEndTime - done.GPUStartTime) * 1e6);
         dispatch_semaphore_signal(freeSlots);

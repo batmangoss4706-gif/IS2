@@ -6,6 +6,7 @@
 #import <AVFoundation/AVFoundation.h>
 #include "ps2core/system.h"
 #include "ps2core/audio_ring.h"
+#include "ps2core/workpool.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -24,6 +25,16 @@ static double CoreMHz(void) {
     for (int i = 0; i < 32768; ++i) { x = x * 0x9E3779B97F4A7C15ull + 0x1234567ull; __asm__ volatile("" : "+r"(x)); }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return s > 0 ? 32768 * 3 / s / 1e6 : 0;
+}
+
+// The priority iOS gives this thread at the moment (46 unless it took some away).
+static int CurrentPriority(void) {
+    thread_extended_info_data_t info{};
+    mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+    const mach_port_t self = mach_thread_self();
+    const kern_return_t r = thread_info(self, THREAD_EXTENDED_INFO, (thread_info_t)&info, &count);
+    mach_port_deallocate(mach_task_self(), self);
+    return r == KERN_SUCCESS ? (int)info.pth_curpri : -1;
 }
 
 static NSString *ToNSString(const std::string &s) {
@@ -53,6 +64,8 @@ using ps2::AudioRing;
     size_t _lastW, _lastH;
     std::vector<uint32_t> _lastPicture;          // to tell new pictures from repeated ones
     uint64_t _newPictures;
+    uint64_t _pictureVblank;                     // when the last new picture came
+    double _vblanksPerPicture;                   // running average
 }
 
 - (instancetype)init {
@@ -254,6 +267,7 @@ using ps2::AudioRing;
     [self startAudio];
     _stopFlag = false;
     _hadPicture = NO;
+    _pictureVblank = 0; _vblanksPerPicture = 2; _display.frameTime = 0;
     _thread = [[NSThread alloc] initWithTarget:self selector:@selector(runLoop) object:nil];
     _thread.name = @"PS2 Emotion Engine";
     _thread.qualityOfService = NSQualityOfServiceUserInteractive;
@@ -267,6 +281,7 @@ using ps2::AudioRing;
 }
 
 - (void)runLoop {
+    ps2::promoteThread(ps2::kEeThread);
     using Clock = std::chrono::steady_clock;
     const auto frameTime = std::chrono::microseconds(16667); // 60 Hz
     auto nextFrame = Clock::now();
@@ -286,6 +301,7 @@ using ps2::AudioRing;
     uint64_t energy0 = 0; double filterStat = filter0;
     int coolFor = 0;                                   // seconds since the phone was last hot
     uint32_t tapBits = 0; int tapLeft = 0;             // short presses being held a little longer
+    double mhzLow = 0, mhzHigh = 0;                    // this thread's core, measured a few times a second
 
     while (!_stopFlag) {
         @autoreleasepool {
@@ -329,6 +345,11 @@ using ps2::AudioRing;
             const auto runStart = Clock::now();
             ps2::StopReason r = _sys->runFrame();
             busy += std::chrono::duration<double>(Clock::now() - runStart).count();
+            if (_sys->vblankCount() % 12 == 0) {
+                const double mhz = CoreMHz();
+                mhzLow = mhzLow > 0 ? std::min(mhzLow, mhz) : mhz;
+                mhzHigh = std::max(mhzHigh, mhz);
+            }
             if (_audio) _audio->push(_sys->takeAudio());
             // A new picture: from a homebrew "present" call or read out of the GS at vblank.
             if (_sys->framesPresented() != shownFrames) {
@@ -394,11 +415,14 @@ using ps2::AudioRing;
                     if (all > 0) fast = 100.0 * pw.task_ptime / all;
                 }
                 const double filter = _display.gpuSeconds;
-                char mem[360]; snprintf(mem, sizeof mem, " | memory %.0f MB | heat %d%s | core %.0f MHz | cpu %.2f W, fast cores %.0f%% | gpu %.0f%% + filter %.1f%% | screen shown=%llu dropped=%llu",
-                                               footMb, heat, NSProcessInfo.processInfo.lowPowerModeEnabled ? " LOW POWER MODE" : "", CoreMHz(), watts, fast,
+                int even = 0, total = 0, longest = 0;
+                [_display takePaceEven:&even total:&total longest:&longest];
+                char mem[460]; snprintf(mem, sizeof mem, " | memory %.0f MB | heat %d%s | core %.0f-%.0f MHz | cpu %.2f W, fast cores %.0f%% | gpu %.0f%% + filter %.1f%% | screen shown=%llu dropped=%llu | pace %d of %d pictures on time, longest %d ms (wanted %.0f) | priority %d",
+                                               footMb, heat, NSProcessInfo.processInfo.lowPowerModeEnabled ? " LOW POWER MODE" : "", mhzLow, mhzHigh, watts, fast,
                                                100 * gpuShare, 100 * (filter - filterStat) / secs,
-                                               (unsigned long long)_display.shown, (unsigned long long)_display.dropped);
-                filterStat = filter;
+                                               (unsigned long long)_display.shown, (unsigned long long)_display.dropped,
+                                               even, total, longest, _display.frameTime * 1000, CurrentPriority());
+                filterStat = filter; mhzLow = mhzHigh = 0;
                 std::string full = std::string(status) + "\nstate: " + dbg + mem;
                 CrashLogSetStatus(full.c_str());
                 std::string line = "[status] " + std::string(status) + "\n[status] state: " + dbg + mem + "\n";
@@ -451,6 +475,13 @@ using ps2::AudioRing;
         _lastW = w; _lastH = h;
     }
     ++_newPictures;
+    // A game that makes a new picture every second vblank runs at 30: each then stays up for
+    // two refreshes, however unevenly they are finished.
+    const uint64_t vbl = _sys->vblankCount();
+    const double gap = std::min<double>(double(vbl - _pictureVblank), 4);
+    _pictureVblank = vbl;
+    _vblanksPerPicture += (gap - _vblanksPerPicture) * 0.08;
+    _display.frameTime = _vblanksPerPicture > 1.6 ? 1.0 / 30 : _vblanksPerPicture < 1.4 ? 1.0 / 60 : _display.frameTime;
     [_display showPixels:fb.data() width:w height:h];
     if (!_hadPicture) {
         _hadPicture = YES;

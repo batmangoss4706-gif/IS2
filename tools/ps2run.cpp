@@ -416,6 +416,8 @@ int main(int argc, char** argv) {
     if (logState.dropped)
         std::printf("... %llu more log lines not shown\n", (unsigned long long)logState.dropped);
     std::fflush(stdout);
+    if (sys.disc() && sys.disc()->missingSectors)
+        std::printf("partial disc: %llu sectors read that it doesn't have (first: %u)\n", (unsigned long long)sys.disc()->missingSectors, sys.disc()->firstMissing);
     if (!sys.halted()) {
         std::printf("Reached the frame limit (%llu frames) at pc 0x%08X", (unsigned long long)frames, sys.cpu().pc);
         if (sys.framesPresented()) {

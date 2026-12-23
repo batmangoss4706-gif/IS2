@@ -4,6 +4,7 @@
 #pragma once
 #if defined(__APPLE__)
 #include <pthread.h>
+#include <sched.h>
 #include <sys/qos.h>
 #endif
 #include <algorithm>
@@ -17,11 +18,19 @@
 
 namespace ps2 {
 
-// Drawing threads ask for the fast cores (on Apple chips, user-interactive QoS
-// threads are scheduled on the performance cores first).
-inline void promoteThread() {
+// Threads ask for the fast cores (on Apple chips, user-interactive QoS threads are scheduled
+// on the performance cores first). An iPhone has only two of those, and iOS takes priority
+// away from the threads that work hardest, which are the very ones a frame waits for. The
+// threads of the frame's main line therefore get a fixed priority, most needed first: the
+// EE, then VU1, then the GS. They sleep between frames, as fixed priorities require.
+enum ThreadRole { kHelperThread = 0, kGsRenderThread = 42, kGsThread = 44, kVuThread = 45, kEeThread = 46 };
+inline void promoteThread([[maybe_unused]] ThreadRole role = kHelperThread) {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (role == kHelperThread) return;
+    sched_param sp{};
+    sp.sched_priority = role;
+    pthread_setschedparam(pthread_self(), SCHED_RR, &sp);          // on failure the QoS stays
 #endif
 }
 
