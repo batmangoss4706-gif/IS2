@@ -49,6 +49,8 @@ using ps2::AudioRing;
     NSString *_cardFolder;
     BOOL _gpuFailed;
     BOOL _hadPicture;
+    std::mutex _pictureMutex;                    // for the two below: the menu takes a copy
+    size_t _lastW, _lastH;
     std::vector<uint32_t> _lastPicture;          // to tell new pictures from repeated ones
     uint64_t _newPictures;
 }
@@ -211,8 +213,44 @@ using ps2::AudioRing;
     if (![_engine startAndReturnError:&err]) { _engine = nil; }
 }
 
+- (nullable NSData *)snapshotJPEG {
+    std::vector<uint32_t> px;
+    size_t w = 0, h = 0;
+    {
+        std::lock_guard<std::mutex> lock(_pictureMutex);
+        px = _lastPicture; w = _lastW; h = _lastH;
+    }
+    if (!w || !h || px.size() != w * h) return nil;
+    uint64_t light = 0;                          // loading screens and fades aren't worth keeping
+    for (size_t i = 0; i < px.size(); i += 37) light += (px[i] & 255) + ((px[i] >> 8) & 255) + ((px[i] >> 16) & 255);
+    if (light / (px.size() / 37 + 1) < 18) return nil;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef from = CGBitmapContextCreate(px.data(), w, h, 8, w * 4, space, (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
+    CGImageRef image = from ? CGBitmapContextCreateImage(from) : NULL;
+    NSData *data = nil;
+    if (image) {
+        const CGSize size = CGSizeMake(round(h * 4.0 / 3.0), h);     // PS2 pixels aren't square
+        UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+        format.scale = 1; format.opaque = YES;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+        UIImage *picture = [UIImage imageWithCGImage:image];
+        data = [renderer JPEGDataWithCompressionQuality:0.86 actions:^(UIGraphicsImageRendererContext *context) {
+            (void)context;
+            [picture drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        }];
+        CGImageRelease(image);
+    }
+    if (from) CGContextRelease(from);
+    CGColorSpaceRelease(space);
+    return data;
+}
+
 - (void)start {
     if (self.running) return;
+    {
+        std::lock_guard<std::mutex> lock(_pictureMutex);
+        _lastPicture.clear();                    // never the last game's picture for this one
+    }
     [self startAudio];
     _stopFlag = false;
     _hadPicture = NO;
@@ -407,7 +445,11 @@ using ps2::AudioRing;
     if (!w || !h || fb.size() < w * h) return;
     // The same picture again: nothing new to show, and it doesn't count as a frame.
     if (_lastPicture.size() == w * h && memcmp(_lastPicture.data(), fb.data(), w * h * 4) == 0) return;
-    _lastPicture.assign(fb.begin(), fb.begin() + w * h);
+    {
+        std::lock_guard<std::mutex> lock(_pictureMutex);
+        _lastPicture.assign(fb.begin(), fb.begin() + w * h);
+        _lastW = w; _lastH = h;
+    }
     ++_newPictures;
     [_display showPixels:fb.data() width:w height:h];
     if (!_hadPicture) {

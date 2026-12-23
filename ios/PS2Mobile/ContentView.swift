@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var model = EmulatorModel()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showImporter = false
     @State private var showLog = false
     @State private var showControls = true
@@ -20,12 +21,15 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            if model.inGame { gameScreen } else {
-                LibraryView(model: model, showImporter: $showImporter, showCards: $showCards)
+            if model.inGame { gameScreen.preferredColorScheme(.dark) } else {
+                MenuView(model: model, showImporter: $showImporter, showCards: $showCards)
             }
         }
-        .sheet(isPresented: $showCards) { MemoryCardsView(model: model) }
-        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showCards) { MemoryCardsView(model: model).preferredColorScheme(.dark) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.wentToBackground() }
+            if phase == .active { model.cameBack() }
+        }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls): model.importFiles(urls)
@@ -210,74 +214,6 @@ struct GameScreen: UIViewRepresentable {
     let display: GameDisplay
     func makeUIView(context: Context) -> GameDisplay { display }
     func updateUIView(_ view: GameDisplay, context: Context) {}
-}
-
-/// The game menu: every imported disc, ready to start. Importing only adds a game here.
-struct LibraryView: View {
-    @ObservedObject var model: EmulatorModel
-    @Binding var showImporter: Bool
-    @Binding var showCards: Bool
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if model.library.isEmpty {
-                    ContentUnavailableView {
-                        Label("No games yet", systemImage: "opticaldisc")
-                    } description: {
-                        Text("Import a PS2 disc image (.iso or .bin) from the Files app. It stays where it is; the app only remembers where to find it.")
-                    } actions: {
-                        Button("Import ISO") { showImporter = true }.buttonStyle(.borderedProminent)
-                    }
-                } else {
-                    List {
-                        ForEach(model.library) { game in
-                            Button { model.play(game) } label: { GameRow(game: game) }
-                        }
-                        .onDelete { model.removeGames(at: $0) }
-                    }
-                }
-            }
-            .navigationTitle("Games")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    ShareLink(item: model.sessionLogURL) { Label("Share log", systemImage: "square.and.arrow.up") }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showImporter = true } label: { Label("Import ISO", systemImage: "plus") }
-                }
-            }
-        }
-    }
-}
-
-struct GameRow: View {
-    let game: EmulatorModel.Game
-
-    var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "opticaldisc.fill")
-                .font(.system(size: 30))
-                .foregroundStyle(.blue)
-                .frame(width: 44)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(game.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
-                Text([game.gameID, game.platform, ByteCountFormatter.string(fromByteCount: game.size, countStyle: .file)]
-                        .filter { !$0.isEmpty }.joined(separator: "  ·  "))
-                    .font(.caption).foregroundStyle(.secondary)
-                if let played = game.lastPlayed {
-                    Text("Last played \(played.formatted(.relative(presentation: .named)))")
-                        .font(.caption2).foregroundStyle(.tertiary)
-                }
-            }
-            Spacer()
-            Image(systemName: "play.circle.fill").font(.title).foregroundStyle(.green)
-        }
-        .padding(.vertical, 6)
-    }
 }
 
 /// Memory card manager: which card is in each slot, plus create / rename / delete.

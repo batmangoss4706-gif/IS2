@@ -66,6 +66,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Game ID from the disc's SYSTEM.CNF (e.g. "SLUS-20312"), or nil for a plain ELF.
 @property (nonatomic, readonly, copy, nullable) NSString *gameID;
 - (BOOL)loadBIOSData:(NSData *)data;
+/// The last picture that was shown, as a JPEG (4:3); nil if there is none or it is all but black.
+- (nullable NSData *)snapshotJPEG;
 - (void)start;
 - (void)stop;
 

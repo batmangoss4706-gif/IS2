@@ -144,7 +144,61 @@ final class EmulatorModel: ObservableObject {
         var bookmark: Data
         var added = Date()
         var lastPlayed: Date?
+        var secondsPlayed: Double?
+
+        /// The file's name without the usual tags: "Game (USA) [v1]" -> "Game".
+        var name: String {
+            var s = title.replacingOccurrences(of: "\\s*[\\(\\[][^\\)\\]]*[\\)\\]]", with: "", options: .regularExpression)
+            s = s.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespaces)
+            return s.isEmpty ? title : s
+        }
+
+        /// "2 hours ago, 3 h 20 min in total"
+        var playedText: String {
+            guard let lastPlayed else { return "Not played yet" }
+            let when = lastPlayed.formatted(.relative(presentation: .named))
+            let first = when.prefix(1).uppercased() + when.dropFirst()
+            guard let seconds = secondsPlayed, seconds >= 60 else { return first }
+            return "\(first), \(EmulatorModel.timeText(seconds)) in total"
+        }
     }
+
+    static func timeText(_ seconds: Double) -> String {
+        let minutes = Int(seconds / 60)
+        return minutes < 60 ? "\(minutes) min" : "\(minutes / 60) h \(minutes % 60) min"
+    }
+
+    /// The game the menu puts first: the last one played, or else the newest one.
+    var featured: Game? {
+        library.filter { $0.lastPlayed != nil }.max { ($0.lastPlayed ?? $0.added) < ($1.lastPlayed ?? $1.added) }
+            ?? library.max { $0.added < $1.added }
+    }
+
+    /// Goes up when a cover or a game's last picture changes, so that the menu redraws.
+    @Published private(set) var artVersion = 0
+    func artChanged() { artVersion += 1 }
+
+    private var playing: UUID?          // the library game that is running
+    private var playingSince: Date?
+
+    /// Adds the time played and keeps the picture on screen for the menu.
+    private func noteSession() {
+        guard let id = playing, let i = library.firstIndex(where: { $0.id == id }) else { return }
+        if let since = playingSince {
+            library[i].secondsPlayed = (library[i].secondsPlayed ?? 0) + max(0, Date().timeIntervalSince(since))
+            library[i].lastPlayed = Date()
+        }
+        playingSince = Date()
+        if let picture = emulator.snapshotJPEG() { GameArt.saveShot(picture, for: id); artChanged() }
+        saveLibrary()
+    }
+
+    /// iOS may close the app while it is in the background: keep what there is.
+    func wentToBackground() {
+        noteSession()
+        playingSince = nil
+    }
+    func cameBack() { if playing != nil && playingSince == nil { playingSince = Date() } }
 
     @Published var library: [Game] = []
     /// True while a game is on screen; false shows the game menu.
@@ -182,10 +236,13 @@ final class EmulatorModel: ObservableObject {
                 let bookmark = try url.bookmarkData()
                 let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
                 let gameID = info["gameID"] ?? ""
-                let game = Game(title: url.deletingPathExtension().lastPathComponent, gameID: gameID,
+                var game = Game(title: url.deletingPathExtension().lastPathComponent, gameID: gameID,
                                 platform: info["platform"] ?? "PS2", fileName: url.lastPathComponent, size: size, bookmark: bookmark)
                 // The same disc imported again replaces its old entry.
-                library.removeAll { $0.fileName == game.fileName && $0.gameID == game.gameID }
+                if let old = library.first(where: { $0.fileName == game.fileName && $0.gameID == game.gameID }) {
+                    game.id = old.id; game.added = old.added; game.lastPlayed = old.lastPlayed; game.secondsPlayed = old.secondsPlayed
+                    library.removeAll { $0.id == old.id }
+                }
                 library.append(game)
                 added.append(game.title)
                 CrashLogAppend("[library] imported \(game.fileName) (\(gameID))\n")
@@ -198,8 +255,10 @@ final class EmulatorModel: ObservableObject {
         if !failed.isEmpty { alertMessage = "Couldn't add:\n" + failed.joined(separator: "\n") }
     }
 
-    func removeGames(at offsets: IndexSet) {
-        library.remove(atOffsets: offsets)
+    /// Takes a game off the list. The disc file itself is left alone.
+    func remove(_ game: Game) {
+        library.removeAll { $0.id == game.id }
+        GameArt.removeAll(game.id)
         saveLibrary()
     }
 
@@ -209,7 +268,7 @@ final class EmulatorModel: ObservableObject {
             alertMessage = "Couldn't find \(game.fileName). It may have been moved or deleted; import it again."
             return
         }
-        if let i = library.firstIndex(of: game) {
+        if let i = library.firstIndex(where: { $0.id == game.id }) {
             library[i].lastPlayed = Date()
             if stale, url.startAccessingSecurityScopedResource() {
                 if let fresh = try? url.bookmarkData() { library[i].bookmark = fresh }
@@ -218,11 +277,15 @@ final class EmulatorModel: ObservableObject {
             saveLibrary()
         }
         bootDisc(url: url)
+        if inGame { playing = game.id; playingSince = Date() }
     }
 
     /// Stops the game and goes back to the menu.
     func backToLibrary() {
         releaseDisc()
+        noteSession()
+        playing = nil
+        playingSince = nil
         hasPicture = false
         status = ""
         inGame = false
