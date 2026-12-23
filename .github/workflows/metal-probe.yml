@@ -1,9 +1,15 @@
 name: Metal GS check
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Mac with an Apple GPU
+        type: choice
+        default: macos-15
+        options: [macos-14, macos-15, macos-26]
 jobs:
   metal:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - name: Metal probe
