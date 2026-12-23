@@ -156,7 +156,7 @@ private:
         [c setConstantValue:&features type:MTLDataTypeUInt atIndex:0];
         return [lib_ newFunctionWithName:@"drawRun" constantValues:c error:err];
     }
-    struct Variants { std::mutex m; std::unordered_map<uint32_t, id<MTLComputePipelineState>> ready; };
+    struct Variants { std::mutex m; int building = 0; std::unordered_map<uint32_t, id<MTLComputePipelineState>> ready; };
     id<MTLComputePipelineState> pipeFor(uint32_t features) {
         const auto it = pipes_.find(features);
         if (it != pipes_.end() && it->second) return it->second;
@@ -167,15 +167,33 @@ private:
             return it->second = r->second;
         }
         if (pipes_.size() >= 48) return pipe_;
-        id<MTLComputePipelineState> full = pipe_;
-        id<MTLFunction> fn = kernelFor(features, nil);
-        pipes_[features] = fn ? nil : full;
-        if (!fn) return full;
         std::shared_ptr<Variants> v = variants_;         // outlives this object if need be
-        [dev_ newComputePipelineStateWithFunction:fn completionHandler:^(id<MTLComputePipelineState> p, NSError* e) {
-            (void)e;
+        {
+            // A new scene needs several at once: one at a time, so that the compiler doesn't
+            // take the cores the game needs. The others are asked for again by later runs.
             std::lock_guard<std::mutex> lk(v->m);
+            if (v->building > 0) return pipe_;
+            ++v->building;
+        }
+        id<MTLComputePipelineState> full = pipe_;
+        id<MTLDevice> dev = dev_;
+        pipes_[features] = nil;
+        void (^done)(id<MTLComputePipelineState>) = ^(id<MTLComputePipelineState> p) {
+            std::lock_guard<std::mutex> lk(v->m);
+            --v->building;
             v->ready[features] = p && p.maxTotalThreadsPerThreadgroup >= 64 ? p : full;
+        };
+        // Both steps run the compiler, so neither may happen on this (the drawing) thread.
+        MTLFunctionConstantValues* c = [MTLFunctionConstantValues new];
+        uint32_t value = features;
+        [c setConstantValue:&value type:MTLDataTypeUInt atIndex:0];
+        [lib_ newFunctionWithName:@"drawRun" constantValues:c completionHandler:^(id<MTLFunction> fn, NSError* e) {
+            (void)e;
+            if (!fn) { done(nil); return; }
+            [dev newComputePipelineStateWithFunction:fn completionHandler:^(id<MTLComputePipelineState> p, NSError* e2) {
+                (void)e2;
+                done(p);
+            }];
         }];
         return full;
     }
