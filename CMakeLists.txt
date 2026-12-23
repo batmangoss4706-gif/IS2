@@ -15,6 +15,8 @@ add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp 
     core/src/memcard.cpp)
 target_include_directories(ps2core PUBLIC core/include)
 target_compile_options(ps2core PRIVATE -Wall -Wextra)
+# As in the app: no fused multiply-add, whose last digit differs from the PS2 maths done in steps.
+target_compile_options(ps2core PUBLIC -ffp-contract=off)
 
 add_executable(ps2run tools/ps2run.cpp)
 target_link_libraries(ps2run ps2core)
