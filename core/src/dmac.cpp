@@ -810,6 +810,15 @@ std::string System::gsTimingSummary() const {
     std::snprintf(b, sizeof b, "gs-timing: gpu runs=%llu cpu runs=%llu prims=%llu splits=%llu waits=%llu setup=%.2fs gpu-wait=%.2fs gpu-busy=%.2fs kernels=%d frames=%llu skipped=%llu | waits for drawing:",
                   (unsigned long long)gs_.gpuRuns, (unsigned long long)gs_.cpuRuns, (unsigned long long)gs_.gpuPrims, (unsigned long long)gs_.gpuSplits, (unsigned long long)gs_.gpuFinishes, gs_.gpuSetupSecs, gs_.gpuWaitSecs, gs_.gpuBusySeconds(), gs_.gpuKernels(), (unsigned long long)gs_.framesSeen, (unsigned long long)gs_.framesSkipped);
     std::string out = b;
+    std::snprintf(b, sizeof b, " | gpu waits: picture %llux %.2fs palette %llux %.2fs upload %llux %.2fs texture %llux %.2fs, avoided: %llu uploads %llu reads",
+                  (unsigned long long)gs_.gpuWaitCount[0], gs_.gpuWaitFor[0], (unsigned long long)gs_.gpuWaitCount[1], gs_.gpuWaitFor[1],
+                  (unsigned long long)gs_.gpuWaitCount[2], gs_.gpuWaitFor[2], (unsigned long long)gs_.gpuWaitCount[3], gs_.gpuWaitFor[3],
+                  (unsigned long long)gs_.gpuUploads, (unsigned long long)gs_.gpuShadowReads);
+    out += b;
+    std::snprintf(b, sizeof b, " | EE waits:");
+    out += b;
+    for (int i = 0; i < kVsCount; ++i)
+        if (vuSyncWait[i] > 0.01) { std::snprintf(b, sizeof b, " [%d] %llux %.2fs", i, (unsigned long long)vuSyncs[i], vuSyncWait[i]); out += b; }
     for (int i = 0; i < 8; ++i)
         if (gs_.stats.syncs[i]) { std::snprintf(b, sizeof b, " %s %llux %.2fs", names[i], (unsigned long long)gs_.stats.syncs[i], gs_.stats.syncWait[i]); out += b; }
     return out;

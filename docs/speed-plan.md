@@ -259,3 +259,14 @@ pairs (55-84% of a core at 40% speed), GPU waits 32-58 ms, IOP 11-18%, EE 33-59%
 - Automatic frame skip (`GS::autoSkipped`): whole game frames, found by the copy into the shown buffer; only the main scene and what is made from it is left out. `PS2_BEHIND=1` forces it for tests.
 - The app's pacing makes up for late vblanks (up to 66 ms) instead of dropping them.
 - Real extra detail would need drawing at 2x: 4x the pixels, so only once the phone log shows the GPU has room.
+
+## Taking turns (22 Dec, evening; phone log of d2efef4, heat 1)
+- The automatic skip halved the new pictures (11 a second) while the counter also counted the repeats (22). It only runs now when the GPU has no time left (busy > 92%), and only pictures that differ count as frames.
+- City, per game frame: EE 33 ms of work + 11 ms waiting, GPU busy 20 ms. The CPU and GPU took turns:
+  - `renderLoop` reported queued batches done all together; now one by one while the next are encoded (`kFly` 6).
+  - Uploads (16x16 palettes, small textures) over VRAM in use waited for the GPU: the GPU copies them in itself (`submitBlocks`), and CPU reads of them come from `shadow_`. `PS2_GPU_SHADOW=0` turns it off.
+  - The EE may run 3 vblanks ahead of the drawing instead of 1 (`vuLagDepth_`, `PS2_VU_LAG=N`).
+- Timing without a phone: `PS2_GPU_EMU_TIME=5` (modelled GPU time, draws nothing) with `PS2_REPLAY_LAG=1 PS2_REPLAY_EE=16.5 PS2_WORKERS=2`; 6-17% less time per frame on two cores.
+- The CPU did the same work 1.6-1.8x slower than in the 707c3cb log. Not explained by the code: the log now has the core's real speed, watts, share of fast cores and Low Power Mode.
+- Hot phone (thermal state 2+): the picture filter drops to one light pass (`economy`).
+- `scene` with UPLOAD=1 tests uploads and palette loads between shapes. Known: UPLOAD=1 MIX=1 seed 6 scene 92 differs by 2 words, with the new path on or off.

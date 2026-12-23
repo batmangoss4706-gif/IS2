@@ -14,14 +14,14 @@ constexpr int kSlots = 3;
 @implementation GameDisplay {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _commands;
-    id<MTLRenderPipelineState> _smoothPipe, _enlargePipe, _sharpenPipe, _plainPipe;
+    id<MTLRenderPipelineState> _smoothPipe, _enlargePipe, _sharpenPipe, _plainPipe, _softPipe;
     id<MTLTexture> _frames[kSlots];              // pictures from the emulator, used in turn
     id<MTLTexture> _clean, _big;                 // after smoothEdges; after enlarge
     dispatch_queue_t _queue;                     // encodes; may wait for the screen
     dispatch_semaphore_t _free;                  // free slots in _frames
     int _next;
     std::atomic<bool> _background;
-    std::atomic<uint64_t> _shown, _dropped;
+    std::atomic<uint64_t> _shown, _dropped, _gpuMicros;
 }
 
 + (Class)layerClass { return [CAMetalLayer class]; }
@@ -61,6 +61,7 @@ constexpr int kSlots = 3;
     _smoothPipe = pipe(@"smoothPass", MTLPixelFormatRGB10A2Unorm);
     _enlargePipe = pipe(@"enlargePass", MTLPixelFormatRGB10A2Unorm);
     _sharpenPipe = pipe(@"sharpenPass", MTLPixelFormatBGRA8Unorm);
+    _softPipe = pipe(@"softPass", MTLPixelFormatBGRA8Unorm);
     _plainPipe = pipe(@"plainPass", MTLPixelFormatBGRA8Unorm);
     // iOS stops apps that use the GPU while in the background.
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -74,6 +75,7 @@ constexpr int kSlots = 3;
 - (void)cameBack { _background = false; }
 - (uint64_t)shown { return _shown.load(); }
 - (uint64_t)dropped { return _dropped.load(); }
+- (double)gpuSeconds { return _gpuMicros.load() * 1e-6; }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -126,18 +128,25 @@ constexpr int kSlots = 3;
         [e endEncoding];
     };
     BOOL smooth = self.smooth && _smoothPipe && _enlargePipe && _sharpenPipe;
+    const BOOL soft = smooth && self.economy && _softPipe;
     if (smooth) {
         _clean = [self textureLike:_clean width:frame.width height:frame.height format:MTLPixelFormatRGB10A2Unorm target:YES];
-        _big = [self textureLike:_big width:W height:H format:MTLPixelFormatRGB10A2Unorm target:YES];
-        smooth = _clean && _big;
+        if (!soft) _big = [self textureLike:_big width:W height:H format:MTLPixelFormatRGB10A2Unorm target:YES];
+        smooth = _clean && (soft || _big);
     }
-    if (smooth) {
+    if (smooth && soft) {
+        pass(_smoothPipe, frame, _clean);
+        pass(_softPipe, _clean, drawable.texture);
+    } else if (smooth) {
         pass(_smoothPipe, frame, _clean);
         pass(_enlargePipe, _clean, _big);
         pass(_sharpenPipe, _big, drawable.texture);
     } else pass(_plainPipe, frame, drawable.texture);
     [cb presentDrawable:drawable];
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; dispatch_semaphore_signal(freeSlots); }];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        self->_gpuMicros += (uint64_t)(MAX(0.0, done.GPUEndTime - done.GPUStartTime) * 1e6);
+        dispatch_semaphore_signal(freeSlots);
+    }];
     [cb commit];
     ++_shown;
 }

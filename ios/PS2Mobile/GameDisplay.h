@@ -14,6 +14,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Pictures put on screen and dropped so far.
 @property (atomic, readonly) uint64_t shown;
 @property (atomic, readonly) uint64_t dropped;
+/// Set while the phone is hot: a lighter filter (one simple full-screen pass instead of two
+/// heavy ones).
+@property (atomic) BOOL economy;
+/// Seconds the GPU has spent on the picture filter so far.
+@property (nonatomic, readonly) double gpuSeconds;
 @end
 
 NS_ASSUME_NONNULL_END

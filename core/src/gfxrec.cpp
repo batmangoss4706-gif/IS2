@@ -100,6 +100,11 @@ bool System::replayGfx(const std::string& path, const std::function<void(uint64_
     p = snapEnd;
     uint64_t frame = 0;
     std::vector<uint8_t> buf;
+    // PS2_REPLAY_LAG=1: through the worker threads with a frame of slack, as a running game
+    // does it (for timing). Otherwise each vblank is finished before the next begins.
+    const char* lagEnv = std::getenv("PS2_REPLAY_LAG");
+    const double eeMs = std::getenv("PS2_REPLAY_EE") ? std::atof(std::getenv("PS2_REPLAY_EE")) : 0;   // stands in for the game's own work per vblank
+    const bool lag = lagEnv && lagEnv[0] == '1' && vuThreadOn_;
     while (p + 5 <= end) {
         const uint8_t type = static_cast<uint8_t>(*p++);
         uint32_t count; std::memcpy(&count, p, 4); p += 4;
@@ -111,10 +116,24 @@ bool System::replayGfx(const std::string& path, const std::function<void(uint64_
         buf.assign(p, p + bytes);
         p += bytes;
         switch (type) {
-        case kEvVif1: vifData(1, reinterpret_cast<const uint32_t*>(buf.data()), count); break;
-        case kEvPath3: gifPath(reinterpret_cast<const uint64_t*>(buf.data()), count, 3); break;
+        case kEvVif1: if (lag) { vif1Data(reinterpret_cast<const uint32_t*>(buf.data()), count); break; } vifData(1, reinterpret_cast<const uint32_t*>(buf.data()), count); break;
+        case kEvPath3: if (lag) { path3Data(reinterpret_cast<const uint64_t*>(buf.data()), count); break; } gifPath(reinterpret_cast<const uint64_t*>(buf.data()), count, 3); break;
         case kEvPriv: if (count < 0x80) std::memcpy(&gsPriv_[count], buf.data(), 8); break;
         case kEvFrame:
+            if (lag) {
+                if (eeMs > 0) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(eeMs));
+                vqPush(3, gsPriv_, 0x80, sizeof gsPriv_);
+                vqPublish();
+                ++dispSent_;
+                {
+                    std::unique_lock<std::mutex> lk(dispMutex_);
+                    dispCv_.wait(lk, [&] { return dispDone_.load(std::memory_order_acquire) + vuLagDepth_ >= dispSent_; });
+                }
+                applyVuEvents();
+                takeAsyncFrame();
+                if (onFrame) onFrame(++frame);
+                break;
+            }
             vuSync();                                               // the worker threads finish the frame first
             gs_.drewSinceRead = true; gs_.forgetDisplay();                               // show every frame, drawn or not
             showGsFrame();

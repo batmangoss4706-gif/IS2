@@ -30,7 +30,7 @@ System::System() : cpu_(bus_) {
     if (const char* fs = std::getenv("PS2_FRAMESKIP")) frameSkip_ = fs[0] == '1';
     if (const char* bh = std::getenv("PS2_BEHIND")) setBehind(bh[0] == '1');            // test: always skip every second frame
     if (const char* eb = std::getenv("PS2_EE_BLOCKS")) cpu_.blockEngine = eb[0] == '1';
-    if (const char* vl = std::getenv("PS2_VU_LAG")) vuLag_ = vl[0] == '1';
+    if (const char* vl = std::getenv("PS2_VU_LAG")) { const int n = std::atoi(vl); vuLag_ = n > 0; vuLagDepth_ = static_cast<uint64_t>(std::max(1, n)); }
     if (const char* g = std::getenv("PS2_GPU"); g && g[0] == '1') {
         std::string why;
         if (!gs_.setGpu(true, &why)) std::fprintf(stderr, "GPU drawing unavailable: %s\n", why.c_str());
@@ -219,14 +219,15 @@ StopReason System::runFrame() {
             // so the VU1 thread always catches up here.
             const bool lag = vuLag_ && vuThreadOn_ && !gs_.tracing && gsTraceFrame_ == ~0ull && gfxRecPath_.empty();
             if (lag) {
-                // Queue this vblank's readout behind the drawing; wait only for the previous one.
+                // Queue this vblank's readout behind the drawing; wait only for one a few
+                // vblanks back. (Nothing is late because of that when the drawing keeps up.)
                 vqPush(3, gsPriv_, 0x80, sizeof gsPriv_);
                 vqPublish();
                 ++dispSent_;
-                if (dispDone_.load(std::memory_order_acquire) + 1 < dispSent_) {
+                if (dispDone_.load(std::memory_order_acquire) + vuLagDepth_ < dispSent_) {
                     const auto t0 = std::chrono::steady_clock::now();
                     std::unique_lock<std::mutex> lk(dispMutex_);
-                    dispCv_.wait(lk, [&] { return dispDone_.load(std::memory_order_acquire) + 1 >= dispSent_; });
+                    dispCv_.wait(lk, [&] { return dispDone_.load(std::memory_order_acquire) + vuLagDepth_ >= dispSent_; });
                     lk.unlock();
                     const double w = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                     addTime(hostWait_, w);

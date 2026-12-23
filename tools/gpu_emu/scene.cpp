@@ -11,7 +11,7 @@ using namespace ps2;
 int main(int argc, char** argv) {
     const int scenes = argc > 1 ? std::atoi(argv[1]) : 300;
     const unsigned seed0 = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 1;
-    int bad = 0; uint64_t onGpu = 0, onCpu = 0;
+    int bad = 0; uint64_t onGpu = 0, onCpu = 0, ups = 0, shadow = 0;
     for (int n = 0; n < scenes; ++n) {
         std::mt19937 rng(seed0 * 100000u + static_cast<unsigned>(n));
         auto R = [&](uint32_t k) { return static_cast<uint32_t>(rng() % k); };
@@ -39,7 +39,24 @@ int main(int argc, char** argv) {
             reg(0x3B, R(256) | (uint64_t(R(2)) << 15) | (uint64_t(R(256)) << 32));                                      // TEXA
             reg(0x3D, rng() & 0xFFFFFF);                                                                                // FOGCOL
             reg(0x46, R(2)); reg(0x49, R(8) == 0); reg(0x4A, R(8) == 0);                                                // COLCLAMP PABE FBA
+            // UPLOAD=1: image data written over textures, palettes and frames between shapes.
+            const bool uploads = std::getenv("UPLOAD") != nullptr;
             for (int p = 0; p < 12; ++p) {
+                if (uploads && R(2)) {
+                    static const uint32_t ups[] = {0, 0, 0, 2, 0x13, 0x14, 1, 0x1B};
+                    const uint32_t psm = ups[R(8)], where = R(4);
+                    const uint32_t bp = where == 0 ? 0x1F00 : where == 1 ? fbp * 32 + R(64) : tbp + R(16);
+                    const uint32_t w = 16u << R(3), h = R(6) ? 16u << R(3) : 8 + R(30), dx = R(4) ? 0 : R(5) * 8, dy = R(4) ? 0 : R(5) * 8;
+                    const uint32_t bpp = psm == 0 ? 32 : psm == 1 ? 24 : psm == 2 ? 16 : psm == 0x14 ? 4 : 8;
+                    reg(0x50, (uint64_t(bp) << 32) | (uint64_t(1 + R(4)) << 48) | (uint64_t(psm) << 56));               // BITBLTBUF
+                    reg(0x51, (uint64_t(dx) << 32) | (uint64_t(dy) << 48));                                             // TRXPOS
+                    reg(0x52, w | (uint64_t(h) << 32));                                                                 // TRXREG
+                    reg(0x53, 0);                                                                                       // TRXDIR
+                    for (uint32_t k = 0; k < (w * h * bpp + 63) / 64; ++k) reg(0x54, (uint64_t(rng()) << 32) | rng());  // HWREG
+                }
+                if (uploads && R(3) == 0)
+                    reg(0x06, tbp | (4ull << 14) | (uint64_t(tpsms[R(8)]) << 20) | (uint64_t(5 + R(3)) << 26) | (uint64_t(5 + R(3)) << 30) |
+                              (uint64_t(R(2)) << 34) | (uint64_t(R(4)) << 35) | (0x1F00ull << 37) | (uint64_t(R(2) ? 0 : 2) << 51) | (1ull << 61));   // TEX0 with a palette load
                 const uint32_t type = R(7);
                 reg(0x00, type | (R(2) << 3) | (R(2) << 4) | (R(2) << 5) | (R(2) << 6) | (R(2) << 8));                  // PRIM
                 const int nv = type == 0 ? 1 : type == 1 || type == 6 ? 2 : type == 3 ? 3 : 4 + static_cast<int>(R(5));
@@ -67,12 +84,12 @@ int main(int argc, char** argv) {
             gs->gifData(pkt.data(), pkt.size() / 2, 3);
             gs->flush();
             out[g].assign(gs->vram.begin(), gs->vram.end());
-            if (g) { onGpu += gs->gpuRuns; onCpu += gs->cpuRuns; }
+            if (g) { onGpu += gs->gpuRuns; onCpu += gs->cpuRuns; ups += gs->gpuUploads; shadow += gs->gpuShadowReads; }
         }
         size_t diff = 0, first = 0;
         for (size_t k = 0; k < out[0].size(); ++k) if (out[0][k] != out[1][k]) { if (!diff) first = k; ++diff; }
         if (diff) { ++bad; if (bad <= 8) std::printf("scene %d: %zu words differ, first %zx: cpu %08x gpu %08x\n", n, diff, first, out[0][first], out[1][first]); }
     }
-    std::printf("%d scenes, %d differ (%llu runs on the GPU path, %llu on the CPU)\n", scenes, bad, (unsigned long long)onGpu, (unsigned long long)onCpu);
+    std::printf("%d scenes, %d differ (%llu runs on the GPU path, %llu on the CPU; %llu uploads by the GPU, %llu reads from the copy)\n", scenes, bad, (unsigned long long)onGpu, (unsigned long long)onCpu, (unsigned long long)ups, (unsigned long long)shadow);
     return bad != 0;
 }

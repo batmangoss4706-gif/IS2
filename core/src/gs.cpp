@@ -181,23 +181,26 @@ uint32_t GS::addr4(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {    // nib
     return (bp * 512 + page * 16384 + kBlock16[0][(y >> 4) & 7][(x >> 5) & 3] * 512 + col) & (kVramWords * 8 - 1);
 }
 
-PS2_INLINE uint32_t GS::readPixel(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) const {
+PS2_INLINE uint32_t GS::readPixelAt(const uint32_t* v, uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
     switch (psm) {
-    case PSMCT32: return vram[addr32(bp, bw, x, y)];
-    case PSMCT24: return vram[addr32(bp, bw, x, y)] & 0xFFFFFF;
-    case PSMZ32: return vram[addr32Z(bp, bw, x, y)];
-    case PSMZ24: return vram[addr32Z(bp, bw, x, y)] & 0xFFFFFF;
+    case PSMCT32: return v[addr32(bp, bw, x, y)];
+    case PSMCT24: return v[addr32(bp, bw, x, y)] & 0xFFFFFF;
+    case PSMZ32: return v[addr32Z(bp, bw, x, y)];
+    case PSMZ24: return v[addr32Z(bp, bw, x, y)] & 0xFFFFFF;
     case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: {
         const int var = psm == PSMCT16 ? 0 : psm == PSMCT16S ? 1 : psm == PSMZ16 ? 2 : 3;
         const uint32_t h = addr16(bp, bw, x, y, var);
-        return (vram[h >> 1] >> ((h & 1) * 16)) & 0xFFFF; }
-    case PSMT8: { const uint32_t b = addr8(bp, bw, x, y); return (vram[b >> 2] >> ((b & 3) * 8)) & 0xFF; }
-    case PSMT4: { const uint32_t n = addr4(bp, bw, x, y); return (vram[n >> 3] >> ((n & 7) * 4)) & 0xF; }
-    case PSMT8H: return vram[addr32(bp, bw, x, y)] >> 24;
-    case PSMT4HL: return (vram[addr32(bp, bw, x, y)] >> 24) & 0xF;
-    case PSMT4HH: return vram[addr32(bp, bw, x, y)] >> 28;
-    default: return vram[addr32(bp, bw, x, y)];
+        return (v[h >> 1] >> ((h & 1) * 16)) & 0xFFFF; }
+    case PSMT8: { const uint32_t b = addr8(bp, bw, x, y); return (v[b >> 2] >> ((b & 3) * 8)) & 0xFF; }
+    case PSMT4: { const uint32_t n = addr4(bp, bw, x, y); return (v[n >> 3] >> ((n & 7) * 4)) & 0xF; }
+    case PSMT8H: return v[addr32(bp, bw, x, y)] >> 24;
+    case PSMT4HL: return (v[addr32(bp, bw, x, y)] >> 24) & 0xF;
+    case PSMT4HH: return v[addr32(bp, bw, x, y)] >> 28;
+    default: return v[addr32(bp, bw, x, y)];
     }
+}
+PS2_INLINE uint32_t GS::readPixel(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) const {
+    return readPixelAt(vram.data(), psm, bp, bw, x, y);
 }
 
 PS2_INLINE void GS::writePixel(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t v) {
@@ -422,7 +425,8 @@ void GS::loadClut(uint64_t tex0) {
     readClut(tex0, texclut_);
 }
 
-void GS::readClut(uint64_t tex0, uint64_t texclut) {
+void GS::readClut(uint64_t tex0, uint64_t texclut, const uint32_t* from) {
+    if (!from) from = vram.data();
     const uint32_t cbp = bits(tex0, 37, 14);
     const uint32_t psm = bits(tex0, 20, 6);
     const uint32_t cpsm = bits(tex0, 51, 4);
@@ -435,13 +439,13 @@ void GS::readClut(uint64_t tex0, uint64_t texclut) {
         if (csm2) {                                                 // CSM2: a plain row via TEXCLUT
             x = bits(texclut, 6, 6) * 16 + i; y = bits(texclut, 12, 10);
             const uint32_t cbw = std::max<uint32_t>(1, bits(texclut, 0, 6));
-            clut_[eight ? i : ((csa * 16 + i) & 255)] = readPixel(cpsm == 0 ? PSMCT32 : PSMCT16, cbp, cbw, x, y);
+            clut_[eight ? i : ((csa * 16 + i) & 255)] = readPixelAt(from, cpsm == 0 ? PSMCT32 : PSMCT16, cbp, cbw, x, y);
             continue;
         }
         if (eight) { x = (i & 7) | ((i & 0x10) >> 1); y = ((i >> 5) << 1) | ((i >> 3) & 1); }
         else { x = i & 7; y = i >> 3; }
         const uint32_t p = cpsm == 0 ? PSMCT32 : (cpsm == 0xA ? PSMCT16S : PSMCT16);
-        clut_[eight ? i : ((csa * 16 + i) & 255)] = readPixel(p, cbp, 1, x, y);
+        clut_[eight ? i : ((csa * 16 + i) & 255)] = readPixelAt(from, p, cbp, 1, x, y);
     }
 }
 
@@ -484,10 +488,10 @@ bool GS::rowMap(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t y, void* out) {
 }
 
 // Writes n pixels of an upload at (x, y): src holds them packed, starting at its pixel `at`.
-void GS::writeRow(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t n, const uint8_t* src, size_t at) {
+void GS::writeRow(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t n, const uint8_t* src, size_t at, uint32_t* to) {
     RowMap r;
     rowMap(psm, bp, bw, y, &r);
-    uint8_t* const v8 = reinterpret_cast<uint8_t*>(vram.data());
+    uint8_t* const v8 = reinterpret_cast<uint8_t*>(to);
     auto each = [&](auto put) {
         for (uint32_t k = 0; k < n;) {                       // page by page
             const uint32_t in = x & (r.pw - 1), run = std::min(n - k, r.pw - in);
@@ -511,7 +515,7 @@ void GS::writeRow(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y
 }
 
 // Many words of an upload at once: whole rows where the format allows, else word by word.
-void GS::trxWords(Trx& t, const uint64_t* d, size_t n, bool write) {
+void GS::trxWords(Trx& t, const uint64_t* d, size_t n, bool write, uint32_t* to) {
     const uint32_t psm = bits(t.bitbltbuf, 56, 6), bp = bits(t.bitbltbuf, 32, 14), bw = bits(t.bitbltbuf, 48, 6);
     const uint32_t x0 = bits(t.trxpos, 32, 11), y0 = bits(t.trxpos, 48, 11), w = bits(t.trxreg, 0, 12), h = bits(t.trxreg, 32, 12);
     uint32_t bpp = 0;
@@ -528,7 +532,7 @@ void GS::trxWords(Trx& t, const uint64_t* d, size_t n, bool write) {
     const size_t total = n * (64 / bpp);
     while (t.active && at < total) {
         const uint32_t run = static_cast<uint32_t>(std::min<size_t>(total - at, x0 + w - t.x));
-        if (write) writeRow(psm, bp, bw, t.x, t.y & 2047, run, src, at);
+        if (write) writeRow(psm, bp, bw, t.x, t.y & 2047, run, src, at, to ? to : vram.data());
         at += run; t.x += run;
         if (t.x >= x0 + w) { t.x = x0; if (++t.y >= y0 + h) t.active = false; }
     }
@@ -1070,6 +1074,73 @@ bool GS::surfOverlap(const Surf& small, const Surf& big) {
     return false;
 }
 
+// The 256-byte blocks of a rectangle. whole: only if it fills every one of them.
+bool GS::blocksOf(const Surf& s, std::vector<uint16_t>& out, bool whole) {
+    out.clear();
+    if (s.x0 < 0 || s.y0 < 0 || s.x1 <= s.x0 || s.y1 <= s.y0 || s.x1 > 2048 || s.y1 > 2048) return false;
+    const BlockGeom a = blockGeom(s.psm);
+    if (whole && ((s.x0 | s.x1) % a.bw || (s.y0 | s.y1) % a.bh)) return false;
+    const int bx0 = s.x0 / a.bw, bx1 = (s.x1 - 1) / a.bw, by0 = s.y0 / a.bh, by1 = (s.y1 - 1) / a.bh;
+    if (static_cast<int64_t>(bx1 - bx0 + 1) * (by1 - by0 + 1) > 2048) return false;      // big: not worth it
+    int d0, d1, perBw;
+    pageGeom(s.psm, d0, d1, perBw); const int aw = std::max<int>(1, static_cast<int>(s.bw) * perBw / 2);
+    for (int by = by0; by <= by1; ++by)
+        for (int bx = bx0; bx <= bx1; ++bx) {
+            const int x = bx * a.bw, y = by * a.bh, page = x / a.pw + (y / a.ph) * aw;
+            out.push_back(static_cast<uint16_t>((s.bp + page * 32 + a.table[((y % a.ph) / a.bh) * a.cols + (x % a.pw) / a.bw]) & 16383));
+        }
+    return true;
+}
+
+bool GS::uploadOnGpu(const Batch::Decode& d, const Surf& to) {
+    uint32_t bpp = 0;
+    switch (to.psm) {
+    case PSMCT32: case PSMZ32: bpp = 32; break;
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: bpp = 16; break;
+    case PSMT8: bpp = 8; break;
+    case PSMT4: bpp = 4; break;
+    default: return false;                                   // only some bits of each word
+    }
+    const uint32_t w = static_cast<uint32_t>(bits(d.trx.trxreg, 0, 12)), h = static_cast<uint32_t>(bits(d.trx.trxreg, 32, 12));
+    // All of it, from the first pixel to the last.
+    if (!d.trx.active || d.trx.pendingBits || d.trx.x != static_cast<uint32_t>(to.x0) || d.trx.y != static_cast<uint32_t>(to.y0) ||
+        to.x1 - to.x0 != static_cast<int>(w) || to.y1 - to.y0 != static_cast<int>(h) ||
+        d.words.size() * 64 < static_cast<uint64_t>(w) * h * bpp || !blocksOf(to, blockList_, true)) return false;
+    // A block written twice would come out in any order.
+    blockSet_.assign(256, 0);
+    for (uint16_t k : blockList_) { uint64_t& m = blockSet_[k >> 6]; if ((m >> (k & 63)) & 1) return false; m |= 1ull << (k & 63); }
+    if (shadow_.empty()) shadow_.resize(kVramWords);
+    Trx t = d.trx;
+    trxWords(t, d.words.data(), d.words.size(), true, shadow_.data());
+    if (!gpu_->submitBlocks(blockList_.data(), static_cast<uint32_t>(blockList_.size()), shadow_.data())) return false;
+    gpuQueued_ = true;
+    ++gpuUploads;
+    const uint64_t seq = gpu_->lastSeq();
+    for (uint16_t k : blockList_) gpuWrSeq_[k >> 5] = seq;
+    gpuSurfs_.push_back({seq, {to}, {}, blockList_});
+    return true;
+}
+
+bool GS::shadowed(const Surf& s) {
+    if (shadow_.empty() || !blocksOf(s, blockList_, false)) return false;
+    blockSet_.assign(256, 0);
+    size_t left = 0;
+    for (uint16_t k : blockList_) { uint64_t& m = blockSet_[k >> 6]; left += !((m >> (k & 63)) & 1); m |= 1ull << (k & 63); }
+    for (size_t k = gpuSurfs_.size(); k-- > 0 && left;) {    // newest first
+        const RunSurfs& r = gpuSurfs_[k];
+        if (!r.blocks.empty()) {
+            for (uint16_t q : r.blocks) { uint64_t& m = blockSet_[q >> 6]; left -= (m >> (q & 63)) & 1; m &= ~(1ull << (q & 63)); }
+        } else {
+            for (const Surf& u : r.drawn) if (surfOverlap(s, u)) return false;       // only the GPU knows these
+        }
+    }
+    // What no queued run touches is in VRAM already.
+    for (uint16_t k : blockList_)
+        if ((blockSet_[k >> 6] >> (k & 63)) & 1) std::memcpy(&shadow_[k * 64u], &vram[k * 64u], 256);
+    ++gpuShadowReads;
+    return true;
+}
+
 uint64_t GS::renderBatchGpu(const Batch& b) {
     // Pages the pending primitives draw into, and pages they read textures from.
     uint64_t total = 0, pages[8] = {}, reads[8] = {};
@@ -1136,7 +1207,7 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
                 if ((pages[pg >> 6] >> (pg & 63)) & 1) self->gpuWrSeq_[pg] = seq;
                 if ((reads[pg >> 6] >> (pg & 63)) & 1) self->gpuRdSeq_[pg] = seq;
             }
-            self->gpuSurfs_.push_back({seq, std::move(drawn), std::move(read)});
+            self->gpuSurfs_.push_back({seq, std::move(drawn), std::move(read), {}});
         }
         drawn.clear(); read.clear();
         start = seen = to; used.clear(); std::memset(pages, 0, sizeof pages); std::memset(reads, 0, sizeof reads);
@@ -1227,7 +1298,20 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
             }
             if (conflict) flushTo(d.at);
         }
-        if (const uint64_t dep = dependsOn(d)) gpuFinish(dep);
+        const uint32_t* from = nullptr;                      // read VRAM itself
+        if (const uint64_t dep = dependsOn(d)) {
+            if (gpuShadow_ && !d.display) {
+                if (d.upload) { if (self->uploadOnGpu(d, uploadSurf(d.trx))) continue; }
+                else if (d.clut == 1 ? bits(d.tex0, 55, 1) == 0 && self->shadowed(clutSurf(d.tex0))
+                                     : d.p.wmS < 2 && d.p.wmT < 2 && self->shadowed(texSurf(d))) from = shadow_.data();
+            }
+        if (!from) {
+            const double w0 = gpuWaitSecs; const uint64_t n0 = gpuFinishes;
+            gpuFinish(dep);
+            const int why = d.display ? 0 : d.clut ? 1 : d.upload ? 2 : 3;
+            self->gpuWaitFor[why] += gpuWaitSecs - w0; self->gpuWaitCount[why] += gpuFinishes - n0;
+        }
+        }
         if (d.upload) {
             Trx t = d.trx;
             trxWords(t, d.words.data(), d.words.size(), true);
@@ -1235,11 +1319,11 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
             self->dispOk_ = readDisplay(d.words.data(), self->dispBuf_, self->dispW_, self->dispH_);
             self->dispReady_.store(true, std::memory_order_release);
         } else if (d.clut == 1) {
-            const_cast<GS*>(this)->readClut(d.tex0, d.texclut);
+            const_cast<GS*>(this)->readClut(d.tex0, d.texclut, from);
         } else if (d.clut == 2) {
             for (int k = 0; k < 256; ++k) d.pal[k] = d.cpsm == 0 ? clut_[k] : expand16(clut_[k], d.texa, true);
         } else {
-            applyDecode(d);
+            applyDecode(d, from);
         }
     }
     // The GPU may still be drawing: whoever runs this waits (gpuFinish) before the batch
@@ -1489,26 +1573,32 @@ uint64_t GS::renderRangeCpu(const Batch& b, size_t from, size_t to) {
 
 void GS::renderLoop() {
     promoteThread();
+    // Batches go to the GPU as soon as they arrive, and each is reported done as soon as the
+    // GPU has finished with it, so that the GS thread fills the next one while the GPU still
+    // draws. (Reporting them all together made the two take turns: one slept while the
+    // other worked.) Until it is reported, a batch's pages count as being drawn.
+    uint64_t sent = 0;                                       // batches handed to the GPU so far
+    uint64_t seqs[kFly] = {};                                // the last GPU run of each
     std::unique_lock<std::mutex> lk(rm_);
+    sent = flyDone_.load(std::memory_order_relaxed);
     for (;;) {
-        rcv_.wait(lk, [&] { return quit_ || flyDone_.load(std::memory_order_relaxed) < submitted_; });
+        const uint64_t done = flyDone_.load(std::memory_order_relaxed);
+        if (done == sent) rcv_.wait(lk, [&] { return quit_ || sent < submitted_; });
         if (quit_) return;
-        const uint64_t idx = flyDone_.load(std::memory_order_relaxed);
-        uint64_t end = idx;
-        // Work through every batch queued so far, leaving the GPU drawing in the
-        // background; only then wait for it and report them all done (until then their
-        // pages count as being drawn, so the GS thread won't touch them).
-        while (end < submitted_ && end - idx < static_cast<uint64_t>(kFly)) {
+        if (sent < submitted_) {
             lk.unlock();
-            const int slot = static_cast<int>(end % kFly);
+            const int slot = static_cast<int>(sent % kFly);
             flyPixelsSlot_[slot] = renderBatch(fly_[slot]);
+            seqs[slot] = gpuQueued_ ? gpu_->lastSeq() : 0;
             lk.lock();
-            ++end;
+            ++sent;
+            continue;
         }
         lk.unlock();
-        gpuFinish();
+        if (done + 1 == sent) gpuFinish();                   // the last one: nothing stays queued
+        else if (seqs[done % kFly]) gpuFinish(seqs[done % kFly]);
         lk.lock();
-        flyDone_.store(end, std::memory_order_release);
+        flyDone_.store(done + 1, std::memory_order_release);
         rdone_.notify_all();
     }
 }
@@ -1856,7 +1946,7 @@ const GS::TexEntry* GS::cachedTexture() {
             TexEntry* ne = fresh.get();
             std::vector<int> rects; size_t done = 0;
             changedRects(p, ne->pages, ne->gens, rects, done);
-            for (size_t r = 0; r + 3 < rects.size(); r += 4) decodeRect(*ne, p, texa_, rects[r], rects[r + 1], rects[r + 2], rects[r + 3]);
+            for (size_t r = 0; r + 3 < rects.size(); r += 4) decodeRect(*ne, p, texa_, rects[r], rects[r + 1], rects[r + 2], rects[r + 3], vram.data());
             for (size_t k = 0; k < ne->pages.size(); ++k) ne->gens[k] = pageGen_[ne->pages[k]];
             ne->content = h;
             it->second = std::move(fresh); e = ne;
@@ -1935,7 +2025,7 @@ const GS::TexEntry* GS::cachedTexture() {
         std::vector<int> rects; decoded = 0;
         changedRects(p, prev->pages, prev->gens, rects, decoded);
         if (indexed) { e->rgba.clear(); e->idx = prev->idx; } else { e->idx.clear(); e->rgba = prev->rgba; }
-        for (size_t r = 0; r + 3 < rects.size(); r += 4) decodeRect(*e, p, texa_, rects[r], rects[r + 1], rects[r + 2], rects[r + 3]);
+        for (size_t r = 0; r + 3 < rects.size(); r += 4) decodeRect(*e, p, texa_, rects[r], rects[r + 1], rects[r + 2], rects[r + 3], vram.data());
         ++stats.texPatches;
     } else {
         decodeTexture(*e, p, texa_);
@@ -2013,35 +2103,39 @@ void GS::changedRects(const PixSetup& p, const std::vector<uint16_t>& pages, con
         }
 }
 
-void GS::applyDecode(const Batch::Decode& d) const {
-    if (!d.src) { decodeTexture(*d.e, d.p, d.texa); return; }
-    if (d.e->indexed) d.e->idx = d.src->idx; else d.e->rgba = d.src->rgba;
-    for (size_t r = 0; r + 3 < d.rects.size(); r += 4) decodeRect(*d.e, d.p, d.texa, d.rects[r], d.rects[r + 1], d.rects[r + 2], d.rects[r + 3]);
+void GS::applyDecode(const Batch::Decode& d, const uint32_t* from) const {
+    if (!from) from = vram.data();
+    if (!d.src) { decodeTexture(*d.e, d.p, d.texa, from); return; }
+    // (Into the storage it has: the GS thread may look at its size meanwhile.)
+    if (d.e->indexed) std::copy_n(d.src->idx.data(), std::min(d.e->idx.size(), d.src->idx.size()), d.e->idx.data());
+    else std::copy_n(d.src->rgba.data(), std::min(d.e->rgba.size(), d.src->rgba.size()), d.e->rgba.data());
+    for (size_t r = 0; r + 3 < d.rects.size(); r += 4) decodeRect(*d.e, d.p, d.texa, d.rects[r], d.rects[r + 1], d.rects[r + 2], d.rects[r + 3], from);
 }
 
-void GS::decodeRect(TexEntry& e, const PixSetup& p, uint64_t texa, int u0, int v0, int u1, int v1) const {
+void GS::decodeRect(TexEntry& e, const PixSetup& p, uint64_t texa, int u0, int v0, int u1, int v1, const uint32_t* from) const {
     if (e.indexed) {
         for (int v = v0; v < v1; ++v)
-            for (int u = u0; u < u1; ++u) e.idx[static_cast<size_t>(v) * p.tw + u] = static_cast<uint8_t>(readPixel(p.tpsm, p.tbp, p.tbw, u & 2047, v & 2047));
+            for (int u = u0; u < u1; ++u) e.idx[static_cast<size_t>(v) * p.tw + u] = static_cast<uint8_t>(readPixelAt(from, p.tpsm, p.tbp, p.tbw, u & 2047, v & 2047));
     } else {
         for (int v = v0; v < v1; ++v)
-            for (int u = u0; u < u1; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, nullptr, u, v);
+            for (int u = u0; u < u1; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, nullptr, u, v, from);
     }
 }
 
-void GS::decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa) const {
+void GS::decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa, const uint32_t* from) const {
+    if (!from) from = vram.data();
     const size_t n = static_cast<size_t>(p.tw) * p.th;
     const uint32_t psm = p.tpsm;
     if (e.indexed) {
         e.rgba.clear(); e.rgba.shrink_to_fit();
         e.idx.resize(n);
         for (int v = 0; v < p.th; ++v)
-            for (int u = 0; u < p.tw; ++u) e.idx[static_cast<size_t>(v) * p.tw + u] = static_cast<uint8_t>(readPixel(psm, p.tbp, p.tbw, u & 2047, v & 2047));
+            for (int u = 0; u < p.tw; ++u) e.idx[static_cast<size_t>(v) * p.tw + u] = static_cast<uint8_t>(readPixelAt(from, psm, p.tbp, p.tbw, u & 2047, v & 2047));
     } else {
         e.idx.clear(); e.idx.shrink_to_fit();
         e.rgba.resize(n);
         for (int v = 0; v < p.th; ++v)
-            for (int u = 0; u < p.tw; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, nullptr, u, v);
+            for (int u = 0; u < p.tw; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, nullptr, u, v, from);
     }
 }
 
@@ -2110,7 +2204,8 @@ PS2_INLINE uint32_t GS::texelFast(const DrawState& st, int u, int v) const {
     return st.pal[idx];
 }
 
-uint32_t GS::texelVram(const PixSetup& p, uint64_t texa, const uint32_t* pal, int u, int v) const {
+uint32_t GS::texelVram(const PixSetup& p, uint64_t texa, const uint32_t* pal, int u, int v, const uint32_t* from) const {
+    if (!from) from = vram.data();
     auto wrap = [](int x, int size, uint32_t mode, int mn, int mx) {
         switch (mode) {
         case 0: return x & (size - 1);
@@ -2123,15 +2218,15 @@ uint32_t GS::texelVram(const PixSetup& p, uint64_t texa, const uint32_t* pal, in
     v = wrap(v, p.th, p.wmT, p.minV, p.maxV);
     const uint32_t ux = static_cast<uint32_t>(u) & 2047, vy = static_cast<uint32_t>(v) & 2047;
     switch (p.tpsm) {
-    case PSMCT32: return vram[addr32(p.tbp, p.tbw, ux, vy)];
-    case PSMZ32: return vram[addr32Z(p.tbp, p.tbw, ux, vy)];
+    case PSMCT32: return from[addr32(p.tbp, p.tbw, ux, vy)];
+    case PSMZ32: return from[addr32Z(p.tbp, p.tbw, ux, vy)];
     case PSMCT24: case PSMZ24: {
-        const uint32_t raw = readPixel(p.tpsm, p.tbp, p.tbw, ux, vy);
+        const uint32_t raw = readPixelAt(from, p.tpsm, p.tbp, p.tbw, ux, vy);
         return raw | ((p.aem && !raw) ? 0 : p.ta0 << 24); }
     case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S:
-        return expand16(readPixel(p.tpsm, p.tbp, p.tbw, ux, vy), texa, true);
+        return expand16(readPixelAt(from, p.tpsm, p.tbp, p.tbw, ux, vy), texa, true);
     default: {
-        uint32_t idx = readPixel(p.tpsm, p.tbp, p.tbw, ux, vy);
+        uint32_t idx = readPixelAt(from, p.tpsm, p.tbp, p.tbw, ux, vy);
         if (p.tpsm == PSMT4 || p.tpsm == PSMT4HL || p.tpsm == PSMT4HH) idx = (p.csa * 16 + idx) & 255;
         if (pal) return pal[idx];                        // converted when the primitive was queued
         const uint32_t e = clut_[idx];

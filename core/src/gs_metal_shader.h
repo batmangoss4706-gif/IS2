@@ -461,4 +461,9 @@ kernel void copyPages(device const uint4* from [[buffer(0)]], device uint4* to [
     const uint at = pages[gid >> 9] * 512u + (gid & 511u);
     to[at] = from[at];
 }
+// Puts uploaded 256-byte blocks where they belong in VRAM.
+kernel void copyBlocks(device const uint4* data [[buffer(0)]], device uint4* vram [[buffer(1)]],
+                       device const uint* blocks [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    vram[blocks[gid >> 4] * 16u + (gid & 15u)] = data[gid];
+}
 )MSL";

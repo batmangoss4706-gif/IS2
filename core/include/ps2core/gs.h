@@ -115,6 +115,7 @@ public:
     static uint32_t addr8(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y);
     static uint32_t addr4(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y);
 
+    static uint32_t readPixelAt(const uint32_t* v, uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y);
     uint32_t readPixel(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) const;
     void writePixel(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t v);
 
@@ -127,6 +128,8 @@ public:
     // GPU runs: primitives sent, host seconds setting them up, seconds waiting for the GPU.
     uint64_t gpuPrims = 0, gpuSplits = 0, gpuFinishes = 0;
     double gpuSetupSecs = 0, gpuWaitSecs = 0;
+    // Waits inside a batch: for the readout of the picture, a palette, an upload, a texture decode.
+    double gpuWaitFor[4] = {}; uint64_t gpuWaitCount[4] = {};
     double gpuBusySeconds() const { return gpu_ ? gpu_->busySeconds() : 0; }
     int gpuKernels() const { return gpu_ ? gpu_->kernels() : 0; }
 
@@ -175,8 +178,8 @@ private:
     // A host->local transfer as a self-contained state, so it can also run later on the render thread.
     struct Trx { uint64_t bitbltbuf, trxpos, trxreg; uint32_t x, y; bool active; uint64_t pending; int pendingBits; };
     void trxWord(Trx& t, uint64_t data, bool write);
-    void trxWords(Trx& t, const uint64_t* d, size_t n, bool write);
-    void writeRow(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t n, const uint8_t* src, size_t at);
+    void trxWords(Trx& t, const uint64_t* d, size_t n, bool write, uint32_t* to = nullptr);
+    void writeRow(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t n, const uint8_t* src, size_t at, uint32_t* to);
     static bool rowMap(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t y, void* out);
     void trxPixel(Trx& t, uint32_t v, bool write);
     bool trxDeferred_ = false;                    // the transfer in progress is queued for the render thread
@@ -279,11 +282,11 @@ private:
     void markDrawn(int x0, int y0, int x1, int y1);
     const TexEntry* cachedTexture();
     uint32_t texelVram(const PixSetup& p, int u, int v) const { return texelVram(p, texa_, nullptr, u, v); }
-    uint32_t texelVram(const PixSetup& p, uint64_t texa, const uint32_t* pal, int u, int v) const;
+    uint32_t texelVram(const PixSetup& p, uint64_t texa, const uint32_t* pal, int u, int v, const uint32_t* from = nullptr) const;   // from: VRAM or a copy of it
     // Fills a cache entry from VRAM (texels, or palette indices for 4/8-bit textures).
-    void decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa) const;
+    void decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa, const uint32_t* from = nullptr) const;
     void changedRects(const PixSetup& p, const std::vector<uint16_t>& pages, const std::vector<uint32_t>& gens, std::vector<int>& rects, size_t& texels) const;
-    void decodeRect(TexEntry& e, const PixSetup& p, uint64_t texa, int u0, int v0, int u1, int v1) const;
+    void decodeRect(TexEntry& e, const PixSetup& p, uint64_t texa, int u0, int v0, int u1, int v1, const uint32_t* from) const;
 
     // Primitives are queued and drawn in batches: the screen is cut into 8-row bands
     // and each band runs every queued primitive in order, so bands can be drawn on
@@ -340,17 +343,17 @@ private:
         int clutOps = 0;
         std::vector<Decode> decodes;
     };
-    void applyDecode(const Batch::Decode& d) const;
+    void applyDecode(const Batch::Decode& d, const uint32_t* from = nullptr) const;
     std::vector<Batch::Decode> decodes_;           // for the batch being queued
     std::vector<uint32_t> dispBuf_; uint32_t dispW_ = 0, dispH_ = 0; bool dispOk_ = false, dispPending_ = false;
     std::atomic<bool> dispReady_{false};
     int clutOpsCur_ = 0;                           // CLUT loads queued in the batch being built
     bool clutBusy() const { return clutOpsCur_ > 0 || flyClutOps_ > 0; }   // clut_ belongs to the render thread
     bool palStale_ = false; uint32_t palCpsm_ = 0; uint64_t palTexa_ = 0;   // pal_ not worked out yet (CLUT was busy)
-    void readClut(uint64_t tex0, uint64_t texclut);
+    void readClut(uint64_t tex0, uint64_t texclut, const uint32_t* from = nullptr);
     // Up to kFly submitted batches, drawn in order by the render thread. Slots
     // [reclaimed_, submitted_) are in flight or done but not yet cleaned up here.
-    static constexpr int kFly = 3;
+    static constexpr int kFly = 6;
     Batch fly_[kFly];
     uint64_t flyPixelsSlot_[kFly] = {};
     uint64_t submitted_ = 0, reclaimed_ = 0;
@@ -378,7 +381,21 @@ private:
     void gpuFinish(uint64_t seq = ~0ull) const;                          // wait for queued GPU runs
     bool gpuQueued_ = false;                         // GPU runs queued and not waited for
     struct Surf { uint32_t psm, bp, bw; int x0, y0, x1, y1; };   // a rectangle of VRAM
-    struct RunSurfs { uint64_t seq; std::vector<Surf> drawn, read; };
+    // blocks: this one is an upload the GPU puts into VRAM (whole 256-byte blocks).
+    struct RunSurfs { uint64_t seq; std::vector<Surf> drawn, read; std::vector<uint16_t> blocks; };
+    // Uploads into VRAM the GPU is still using. Games change small palettes all the time, and
+    // waiting for the GPU each time left it and the CPU taking turns. The GPU copies them in
+    // itself, in order, while the CPU reads its own copy: shadow_ is laid out like VRAM and
+    // holds the newest uploads still on their way.
+    std::vector<uint32_t> shadow_;
+    std::vector<uint16_t> blockList_; std::vector<uint64_t> blockSet_;
+    static bool blocksOf(const Surf& s, std::vector<uint16_t>& out, bool whole);
+    bool uploadOnGpu(const Batch::Decode& d, const Surf& to);
+    bool shadowed(const Surf& s);                 // true: read s from shadow_ instead of waiting
+    bool gpuShadow_ = !(std::getenv("PS2_GPU_SHADOW") && *std::getenv("PS2_GPU_SHADOW") == '0');   // for comparisons
+public:
+    uint64_t gpuUploads = 0, gpuShadowReads = 0;
+private:
     std::deque<RunSurfs> gpuSurfs_;               // what each queued run draws into / samples
     static bool surfOverlap(const Surf& small, const Surf& big);
     uint64_t gpuWrSeq_[512] = {}, gpuRdSeq_[512] = {};   // newest queued run drawing into / sampling each page

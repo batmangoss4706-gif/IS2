@@ -163,6 +163,16 @@ fragment float4 smoothPass(VOut v [[stage_in]], texture2d<float> t [[texture(0)]
 fragment float4 enlargePass(VOut v [[stage_in]], texture2d<float> t [[texture(0)]], constant DisplayInfo& d [[buffer(0)]]) {
     return float4(enlarge(t, d, v.pos.x, v.pos.y), 1.0f);
 }
+// Plain blending between the four nearest pixels: for a hot phone.
+fragment float4 softPass(VOut v [[stage_in]], texture2d<float> t [[texture(0)]], constant DisplayInfo& d [[buffer(0)]]) {
+    const float sx = v.pos.x * d.srcW / d.dstW - 0.5f, sy = v.pos.y * d.srcH / d.dstH - 0.5f;
+    const float bx = floor(sx), by = floor(sy);
+    const int x = int(bx), y = int(by);
+    const float fx = sx - bx, fy = sy - by;
+    const float3 top = at(t, x, y) * (1.0f - fx) + at(t, x + 1, y) * fx;
+    const float3 low = at(t, x, y + 1) * (1.0f - fx) + at(t, x + 1, y + 1) * fx;
+    return float4(top * (1.0f - fy) + low * fy, 1.0f);
+}
 // The picture as it is, in squares (for comparison).
 fragment float4 plainPass(VOut v [[stage_in]], texture2d<float> t [[texture(0)]], constant DisplayInfo& d [[buffer(0)]]) {
     return float4(at(t, int(v.pos.x * d.srcW / d.dstW), int(v.pos.y * d.srcH / d.dstH)), 1.0f);

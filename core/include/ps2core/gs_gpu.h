@@ -109,6 +109,10 @@ public:
     // The run's data is copied, so the caller may reuse it at once. VRAM may only be
     // touched again by the CPU after finish(). By default the same as draw().
     virtual bool submit(const GpuRun& run) { return draw(run); }
+    // Queues a copy of 256-byte blocks into VRAM, in order with the runs (and numbered like
+    // one): block k comes from image + k * 64 words, which is copied at once. No block twice.
+    // False if this renderer can't; nothing is queued then.
+    virtual bool submitBlocks(const uint16_t* blocks, uint32_t n, const uint32_t* image) { (void)blocks; (void)n; (void)image; return false; }
     // Runs are numbered 1, 2, 3... as they are queued. lastSeq() is the newest one's number;
     // finish(seq) waits until that run and all before it are in VRAM (~0: every run) and
     // returns false if there was nothing to wait for.

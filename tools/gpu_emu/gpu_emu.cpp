@@ -4,6 +4,9 @@
 #include "ps2core/gs_gpu.h"
 #include "gs_kernel_emu.h"
 #include <algorithm>
+#include <chrono>
+#include <deque>
+#include <thread>
 #include <random>
 #include <vector>
 #include <cstdlib>
@@ -11,6 +14,7 @@
 namespace ps2 {
 namespace {
 class EmuRenderer : public GpuRenderer {
+    struct Saved { GpuRun run; uint64_t seq = 0; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels, words; std::vector<uint16_t> snap, blocks; };
 public:
     explicit EmuRenderer(uint32_t* vram) : vram_(vram) {}
     bool draw(const GpuRun& run) override {
@@ -65,6 +69,14 @@ public:
     bool submit(const GpuRun& run) override {
         static const bool defer = std::getenv("PS2_GPU_EMU_DEFER") != nullptr;
         ++seq_;
+        if (model()) {                                     // timing only, see below
+            const double cost = 1e-6 * model() * (4.0 + run.nPrims * 0.12 + (run.right - run.left) * double(run.bottom - run.top) * 0.0004);
+            const auto now = Clock::now();
+            readyAt_ = std::max(readyAt_, now) + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(cost));
+            busy_ += cost;
+            ends_.push_back({seq_, readyAt_});
+            return true;
+        }
         if (!defer) return draw(run);
         Saved sv;
         sv.states.assign(run.states, run.states + run.nStates); sv.prims.assign(run.prims, run.prims + run.nPrims);
@@ -75,12 +87,31 @@ public:
         queue_.push_back(std::move(sv));
         return true;
     }
+    bool submitBlocks(const uint16_t* blocks, uint32_t n, const uint32_t* image) override {
+        ++seq_;
+        if (model()) { readyAt_ = std::max(readyAt_, Clock::now()) + std::chrono::microseconds(static_cast<int>(8 * model())); ends_.push_back({seq_, readyAt_}); busy_ += 8e-6 * model(); return true; }
+        Saved sv; sv.seq = seq_;
+        sv.blocks.assign(blocks, blocks + n);
+        for (uint32_t k = 0; k < n; ++k) sv.words.insert(sv.words.end(), image + blocks[k] * 64ull, image + blocks[k] * 64ull + 64);
+        if (std::getenv("PS2_GPU_EMU_DEFER")) queue_.push_back(std::move(sv)); else place(sv);
+        return true;
+    }
+    void place(const Saved& sv) { for (size_t k = 0; k < sv.blocks.size(); ++k) std::memcpy(&vram_[sv.blocks[k] * 64u], &sv.words[k * 64], 256); }
     uint64_t lastSeq() const override { return seq_; }
     bool finish(uint64_t seq) override {
+        if (model()) {
+            bool waited = false;
+            while (!ends_.empty() && ends_.front().first <= seq) {
+                if (ends_.front().second > Clock::now()) { std::this_thread::sleep_until(ends_.front().second); waited = true; }
+                ends_.pop_front();
+            }
+            return waited;
+        }
         size_t n = 0;
         for (Saved& sv : queue_) {
             if (sv.seq > seq) break;
             ++n;
+            if (!sv.blocks.empty()) { place(sv); continue; }
             GpuRun r = sv.run;
             r.states = sv.states.data(); r.prims = sv.prims.data(); r.pals = sv.pals.data(); r.texels = sv.texels.data(); r.snapPages = sv.snap.data();
             draw(r);
@@ -89,12 +120,19 @@ public:
         return n != 0;
     }
     const char* name() const override { return "Metal kernel (emulated)"; }
+    double busySeconds() const override { return busy_; }
 private:
+    // PS2_GPU_EMU_TIME=X: draws nothing, but takes as long as a phone's GPU would (X = 1 is
+    // roughly an iPhone 16), while the CPU goes on. For timing how well the two overlap.
+    using Clock = std::chrono::steady_clock;
+    static double model() { static const double m = std::getenv("PS2_GPU_EMU_TIME") ? std::atof(std::getenv("PS2_GPU_EMU_TIME")) : 0; return m; }
+    Clock::time_point readyAt_{};
+    std::deque<std::pair<uint64_t, Clock::time_point>> ends_;
+    double busy_ = 0;
     uint32_t* vram_;
     std::mt19937 rng_{12345};
     std::vector<uint32_t> snap_ = std::vector<uint32_t>(1u << 20);
     uint64_t seq_ = 0;
-    struct Saved { GpuRun run; uint64_t seq = 0; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels; std::vector<uint16_t> snap; };
     std::vector<Saved> queue_;
 };
 std::unique_ptr<GpuRenderer> makeEmu(uint32_t* vram, size_t, std::string*) { return std::make_unique<EmuRenderer>(vram); }

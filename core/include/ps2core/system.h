@@ -367,6 +367,7 @@ public:
     void setFrameSkip(bool on) { frameSkip_ = on; }
     // The caller can't keep up with real time because of drawing: leave out every second game
     // frame until told otherwise (see GS::behind). Any thread.
+    double gpuBusySeconds() const { return gs_.gpuBusySeconds(); }
     void setBehind(bool on) { gs_.behind.store(on, std::memory_order_relaxed); }
     // EE block engine (decoded blocks instead of instruction-by-instruction); same results.
     void setEeBlocks(bool on) { cpu_.blockEngine = on; if (!on) cpu_.flushBlocks(); }
@@ -399,6 +400,7 @@ private:
     uint32_t skipFbp_ = ~0u, skipSince_ = 0;      // frame skip state (GS thread, slack mode)
     bool skipFrontStale_ = false;
     bool vuLag_ = false;
+    uint64_t vuLagDepth_ = 3;                    // how many vblanks the drawing may be behind the EE before the EE waits
     // Display markers: queued at vblank, handled in order on the GS thread.
     uint64_t dispSent_ = 0;
     std::atomic<uint64_t> dispDone_{0};

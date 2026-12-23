@@ -2,17 +2,29 @@
 #import "CrashLog.h"
 #include "ps2core/disc.h"
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #import <AVFoundation/AVFoundation.h>
 #include "ps2core/system.h"
 #include "ps2core/audio_ring.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+// How fast the core this thread is on runs right now, in MHz: a chain of multiply-adds, three
+// cycles each, takes about 25 microseconds. Shows a slowed-down chip or a small core in the log.
+static double CoreMHz(void) {
+    uint64_t x = mach_absolute_time() | 1;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 32768; ++i) { x = x * 0x9E3779B97F4A7C15ull + 0x1234567ull; __asm__ volatile("" : "+r"(x)); }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return s > 0 ? 32768 * 3 / s / 1e6 : 0;
+}
 
 static NSString *ToNSString(const std::string &s) {
     NSString *str = [NSString stringWithUTF8String:s.c_str()];
@@ -37,6 +49,8 @@ using ps2::AudioRing;
     NSString *_cardFolder;
     BOOL _gpuFailed;
     BOOL _hadPicture;
+    std::vector<uint32_t> _lastPicture;          // to tell new pictures from repeated ones
+    uint64_t _newPictures;
 }
 
 - (instancetype)init {
@@ -221,7 +235,7 @@ using ps2::AudioRing;
     auto statTime = Clock::now();
     uint64_t statCount = _sys->instructionCount();
     uint64_t shownFrames = _sys->framesPresented();
-    uint64_t statFrames = shownFrames, statVblanks = _sys->vblankCount();
+    uint64_t statFrames = _newPictures, statVblanks = _sys->vblankCount();
     auto statHost = _sys->hostTimes();
     unsigned sessionTick = 0;
     std::string lastCfg;
@@ -229,6 +243,10 @@ using ps2::AudioRing;
     // Pacing: how much of late the emulator thread waits for drawing (seconds per vblank).
     double drawWait = 0, lastWait = statHost.wait + statHost.disp;
     bool behind = false;
+    // The GPU's share of the time, twice a second: skipping frames only helps if that is the limit.
+    double gpuShare = 0, gpuBusy0 = _sys->gpuBusySeconds(), filter0 = _display.gpuSeconds; auto gpuTime = Clock::now();
+    uint64_t energy0 = 0; double filterStat = filter0;
+    int coolFor = 0;                                   // seconds since the phone was last hot
     uint32_t tapBits = 0; int tapLeft = 0;             // short presses being held a little longer
 
     while (!_stopFlag) {
@@ -240,10 +258,11 @@ using ps2::AudioRing;
             }
             {
                 // Record each settings change in the session log.
-                char cfg[200];
-                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s | frame overlap %s\n",
+                char cfg[240];
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s | frame overlap %s | picture %s%s\n",
                          self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.autoSkip ? "auto" : "off",
-                         self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.vuLag ? "on" : "off");
+                         self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.vuLag ? "on" : "off",
+                         _display.smooth ? "smooth" : "pixels", _display.economy ? " (light, phone is hot)" : "");
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
@@ -294,7 +313,7 @@ using ps2::AudioRing;
                 uint64_t count = _sys->instructionCount();
                 _mips = (count - statCount) / secs / 1e6;
                 statCount = count;
-                const uint64_t frames = _sys->framesPresented(), vbl = _sys->vblankCount();
+                const uint64_t frames = _newPictures, vbl = _sys->vblankCount();
                 _fps = (frames - statFrames) / secs;
                 _speed = (vbl - statVblanks) / secs / 59.94 * 100.0;
                 statFrames = frames;
@@ -323,8 +342,25 @@ using ps2::AudioRing;
                     ? vm.phys_footprint / 1048576.0 : -1.0;
                 const std::string dbg = _sys->debugState() + "\n" + _sys->gsTimingSummary();
                 // heat: 0 normal, 1 warm, 2 hot (iOS starts slowing the chip down), 3 critical.
-                char mem[160]; snprintf(mem, sizeof mem, " | memory %.0f MB | heat %d | screen shown=%llu dropped=%llu", footMb, (int)NSProcessInfo.processInfo.thermalState,
+                const int heat = (int)NSProcessInfo.processInfo.thermalState;
+                // While the phone is hot, the picture filter does less. Back after a minute of cooler running.
+                if (heat >= 2) { coolFor = 0; _display.economy = YES; }
+                else if (_display.economy && ++coolFor > 60) _display.economy = NO;
+                // Energy the app's processor cores used (watts) and their time on the fast cores.
+                task_power_info_v2_data_t pw{}; mach_msg_type_number_t pwCount = TASK_POWER_INFO_V2_COUNT;
+                double watts = -1, fast = -1;
+                if (task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&pw, &pwCount) == KERN_SUCCESS) {
+                    if (energy0 && pw.task_energy >= energy0) watts = (pw.task_energy - energy0) * 1e-9 / secs;
+                    energy0 = pw.task_energy;
+                    const double all = double(pw.cpu_energy.total_user + pw.cpu_energy.total_system);
+                    if (all > 0) fast = 100.0 * pw.task_ptime / all;
+                }
+                const double filter = _display.gpuSeconds;
+                char mem[360]; snprintf(mem, sizeof mem, " | memory %.0f MB | heat %d%s | core %.0f MHz | cpu %.2f W, fast cores %.0f%% | gpu %.0f%% + filter %.1f%% | screen shown=%llu dropped=%llu",
+                                               footMb, heat, NSProcessInfo.processInfo.lowPowerModeEnabled ? " LOW POWER MODE" : "", CoreMHz(), watts, fast,
+                                               100 * gpuShare, 100 * (filter - filterStat) / secs,
                                                (unsigned long long)_display.shown, (unsigned long long)_display.dropped);
+                filterStat = filter;
                 std::string full = std::string(status) + "\nstate: " + dbg + mem;
                 CrashLogSetStatus(full.c_str());
                 std::string line = "[status] " + std::string(status) + "\n[status] state: " + dbg + mem + "\n";
@@ -346,9 +382,17 @@ using ps2::AudioRing;
                 drawWait += ((ht.wait + ht.disp - lastWait) - drawWait) * 0.15;
                 lastWait = ht.wait + ht.disp;
                 const double late = std::chrono::duration<double>(now - nextFrame).count();
-                // Too slow, and drawing is what it waits for: skip some of it until caught up.
-                if (!behind) behind = self.autoSkip && late > 0.012 && drawWait > 0.001;
-                else if (late < 0.001 || !self.autoSkip) behind = false;
+                const double gt = std::chrono::duration<double>(now - gpuTime).count();
+                if (gt >= 0.5) {
+                    const double busy = _sys->gpuBusySeconds(), filter = _display.gpuSeconds;
+                    gpuShare = (busy - gpuBusy0 + filter - filter0) / gt;
+                    gpuBusy0 = busy; filter0 = filter; gpuTime = now;
+                }
+                // Too slow, and the GPU has no time left: skip some drawing. That halves the
+                // number of new pictures, so never when something else is what takes long.
+                // (While skipping, the GPU does a little over half the work.)
+                if (!behind) behind = self.autoSkip && late > 0.012 && drawWait > 0.001 && gpuShare > 0.92;
+                else if (gpuShare < 0.55 || !self.autoSkip) behind = false;
                 _sys->setBehind(behind);
                 if (late < 0) std::this_thread::sleep_until(nextFrame);
                 else if (late > 0.066) nextFrame = now - std::chrono::milliseconds(66);
@@ -361,6 +405,10 @@ using ps2::AudioRing;
     const std::vector<uint32_t> &fb = _sys->framebuffer();
     const size_t w = _sys->frameWidth(), h = _sys->frameHeight();
     if (!w || !h || fb.size() < w * h) return;
+    // The same picture again: nothing new to show, and it doesn't count as a frame.
+    if (_lastPicture.size() == w * h && memcmp(_lastPicture.data(), fb.data(), w * h * 4) == 0) return;
+    _lastPicture.assign(fb.begin(), fb.begin() + w * h);
+    ++_newPictures;
     [_display showPixels:fb.data() width:w height:h];
     if (!_hadPicture) {
         _hadPicture = YES;

@@ -45,6 +45,7 @@ public:
         // The kernel is written for 8x8 groups; every Apple GPU since the A11 allows them.
         if (pipe_.maxTotalThreadsPerThreadgroup < 64) { if (why) *why = "threadgroups too small"; return false; }
         snap_ = [dev_ newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        blockPipe_ = [dev_ newComputePipelineStateWithFunction:[lib newFunctionWithName:@"copyBlocks"] error:&err];
         if (!snap_) { if (why) *why = "no memory for the VRAM copy"; return false; }
         vram_ = [dev_ newBufferWithBytesNoCopy:vram length:bytes options:MTLResourceStorageModeShared deallocator:nil];
         if (!vram_) { if (why) *why = "VRAM can't be shared with the GPU"; return false; }
@@ -105,16 +106,7 @@ public:
         if (!put(states, run.states, run.nStates * sizeof(GpuState)) || !put(prims, run.prims, run.nPrims * sizeof(GpuPrim)) ||
             !put(pals, run.pals, std::max<uint32_t>(1, run.nPals) * 256 * 4) || !put(tileStart, counts_.data(), counts_.size() * 4) ||
             !put(tileList, list_.data(), list_.size() * 4) || !put(texels, run.texels, static_cast<size_t>(run.nTexels) * 4)) return false;
-        if (!open_) {
-            open_ = [queue_ commandBuffer];
-            enc_ = [open_ computeCommandEncoder];            // serial: each dispatch sees the ones before it
-            if (!open_ || !enc_) { open_ = nil; enc_ = nil; return false; }
-            [enc_ setBuffer:vram_ offset:0 atIndex:0];
-            [enc_ setBuffer:vram_ offset:0 atIndex:1];
-            [enc_ setBuffer:snap_ offset:0 atIndex:9];
-            [enc_ setThreadgroupMemoryLength:16 atIndex:0];  // one bit for each of 128 primitives
-            openFirst_ = seq_ + 1; openRuns_ = 0;
-        }
+        if (!openEncoder()) return false;
         if (run.nSnap) {                                     // copy what the run samples and draws over
             uint32_t pages[512];
             const uint32_t n = std::min<uint32_t>(run.nSnap, 512);
@@ -135,12 +127,24 @@ public:
         [enc_ setBuffer:texels.buf offset:texels.off atIndex:8];
         [enc_ dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((w + 7) / 8), static_cast<NSUInteger>((h + 7) / 8), 1)
              threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-        ++seq_; ++openRuns_;
-        while (!flights_.empty() && flights_.front().cb.status >= MTLCommandBufferStatusCompleted) retire();
-        // Send it when the GPU has nothing to do, or enough has piled up.
-        if (flights_.empty() || openRuns_ >= 32 || openBytes_ > (24u << 20)) commitOpen();
-        // Keep the memory queued bounded.
-        while (flights_.size() > 6) { [flights_.front().cb waitUntilCompleted]; retire(); }
+        queued();
+        return true;
+    }
+    bool submitBlocks(const uint16_t* blocks, uint32_t n, const uint32_t* image) override {
+        if (!blockPipe_ || !n) return false;
+        @autoreleasepool {
+            Slice data, list;
+            if (!put(data, nullptr, n * 256ull) || !put(list, nullptr, n * 4ull) || !openEncoder()) return false;
+            uint32_t* to = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(data.buf.contents) + data.off);
+            uint32_t* at = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(list.buf.contents) + list.off);
+            for (uint32_t k = 0; k < n; ++k) { std::memcpy(to + k * 64ull, image + blocks[k] * 64ull, 256); at[k] = blocks[k]; }
+            [enc_ setComputePipelineState:blockPipe_];
+            [enc_ setBuffer:data.buf offset:data.off atIndex:0];
+            [enc_ setBuffer:list.buf offset:list.off atIndex:2];
+            [enc_ dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(n) * 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc_ setBuffer:vram_ offset:0 atIndex:0];       // as the drawing kernel expects it
+            queued();
+        }
         return true;
     }
     double busySeconds() const override { return busy_; }
@@ -149,6 +153,26 @@ public:
     std::string name_;
 
 private:
+    bool openEncoder() {
+        if (open_) return true;
+        open_ = [queue_ commandBuffer];
+        enc_ = [open_ computeCommandEncoder];                // serial: each dispatch sees the ones before it
+        if (!open_ || !enc_) { open_ = nil; enc_ = nil; return false; }
+        [enc_ setBuffer:vram_ offset:0 atIndex:0];
+        [enc_ setBuffer:vram_ offset:0 atIndex:1];
+        [enc_ setBuffer:snap_ offset:0 atIndex:9];
+        [enc_ setThreadgroupMemoryLength:16 atIndex:0];      // one bit for each of 128 primitives
+        openFirst_ = seq_ + 1; openRuns_ = 0;
+        return true;
+    }
+    void queued() {                                          // one more run in the open command buffer
+        ++seq_; ++openRuns_;
+        while (!flights_.empty() && flights_.front().cb.status >= MTLCommandBufferStatusCompleted) retire();
+        // Send it when the GPU has nothing to do, or enough has piled up.
+        if (flights_.empty() || openRuns_ >= 32 || openBytes_ > (24u << 20)) commitOpen();
+        // Keep the memory queued bounded.
+        while (flights_.size() > 6) { [flights_.front().cb waitUntilCompleted]; retire(); }
+    }
     // The kernel with only the parts a run needs. It is compiled in the background; until it
     // is there (and if it can't be made) the full one draws.
     id<MTLFunction> kernelFor(uint32_t features, NSError** err) {
@@ -201,7 +225,7 @@ private:
     std::unordered_map<uint32_t, id<MTLComputePipelineState>> pipes_;   // nil: still being compiled
     std::shared_ptr<Variants> variants_ = std::make_shared<Variants>();
     id<MTLDevice> dev_ = nil;
-    id<MTLComputePipelineState> pipe_ = nil, copyPipe_ = nil;
+    id<MTLComputePipelineState> pipe_ = nil, copyPipe_ = nil, blockPipe_ = nil;
     id<MTLCommandQueue> queue_ = nil;
     id<MTLBuffer> vram_ = nil, snap_ = nil;              // snap_: copies of pages a run samples while drawing over them
     double busy_ = 0;                                    // seconds the GPU spent on finished command buffers
