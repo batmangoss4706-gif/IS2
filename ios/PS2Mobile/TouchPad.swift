@@ -23,6 +23,59 @@ struct TouchPad: UIViewRepresentable {
     static func dismantleUIView(_ view: TouchPadView, coordinator: ()) { view.releaseAll() }
 }
 
+/// The glass controls, all in one picture (PadGlass.png, 3 pixels a point). "rest" is the control
+/// itself, "light" the extra purple light that is faded in over it while it is held.
+private enum PadArt {
+    static let image = UIImage(named: "PadGlass.png")?.cgImage
+    /// Room around every control for its glow, in points.
+    static let margin: CGFloat = 16
+    static let places: [String: CGRect] = [
+        "rest.dpad": CGRect(x: 0, y: 0, width: 510, height: 510),
+        "light.up": CGRect(x: 514, y: 0, width: 510, height: 510),
+        "light.down": CGRect(x: 1028, y: 0, width: 510, height: 510),
+        "light.left": CGRect(x: 1542, y: 0, width: 510, height: 510),
+        "light.right": CGRect(x: 0, y: 514, width: 510, height: 510),
+        "rest.well": CGRect(x: 514, y: 514, width: 444, height: 444),
+        "light.well": CGRect(x: 962, y: 514, width: 444, height: 444),
+        "rest.knob": CGRect(x: 1410, y: 514, width: 312, height: 312),
+        "light.knob": CGRect(x: 1726, y: 514, width: 312, height: 312),
+        "rest.triangle": CGRect(x: 2042, y: 514, width: 258, height: 258),
+        "rest.circle": CGRect(x: 0, y: 1028, width: 258, height: 258),
+        "rest.cross": CGRect(x: 262, y: 1028, width: 258, height: 258),
+        "rest.square": CGRect(x: 524, y: 1028, width: 258, height: 258),
+        "light.triangle": CGRect(x: 786, y: 1028, width: 258, height: 258),
+        "light.circle": CGRect(x: 1048, y: 1028, width: 258, height: 258),
+        "light.cross": CGRect(x: 1310, y: 1028, width: 258, height: 258),
+        "light.square": CGRect(x: 1572, y: 1028, width: 258, height: 258),
+        "rest.l2": CGRect(x: 1834, y: 1028, width: 318, height: 210),
+        "rest.l1": CGRect(x: 2156, y: 1028, width: 318, height: 210),
+        "rest.r1": CGRect(x: 0, y: 1290, width: 318, height: 210),
+        "rest.r2": CGRect(x: 322, y: 1290, width: 318, height: 210),
+        "light.l2": CGRect(x: 644, y: 1290, width: 318, height: 210),
+        "light.l1": CGRect(x: 966, y: 1290, width: 318, height: 210),
+        "light.r1": CGRect(x: 1288, y: 1290, width: 318, height: 210),
+        "light.r2": CGRect(x: 1610, y: 1290, width: 318, height: 210),
+        "rest.l3": CGRect(x: 1932, y: 1290, width: 216, height: 168),
+        "rest.select": CGRect(x: 2152, y: 1290, width: 306, height: 168),
+        "rest.start": CGRect(x: 0, y: 1504, width: 306, height: 168),
+        "rest.r3": CGRect(x: 310, y: 1504, width: 216, height: 168),
+        "light.l3": CGRect(x: 530, y: 1504, width: 216, height: 168),
+        "light.select": CGRect(x: 750, y: 1504, width: 306, height: 168),
+        "light.start": CGRect(x: 1060, y: 1504, width: 306, height: 168),
+        "light.r3": CGRect(x: 1370, y: 1504, width: 216, height: 168),
+    ]
+    /// A layer showing one part of the picture. Every layer shares the one picture.
+    static func layer(_ name: String) -> CALayer {
+        let layer = CALayer()
+        guard let image, let r = places[name] else { return layer }
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        layer.contents = image
+        layer.contentsRect = CGRect(x: r.minX / w, y: r.minY / h, width: r.width / w, height: r.height / h)
+        layer.bounds = CGRect(x: 0, y: 0, width: r.width / 3, height: r.height / 3)
+        return layer
+    }
+}
+
 final class TouchPadView: UIView {
     var onButtons: ((PadButtons) -> Void)?
     /// Left and right stick, -1...1 with y up; nil while not touched.
@@ -30,14 +83,20 @@ final class TouchPadView: UIView {
 
     private enum Group: Int { case dpad, face, left, right, middle, leftStick, rightStick }
 
-    /// One button: its picture, where it is, and how far from its centre a finger still counts.
+    /// One button: its light (the glass itself never changes), where it is, and how far from its centre a finger still counts.
     private final class Key {
         let bit: PadButtons
         let group: Group
-        let view = UIView()
+        let light: CALayer
+        /// The button itself; the four directions share one.
+        let glass: CALayer?
         var centre = CGPoint.zero
         var size = CGSize.zero
-        init(_ bit: PadButtons, _ group: Group) { self.bit = bit; self.group = group }
+        init(_ bit: PadButtons, _ group: Group, _ name: String) {
+            self.bit = bit; self.group = group
+            light = PadArt.layer("light." + name)
+            glass = group == .dpad ? nil : PadArt.layer("rest." + name)
+        }
         /// Distance from the button's edge (0 or less: on it).
         func distance(to p: CGPoint) -> CGFloat {
             let dx = max(0, abs(p.x - centre.x) - size.width / 2), dy = max(0, abs(p.y - centre.y) - size.height / 2)
@@ -45,8 +104,9 @@ final class TouchPadView: UIView {
         }
     }
     private final class Stick {
-        let ring = UIView(), knob = UIView()
-        var home = CGPoint.zero                         // where the ring rests
+        let well = PadArt.layer("rest.well"), wellLight = PadArt.layer("light.well")
+        let knob = PadArt.layer("rest.knob"), knobLight = PadArt.layer("light.knob")
+        var home = CGPoint.zero                         // the middle of the picture
         var origin = CGPoint.zero                       // centre while held: where the finger came down
         var value: CGPoint?
     }
@@ -61,74 +121,32 @@ final class TouchPadView: UIView {
     private var dpadCentre = CGPoint.zero
     private let click = UIImpactFeedbackGenerator(style: .light)
 
-    private let ringRadius: CGFloat = 56, reach: CGFloat = 46
-    private let restAlpha: CGFloat = 0.18, pressedAlpha: CGFloat = 0.55
+    private let dpad = PadArt.layer("rest.dpad")
+    private var dpadRadius: CGFloat = 69, stickRadius: CGFloat = 58
+    /// How far a finger moves for full tilt, and how far the knob is drawn to move then.
+    private var reach: CGFloat = 46, travel: CGFloat = 22
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         backgroundColor = .clear
-        addKey(.up, .dpad, symbol: "arrowtriangle.up.fill")
-        addKey(.down, .dpad, symbol: "arrowtriangle.down.fill")
-        addKey(.left, .dpad, symbol: "arrowtriangle.left.fill")
-        addKey(.right, .dpad, symbol: "arrowtriangle.right.fill")
-        addKey(.triangle, .face, symbol: "triangle")
-        addKey(.circle, .face, symbol: "circle")
-        addKey(.cross, .face, symbol: "xmark")
-        addKey(.square, .face, symbol: "square")
-        addKey(.l2, .left, text: "L2")
-        addKey(.l1, .left, text: "L1")
-        addKey(.r1, .right, text: "R1")
-        addKey(.r2, .right, text: "R2")
-        addKey(.l3, .middle, text: "L3")
-        addKey(.select, .middle, text: "SELECT")
-        addKey(.start, .middle, text: "START")
-        addKey(.r3, .middle, text: "R3")
-        for (stick, name) in [(leftStick, "L"), (rightStick, "R")] {
-            stick.ring.frame = CGRect(x: 0, y: 0, width: ringRadius * 2, height: ringRadius * 2)
-            stick.ring.layer.cornerRadius = ringRadius
-            stick.ring.layer.borderWidth = 2
-            stick.ring.layer.borderColor = UIColor.white.withAlphaComponent(0.30).cgColor
-            stick.ring.backgroundColor = UIColor.white.withAlphaComponent(0.08)
-            stick.knob.frame = CGRect(x: 0, y: 0, width: 56, height: 56)
-            stick.knob.layer.cornerRadius = 28
-            stick.knob.backgroundColor = UIColor.white.withAlphaComponent(0.30)
-            let label = UILabel(frame: stick.knob.bounds)
-            label.text = name
-            label.textAlignment = .center
-            label.font = .systemFont(ofSize: 15, weight: .bold)
-            label.textColor = UIColor.white.withAlphaComponent(0.7)
-            stick.knob.addSubview(label)
-            addSubview(stick.ring)
-            addSubview(stick.knob)
+        let names: [(PadButtons, Group, String)] = [
+            (.up, .dpad, "up"), (.down, .dpad, "down"), (.left, .dpad, "left"), (.right, .dpad, "right"),
+            (.triangle, .face, "triangle"), (.circle, .face, "circle"), (.cross, .face, "cross"), (.square, .face, "square"),
+            (.l2, .left, "l2"), (.l1, .left, "l1"), (.r1, .right, "r1"), (.r2, .right, "r2"),
+            (.l3, .middle, "l3"), (.select, .middle, "select"), (.start, .middle, "start"), (.r3, .middle, "r3")]
+        keys = names.map { Key($0.0, $0.1, $0.2) }
+        layer.addSublayer(dpad)
+        for key in keys { if let glass = key.glass { layer.addSublayer(glass) } }
+        for key in keys { key.light.opacity = 0; layer.addSublayer(key.light) }
+        for stick in [leftStick, rightStick] {
+            stick.wellLight.opacity = 0
+            stick.knobLight.opacity = 0
+            for part in [stick.well, stick.wellLight, stick.knob, stick.knobLight] { layer.addSublayer(part) }
         }
         click.prepare()
     }
     required init?(coder: NSCoder) { fatalError("not used") }
-
-    private func addKey(_ bit: PadButtons, _ group: Group, symbol: String? = nil, text: String? = nil) {
-        let key = Key(bit, group)
-        key.view.backgroundColor = UIColor.white.withAlphaComponent(restAlpha)
-        let sign: UIView
-        if let symbol {
-            let config = UIImage.SymbolConfiguration(pointSize: group == .dpad ? 16 : 21, weight: .bold)
-            let image = UIImageView(image: UIImage(systemName: symbol, withConfiguration: config))
-            image.tintColor = UIColor.white.withAlphaComponent(0.85)
-            image.contentMode = .center
-            sign = image
-        } else {
-            let label = UILabel()
-            label.text = text
-            label.textAlignment = .center
-            label.font = .systemFont(ofSize: group == .middle ? 11 : 16, weight: .bold)
-            label.textColor = UIColor.white.withAlphaComponent(0.85)
-            sign = label
-        }
-        sign.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        key.view.addSubview(sign)
-        addSubview(key.view)
-        keys.append(key)
-    }
 
     // MARK: Layout
 
@@ -136,60 +154,90 @@ final class TouchPadView: UIView {
         super.layoutSubviews()
         let w = bounds.width, h = bounds.height
         guard w > 0, h > 0 else { return }
-        let inset = margins
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        // Sizes and places are those of an iPhone 16 (852 x 393 and 393 x 852 points), times k.
         let wide = w > h
-        // The two columns the thumbs live in.
-        let xl = wide ? inset.left + 82 : 100, xr = wide ? w - inset.right - 82 : w - 100
-        let shoulderY: CGFloat, crossY: CGFloat, stickY: CGFloat, middleY: CGFloat
+        let k: CGFloat, xl: CGFloat, crossY: CGFloat, stickY: CGFloat
+        let dpadScale: CGFloat, stickScale: CGFloat, faceScale: CGFloat, spread: CGFloat
         if wide {
-            shoulderY = max(30, inset.top + 26)
-            stickY = h - inset.bottom - ringRadius - 6
-            crossY = (shoulderY + 22 + stickY - ringRadius) / 2
-            middleY = h - inset.bottom - 16
+            // One column on each side of the picture, clear of the camera.
+            k = min(max(h / 393, 0.8), 1.35)
+            let column = (w - h * 4 / 3) / 2, low = h - 393 * k
+            func y(_ v: CGFloat) -> CGFloat { low + v * k }
+            xl = max(column - 64 * k, margins.left > 0 ? 100 * k : 86 * k)
+            crossY = y(108); stickY = y(290)
+            dpadScale = 112 / 138 * k; stickScale = 106 / 116 * k; faceScale = 46 / 54 * k; spread = 37 * k
+            let shoulder = 30 / 38 * k, middle = 20 / 24 * k
+            for (bit, x) in [(PadButtons.l2, -44), (.l1, 22)] as [(PadButtons, CGFloat)] { place(bit, xl + x * k, y(28), shoulder) }
+            for (bit, x) in [(PadButtons.r1, -22), (.r2, 44)] as [(PadButtons, CGFloat)] { place(bit, w - xl + x * k, y(28), shoulder) }
+            place(.select, xl - 16 * k, y(201), middle); place(.l3, xl + 38 * k, y(201), middle)
+            place(.start, w - xl + 16 * k, y(201), middle); place(.r3, w - xl - 38 * k, y(201), middle)
         } else {
-            middleY = h - inset.bottom - 26
-            stickY = middleY - 36 - ringRadius
-            crossY = stickY - ringRadius - 88
-            shoulderY = crossY - 108
+            // Everything below the picture (which ends 3/4 of the width under the top bar).
+            let top = margins.top + 44 + w * 3 / 4, room = h - top
+            k = min(max(min(w / 393, room / 454), 0.75), 1.6)
+            let low = h - 852 * k - max(0, room - 454 * k) / 2
+            func y(_ v: CGFloat) -> CGFloat { low + v * k }
+            xl = 94 * k
+            crossY = y(548); stickY = y(706)
+            dpadScale = k; stickScale = k; faceScale = k; spread = 44 * k
+            place(.l2, 56 * k, y(438), k); place(.l1, 138 * k, y(438), k)
+            place(.r1, w - 138 * k, y(438), k); place(.r2, w - 56 * k, y(438), k)
+            place(.l3, w / 2 - 110 * k, y(800), k); place(.select, w / 2 - 43 * k, y(800), k)
+            place(.start, w / 2 + 43 * k, y(800), k); place(.r3, w / 2 + 110 * k, y(800), k)
         }
+        let xr = w - xl
         dpadCentre = CGPoint(x: xl, y: crossY)
-        let face = CGPoint(x: xr, y: crossY)
-        let arm: CGFloat = 42, spread: CGFloat = 46
-        for key in keys {
-            switch key.bit {
-            case .up: place(key, xl, crossY - arm, 46, 46)
-            case .down: place(key, xl, crossY + arm, 46, 46)
-            case .left: place(key, xl - arm, crossY, 46, 46)
-            case .right: place(key, xl + arm, crossY, 46, 46)
-            case .triangle: place(key, face.x, face.y - spread, 56, 56)
-            case .cross: place(key, face.x, face.y + spread, 56, 56)
-            case .square: place(key, face.x - spread, face.y, 56, 56)
-            case .circle: place(key, face.x + spread, face.y, 56, 56)
-            case .l2: place(key, xl - 40, shoulderY, 74, 44)
-            case .l1: place(key, xl + 40, shoulderY, 74, 44)
-            case .r1: place(key, xr - 40, shoulderY, 74, 44)
-            case .r2: place(key, xr + 40, shoulderY, 74, 44)
-            case .l3: place(key, w / 2 - 116, middleY, 44, 28)
-            case .select: place(key, w / 2 - 46, middleY, 72, 28)
-            case .start: place(key, w / 2 + 46, middleY, 72, 28)
-            case .r3: place(key, w / 2 + 116, middleY, 44, 28)
-            default: break
-            }
+        dpadRadius = 69 * dpadScale
+        put(dpad, dpadCentre, dpadScale)
+        for (bit, dx, dy) in [(PadButtons.up, 0, -1), (.down, 0, 1), (.left, -1, 0), (.right, 1, 0)] as [(PadButtons, CGFloat, CGFloat)] {
+            guard let key = keys.first(where: { $0.bit == bit }) else { continue }
+            put(key.light, dpadCentre, dpadScale)
+            key.centre = CGPoint(x: xl + dx * 44 * dpadScale, y: crossY + dy * 44 * dpadScale)
+            key.size = CGSize(width: 46 * dpadScale, height: 46 * dpadScale)
         }
-        leftStick.home = CGPoint(x: xl, y: stickY)
-        rightStick.home = CGPoint(x: xr, y: stickY)
-        for stick in [leftStick, rightStick] where stick.value == nil {
-            stick.ring.center = stick.home
-            stick.knob.center = stick.home
+        place(.triangle, xr, crossY - spread, faceScale); place(.cross, xr, crossY + spread, faceScale)
+        place(.square, xr - spread, crossY, faceScale); place(.circle, xr + spread, crossY, faceScale)
+        stickRadius = 58 * stickScale
+        travel = 22 * stickScale
+        for (stick, x) in [(leftStick, xl), (rightStick, xr)] {
+            stick.home = CGPoint(x: x, y: stickY)
+            put(stick.well, stick.home, stickScale); put(stick.wellLight, stick.home, stickScale)
+            put(stick.knob, stick.home, stickScale); put(stick.knobLight, stick.home, stickScale)
+            drawKnob(stick)
         }
     }
 
-    private func place(_ key: Key, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) {
+    private func put(_ part: CALayer, _ centre: CGPoint, _ scale: CGFloat) {
+        part.position = centre
+        part.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
+    }
+    private func place(_ bit: PadButtons, _ x: CGFloat, _ y: CGFloat, _ scale: CGFloat) {
+        guard let key = keys.first(where: { $0.bit == bit }) else { return }
         key.centre = CGPoint(x: x, y: y)
-        key.size = CGSize(width: width, height: height)
-        key.view.frame = CGRect(x: x - width / 2, y: y - height / 2, width: width, height: height)
-        key.view.layer.cornerRadius = key.group == .dpad ? 12 : min(width, height) / 2
-        key.view.subviews.first?.frame = key.view.bounds
+        let picture = key.light.bounds.size
+        key.size = CGSize(width: (picture.width - 2 * PadArt.margin) * scale, height: (picture.height - 2 * PadArt.margin) * scale)
+        put(key.light, key.centre, scale)
+        if let glass = key.glass { put(glass, key.centre, scale) }
+    }
+
+    /// Light comes on at once and fades when the finger lifts.
+    private func shine(_ part: CALayer, _ on: Bool) {
+        CATransaction.begin()
+        if on { CATransaction.setDisableActions(true) } else { CATransaction.setAnimationDuration(0.18) }
+        part.opacity = on ? 1 : 0
+        CATransaction.commit()
+    }
+    private func drawKnob(_ stick: Stick) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let v = stick.value ?? .zero
+        let p = CGPoint(x: stick.home.x + v.x * travel, y: stick.home.y - v.y * travel)
+        stick.knob.position = p
+        stick.knobLight.position = p
+        CATransaction.commit()
     }
 
     // MARK: Touches
@@ -204,8 +252,8 @@ final class TouchPadView: UIView {
             let d = key.distance(to: p)
             if d <= limit, d < bestDistance { best = key.group; bestDistance = d }
         }
-        if best == nil, distance(p, dpadCentre) < 70 { best = .dpad }
-        let left = max(0, distance(p, leftStick.home) - ringRadius), right = max(0, distance(p, rightStick.home) - ringRadius)
+        if best == nil, distance(p, dpadCentre) < dpadRadius + 6 { best = .dpad }
+        let left = max(0, distance(p, leftStick.home) - stickRadius), right = max(0, distance(p, rightStick.home) - stickRadius)
         if left <= 26, left < bestDistance { best = .leftStick; bestDistance = left }
         if right <= 26, right < bestDistance { best = .rightStick }
         return best
@@ -236,21 +284,21 @@ final class TouchPadView: UIView {
         var dx = p.x - stick.origin.x, dy = p.y - stick.origin.y
         let len = hypot(dx, dy)
         if len > reach {
-            // Past the edge the ring follows, so turning back answers at once.
+            // Past the edge the centre follows, so turning back answers at once.
             let over = (len - reach) / len
             stick.origin.x += dx * over; stick.origin.y += dy * over
             dx = p.x - stick.origin.x; dy = p.y - stick.origin.y
         }
+        let first = stick.value == nil
         stick.value = CGPoint(x: dx / reach, y: -dy / reach)
-        stick.ring.center = stick.origin
-        stick.knob.center = CGPoint(x: stick.origin.x + dx, y: stick.origin.y + dy)
-        stick.knob.backgroundColor = UIColor.white.withAlphaComponent(0.55)
+        drawKnob(stick)
+        if first { shine(stick.wellLight, true); shine(stick.knobLight, true) }
     }
     private func releaseStick(_ stick: Stick) {
+        guard stick.value != nil else { return }
         stick.value = nil
-        stick.ring.center = stick.home
-        stick.knob.center = stick.home
-        stick.knob.backgroundColor = UIColor.white.withAlphaComponent(0.30)
+        drawKnob(stick)
+        shine(stick.wellLight, false); shine(stick.knobLight, false)
     }
 
     /// Only the controls take touches; the rest of the screen stays free for the game screen.
@@ -311,7 +359,7 @@ final class TouchPadView: UIView {
         onButtons?(now)
         if !now.subtracting(pressed).isEmpty { click.impactOccurred(); click.prepare() }
         for key in keys where now.contains(key.bit) != pressed.contains(key.bit) {
-            key.view.backgroundColor = UIColor.white.withAlphaComponent(now.contains(key.bit) ? pressedAlpha : restAlpha)
+            shine(key.light, now.contains(key.bit))
         }
         pressed = now
     }

@@ -82,7 +82,13 @@ struct ContentView: View {
         GeometryReader { geo in
             let wide = geo.size.width > geo.size.height
             ZStack {
-                Color.black
+                if wide || !showControls {
+                    Color.black
+                } else {
+                    // Behind the glass controls: nearly black, a little blue at the top.
+                    LinearGradient(colors: [Color(red: 0.073, green: 0.096, blue: 0.133), Color(red: 0.026, green: 0.034, blue: 0.047)],
+                                   startPoint: .top, endPoint: .bottom).ignoresSafeArea()
+                }
                 screen
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: wide ? .center : .top)
                     .padding(.top, wide ? 0 : geo.safeAreaInsets.top + 44)
