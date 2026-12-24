@@ -309,3 +309,24 @@ pools, heaps, alarms, vblank handlers, read callbacks. See `core/src/boot.cpp`, 
 Also fixed: after a timer 3 interrupt the interrupted code got `v0` back changed.
 Still missing: CD audio, multitap, USB, network, and whatever each game shows in its log as
 "not implemented", "not emulated yet" or "nothing provides".
+
+## Games with their own controller driver, and three more stops (24 Dec)
+
+From logs of five games that stopped at a still picture or said no controller was connected:
+
+- **Kingdom Hearts, Shadow of the Colossus, Dragon Ball Z Budokai Tenkaichi 3** load Sony's other
+  controller driver (dbcman, sio2d, ds2u / ds1o). It runs for real and talks to the controller packet by
+  packet through sio2man, which nothing provided. `core/src/sio2.cpp` is the port with a DualShock 2 in
+  port 1; `libSio2man` in `iop_libs.cpp` is the library (1.x and 2.x numbering); the chip's registers and
+  its two DMA channels work too. Checked with the real PADMAN on top, with the built-in and with a real
+  SIO2MAN: same results. An empty port fails on its own (bit 16 + n of the status), not the whole transfer.
+- **Shadow of the Colossus** also asks for a file's details (getstat): now answered, with folders,
+  64-bit seeks and console output.
+- **Crash Twinsanity** keeps its stack in the scratchpad, so the file service has to put results there.
+- **Ratchet & Clank: Up Your Arsenal** takes one big piece of IOP memory (service 0x80000003, functions
+  4 and 5) for all its drivers; it got 0 and wrote over the start of memory. The module list
+  (modload #16 to #18) is there as well.
+- IOP disc commands take a moment now (0.2 ms and 0.07 ms a sector) and the "done" callback comes after
+  that, never while interrupts are off. It used to be able to arrive before the driver had noted that it
+  was reading, after which a streaming driver waits forever. A suspect for Vice City's freeze (no log yet).
+- A stopped game's report now ends with the last calls to the IOP and their answers.

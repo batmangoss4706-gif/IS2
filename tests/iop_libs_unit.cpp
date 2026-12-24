@@ -20,6 +20,10 @@ int main(int argc, char** argv) {
         for (uint32_t i = 0; i < n * 512; ++i) { const uint32_t v = lsn + i / 512; std::memcpy(out + i * 4, &v, 4); }
         return true;
     };
+    k.sio2.readPad = [](int port, uint32_t& buttons, uint32_t& sticks) {  // Start and Cross held
+        buttons = 0x4008; sticks = 0x44332211;
+        return port == 0;
+    };
     int32_t result = -1;
     if (!k.loadModule("LIBS.IRX", irx, "", [&](int32_t, int32_t r) { result = r; })) { std::printf("%s", log.c_str()); return 1; }
     k.run(36864000ull * 2);                                               // two seconds

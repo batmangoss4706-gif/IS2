@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include "ps2core/iop.h"
+#include "ps2core/sio2.h"
 #include "ps2core/spu2.h"
 
 namespace ps2 {
@@ -81,12 +82,13 @@ public:
     std::string describe() const;    // thread states, for diagnostics
 
     // IOP memory for the EE's "IOP memory" service (sceSifAllocIopHeap etc.).
-    uint32_t allocMemory(uint32_t size) { return alloc(size); }
+    uint32_t allocMemory(uint32_t size, int type = 0, uint32_t at = 0) { return alloc(size, type, at); }
     void freeMemory(uint32_t addr) { freeMem(addr); }
     uint32_t maxFreeMemory() const { uint32_t m = 0; for (const Block& b : blocks_) if (!b.used) m = std::max(m, b.size); return m; }
     uint32_t totalFreeMemory() const { uint32_t m = 0; for (const Block& b : blocks_) if (!b.used) m += b.size; return m; }
     uint8_t* ram(uint32_t addr, uint32_t bytes) { return cpu.hostPointer(addr, bytes); }
     Spu2 spu;                        // the sound chip, clocked from the IOP's cycles
+    Sio2 sio2;                       // the controller port, for games with their own controller drivers
 
 private:
     std::vector<uint8_t>& ramVec_;
@@ -133,6 +135,7 @@ private:
 
     struct Sema { int count, max; uint32_t attr, option; std::deque<int> waiters; };
     std::map<int, Sema> semas_;
+    static constexpr int kSio2Sema = -20;       // whose turn it is on the controller port
     struct EventFlag { uint32_t bits, attr, option; std::deque<int> waiters; };
     std::map<int, EventFlag> events_;
     struct Mailbox { uint32_t attr, option; std::deque<uint32_t> messages; std::deque<int> waiters; };
@@ -159,7 +162,11 @@ private:
     uint64_t nextTimedCall() const;
     // disc: read-finished callback, streaming
     uint32_t cdCallback_ = 0, cdCallbackGp_ = 0, stLsn_ = 0, stSize_ = 0;
-    void cdDone(int reason);
+    // The drive takes its time: a command is under way until cdBusyUntil_, then the callback runs.
+    uint64_t cdBusyUntil_ = 0;
+    int cdReason_ = 0;
+    void cdStart(int reason, uint32_t sectors);
+    void cdEvent();
     bool readDisc(uint32_t lsn, uint32_t n, uint32_t buf);
     uint32_t strtokNext_ = 0;
     void checkEventWaiters(int id);
@@ -202,7 +209,7 @@ private:
     void registerExports(uint32_t table);
 
     // modules
-    struct Module { int id; std::string name, internalName; uint32_t text, size, entry, gp, argBlock; };
+    struct Module { int id; std::string name, internalName; uint32_t text, size, entry, gp, argBlock; uint32_t version = 0, textSize = 0, dataSize = 0, bssSize = 0; };
     std::vector<Module> modules_;
     int nextModuleId_ = 2, forcedModuleId_ = 0;
     struct LoadedModule { std::string name; std::vector<uint8_t> image; };
@@ -291,6 +298,12 @@ private:
     void libDmacman(int fn);
     void libPool(int fn, bool fixedSize); void libHeaplib(int fn);
     void libLibsd(int fn);
+    void libSio2man(int fn);
+    void sio2Release();
+    bool sio2Auto_ = false;                     // old drivers don't give the port back themselves
+    uint32_t sio2Slots_[4] = {}, sio2SlotsGp_ = 0;                // multitap callbacks: change slot, slot counts, update
+    uint32_t sio2Dma_[2][4] = {};               // DMA channels 11 (to the port) and 12 (from it)
+    void sio2OutDma();
 
     // built-in libsd state (only for games without their own LIBSD.IRX)
     bool hostLibsdUsed_ = false;

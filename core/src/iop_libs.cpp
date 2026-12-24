@@ -5,6 +5,7 @@
 #include <ctime>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <memory>
 
 namespace ps2 {
@@ -659,11 +660,13 @@ void IopKernel::libCdvdman(int fn) {
     switch (fn) {
     case 4: ret(1); break;                                      // sceCdInit
     case 5: case 7: case 15: case 38:                           // standby / seek / stop / pause
+        if (cdReason_) { ret(0); break; }
         ret(1);
-        cdDone(fn == 7 ? 4 : fn == 5 ? 5 : fn == 15 ? 3 : 6);
+        cdStart(fn == 7 ? 4 : fn == 5 ? 5 : fn == 15 ? 3 : 6, 0);
         break;
     case 6: case 62: {                                          // sceCdRead(lsn, sectors, buf, mode)
         const uint32_t lsn = arg(0), n = arg(1), buf = arg(2);
+        if (cdReason_) { ret(0); break; }                       // still busy: drivers ask again
         ++cdReads_;
         if (log && cdReads_ <= 12) {
             char b[160];
@@ -672,7 +675,7 @@ void IopKernel::libCdvdman(int fn) {
         }
         const bool ok = readDisc(lsn, n, buf);
         ret(ok ? 1 : 0);
-        if (ok) cdDone(1);
+        if (ok) cdStart(1, n);
         break; }
     case 9: ret(1); break;                                      // sceCdGetToc
     case 14: if (arg(1)) cpu.write32(arg(1), 0); ret(1); break; // sceCdTrayReq
@@ -684,7 +687,7 @@ void IopKernel::libCdvdman(int fn) {
         const uint32_t v = arg(0) + 150, p = arg(1);
         cpu.write8(p, bcd(v / 4500)); cpu.write8(p + 1, bcd(v / 75 % 60)); cpu.write8(p + 2, bcd(v % 75));
         ret(p); break; }
-    case 39: ret(1); break;                                     // sceCdBreak
+    case 39: cdBusyUntil_ = cycles_; ret(1); break;             // sceCdBreak
     case 44: ret(0); break;                                     // sceCdGetReadPos
     case 56: stSize_ = arg(0); ret(1); break;                   // sceCdStInit(sectors, parts, buffer)
     case 59: stLsn_ = arg(0); ret(1); break;                    // sceCdStStart(lsn, mode)
@@ -715,11 +718,16 @@ void IopKernel::libCdvdman(int fn) {
         const std::string base = slash == std::string::npos ? name : name.substr(slash + 1);
         for (uint32_t i = 0; i < 16; ++i) cpu.write8(fp + 8 + i, i < base.size() ? static_cast<uint8_t>(base[i]) : 0);
         ret(1); break; }
-    case 11: ret(0); break;                                     // sceCdSync: done
+    case 11:                                                    // sceCdSync(mode): wait for the end, or ask (1 = busy)
+        if (!cdReason_) { ret(0); break; }
+        if ((arg(0) & 1) || inInterrupt_ || !cur()) { ret(1); break; }
+        cur()->wakeAt = cdBusyUntil_ + 200;                     // the callback comes first
+        block(Wait::Delay, 0);
+        ret(0); break;
     case 12: ret(discType); break;                              // sceCdGetDiskType
     case 13: ret(2); break;                                     // sceCdDiskReady: ready
-    case 21: ret(1); break;                                     // sceCdCheckCmd
-    case 28: ret(0x0A); break;                                  // sceCdStatus: spinning, ready
+    case 21: ret(1); break;                                     // sceCdCheckCmd: accepted
+    case 28: ret(cdReason_ == 1 ? 0x06 : 0x0A); break;          // sceCdStatus: reading, or spinning and ready
     case 37: { const uint32_t old = cdCallback_; cdCallback_ = arg(0); cdCallbackGp_ = cpu.gpr[28]; ret(old); break; }   // sceCdCallback
     case 75: ret(1); break;                                     // sceCdMmode
     case 83: {                                                  // sceCdReadDvdDualInfo(int* on_dual, u32* layer1_start)
@@ -741,15 +749,18 @@ void IopKernel::libCdvdman(int fn) {
         for (uint32_t i = 0; i < 8; ++i) cpu.write8(arg(0) + i, out[i]);
         ret(1); break; }
     case 66: {                                                  // sceCdReadChain({ lsn, sectors, address }[], mode)
+        if (cdReason_) { ret(0); break; }
         bool ok = true;
         const uint32_t p = arg(0);
+        uint32_t all = 0;
         for (uint32_t i = 0; i < 65 && ok; ++i) {
             const uint32_t lsn = cpu.read32(p + i * 12), n = cpu.read32(p + i * 12 + 4), to = cpu.read32(p + i * 12 + 8);
             if (lsn == 0xFFFFFFFFu || n == 0xFFFFFFFFu || to == 0xFFFFFFFFu) break;
             ok = readDisc(lsn, n, to & ~1u);
+            all += n;
         }
         ret(ok ? 1 : 0);
-        if (ok) cdDone(1);
+        if (ok) cdStart(1, all);
         break; }
     case 73: case 78: ret(0); break;                            // power-off callbacks: none before
     case 20: case 40: ret(0); break;                            // video discs, CD audio: can't be read
@@ -1176,11 +1187,20 @@ bool IopKernel::readDisc(uint32_t lsn, uint32_t n, uint32_t buf) {
     return ok;
 }
 
-// The callback set with sceCdCallback: tells a module that its disc command is done.
-void IopKernel::cdDone(int reason) {
-    if (!cdCallback_) return;
+// A disc command begins. Its data is there at once, but it is only reported as done a while
+// later, as on the console: drivers note that they started something after the call returns, and
+// would miss a callback that came before that.
+void IopKernel::cdStart(int reason, uint32_t sectors) {
+    cdBusyUntil_ = cycles_ + 7000 + 2500ull * std::min<uint32_t>(sectors, 512);     // about 0.2 ms, and 0.07 ms a sector
+    cdReason_ = reason;
+}
+
+// The command is through: the callback set with sceCdCallback gets to know.
+void IopKernel::cdEvent() {
+    if (!cdReason_ || cycles_ < cdBusyUntil_) return;
     const uint32_t f = cdCallback_, gp = cdCallbackGp_;
-    deferredCalls_.push_back([this, f, gp, reason] { callInInterrupt(f, static_cast<uint32_t>(reason), 0, 0, gp, nullptr); });
+    const int reason = std::exchange(cdReason_, 0);
+    if (f) deferredCalls_.push_back([this, f, gp, reason] { callInInterrupt(f, static_cast<uint32_t>(reason), 0, 0, gp, nullptr); });
 }
 
 uint64_t IopKernel::nextTimedCall() const {
@@ -1283,12 +1303,100 @@ void IopKernel::libModload(int fn) {
         forcedModuleId_ = 0;
         break; }
     case 15: ret(0); break;                                     // IsIllegalBootDevice
+    case 16: case 18: {                                         // GetModuleIdList(ids, room, count*), GetModuleIdListByName(name, ids, room, count*)
+        const std::string wanted = fn == 18 && arg(0) ? readString(arg(0), 64) : std::string();
+        const uint32_t list = arg(fn == 18 ? 1 : 0), room = arg(fn == 18 ? 2 : 1), count = arg(fn == 18 ? 3 : 2);
+        uint32_t n = 0, all = 0;
+        for (const Module& m : modules_) {
+            if (!wanted.empty() && m.internalName != wanted) continue;
+            ++all;
+            if (list && n < room) cpu.write32(list + 4 * n++, static_cast<uint32_t>(m.id));
+        }
+        if (count) cpu.write32(count, all);
+        ret(n); break; }
+    case 17: {                                                  // ReferModuleStatus(id, status*)
+        const Module* m = nullptr;
+        for (const Module& x : modules_) if (x.id == static_cast<int>(arg(0))) m = &x;
+        if (!m) { ret(static_cast<uint32_t>(-202)); break; }
+        const uint32_t p = arg(1);
+        for (uint32_t i = 0; i < 56; ++i) cpu.write8(p + i, i < 55 && i < m->internalName.size() ? static_cast<uint8_t>(m->internalName[i]) : 0);
+        const uint32_t v[] = {m->version, static_cast<uint32_t>(m->id), m->entry, m->gp, m->text, m->textSize, m->dataSize, m->bssSize, 0, 0};
+        for (uint32_t i = 0; i < 10; ++i) cpu.write32(p + 56 + 4 * i, v[i]);
+        ret(KE_OK); break; }
     case 22: { const int id = findModule(readString(arg(0), 64)); ret(id < 0 ? static_cast<uint32_t>(-202) : static_cast<uint32_t>(id)); break; }
     case 28: ret(alloc(arg(1), static_cast<int>(arg(0)), arg(2) & 0x1FFFFF)); break;   // AllocLoadMemory
     case 29: freeMem(arg(0)); ret(0); break;
     default: unknownCalls_.push_back(0xF00 | static_cast<uint64_t>(fn)); ret(static_cast<uint32_t>(-1)); break;
     }
 }
+
+// ---------------------------------------------------------------- sio2man: the controller port
+
+void IopKernel::sio2Release() {
+    Sema& s = semas_[kSio2Sema];
+    sio2Auto_ = false;
+    if (!s.waiters.empty()) {
+        const int w = s.waiters.front(); s.waiters.pop_front();
+        makeReady(threads_[w], KE_OK);
+    } else s.count = 1;
+}
+
+void IopKernel::libSio2man(int fn) {
+    if (fn >= 27 && fn <= 45) fn -= 23;                        // the same functions listed twice
+    if (fn >= 4 && fn <= 22) {                                  // the registers one by one
+        static constexpr uint8_t reg[] = {0x68, 0x68, 0x6C, 0x40, 0x40, 0x44, 0x44, 0x70, 0x00, 0x00, 0x74, 0x78, 0x78, 0x7C, 0x7C, 0x60, 0x64, 0x80, 0x80};
+        const uint32_t at = 0x1F808200u + reg[fn - 4] + (fn >= 7 && fn <= 10 ? (arg(0) & 3) * 8 : fn == 12 || fn == 13 ? (arg(0) & 15) * 4 : 0);
+        switch (fn) {
+        case 4: case 15: case 17: case 19: case 21: hwWrite32(at, arg(0), 4); ret(0); break;
+        case 7: case 9: case 12: hwWrite32(at, arg(1), 4); ret(0); break;
+        default: ret(hwRead32(at, 4)); break;
+        }
+        return;
+    }
+    switch (fn) {
+    case 23 + 0x40: case 24 + 0x40:                             // the old versions of the next ones
+    case 23: case 24: case 46: case 47: case 48: case 49: case 50: case 61: case 63: {   // take the port
+        Sema& s = semas_[kSio2Sema];
+        ret(KE_OK);
+        sio2Auto_ = fn > 0x40;
+        if (s.count > 0) { s.count = 0; break; }
+        if (!cur()) { ret(static_cast<uint32_t>(KE_ILLEGAL_CONTEXT)); break; }
+        s.waiters.push_back(current_);
+        block(Wait::Sema, kSio2Sema);
+        break; }
+    case 26: case 52: case 62: sio2Release(); ret(0); break;    // give it back
+    case 25: case 51: {                                         // transfer { status, port settings, commands, ..., sizes, buffers, DMA }
+        const uint32_t p = arg(0);
+        auto word = [&](uint32_t i) { return cpu.read32(p + 4 * i); };
+        for (uint32_t i = 0; i < 4; ++i) { sio2.ctrl1[i] = word(1 + i); sio2.ctrl2[i] = word(5 + i); }
+        for (uint32_t i = 0; i < 16; ++i) sio2.send3[i] = word(10 + i);
+        sio2.clearFifos();
+        const uint32_t sent = std::min<uint32_t>(word(27), 4096), wanted = std::min<uint32_t>(word(28), 4096), from = word(29), to = word(30);
+        const uint32_t inDma = word(31), inBytes = std::min<uint32_t>(word(32) * word(33) * 4, 4096);
+        const uint32_t outDma = word(34), outBytes = std::min<uint32_t>(word(35) * word(36) * 4, 4096);
+        for (uint32_t i = 0; i < sent; ++i) sio2.push(cpu.read8(from + i));
+        if (inDma) for (uint32_t i = 0; i < inBytes; ++i) sio2.push(cpu.read8(inDma + i));
+        sio2.transfer();
+        if (outDma) for (uint32_t i = 0; i < outBytes; ++i) cpu.write8(outDma + i, sio2.pop());
+        cpu.write32(p, sio2.recv1); cpu.write32(p + 36, sio2.recv2); cpu.write32(p + 104, sio2.recv3);
+        for (uint32_t i = 0; i < wanted; ++i) cpu.write8(to + i, sio2.pop());
+        if (log && sio2.transfers == 1) log("[pad] the game talks to the controller with its own driver\n");
+        if (sio2Auto_) sio2Release();
+        ret(1); break; }
+    // Multitap: a driver for it may put its own functions in; without one, one slot per port.
+    case 53: case 54: case 55: case 56: sio2Slots_[fn - 53] = arg(0); sio2SlotsGp_ = cpu.gpr[28]; ret(0); break;
+    case 57: case 58: case 59: case 60: {
+        if (const uint32_t f = sio2Slots_[fn - 57]) { const uint32_t a[4] = {arg(0), 0, 0, 0}; callOnThread(f, a, sio2SlotsGp_, nullptr); break; }
+        if (fn == 57) {                                         // change slot { wanted[4], ok[4] }: -1 = leave
+            uint32_t all = 1;
+            for (uint32_t i = 0; i < 4; ++i) { const uint32_t ok = cpu.read32(arg(0) + 4 * i) + 1 < 2; cpu.write32(arg(0) + 16 + 4 * i, ok); all &= ok; }
+            ret(all);
+        } else ret(fn == 60 ? 0 : 1);
+        break; }
+    default: unknownCalls_.push_back(0x1500 | static_cast<uint64_t>(fn)); ret(0); break;
+    }
+}
+
 // The DMA controller's registers, by channel (0-6 at 0x1F801080, 7-14 at 0x1F801500).
 void IopKernel::libDmacman(int fn) {
     const uint32_t ch = arg(0), at = (ch < 7 ? 0x1F801080u + ch * 16 : 0x1F801500u + (ch - 7) * 16);
@@ -1436,6 +1544,8 @@ uint32_t IopKernel::hwRead32(uint32_t addr, int size) {
     if (addr == 0x1F801570) return dpcr2_;
     if (addr == 0x1F801574) return dicr2_;
     if (addr == 0x1F801450) return 0;                           // IOP config
+    if (addr >= 0x1F808200 && addr < 0x1F808284) return sio2.read(addr - 0x1F808200);
+    if (addr >= 0x1F801540 && addr < 0x1F801560) return sio2Dma_[(addr >> 4) & 1][(addr >> 2) & 3];
     if ((addr >= 0x1F801100 && addr < 0x1F801130) || (addr >= 0x1F801480 && addr < 0x1F8014B0))
         return counterRead(addr < 0x1F801400 ? (addr >> 4) & 3 : 3 + ((addr >> 4) & 3), (addr >> 2) & 3);
     if (std::find(unknownHw_.begin(), unknownHw_.end(), addr) == unknownHw_.end() && unknownHw_.size() < 64) {
@@ -1468,6 +1578,23 @@ void IopKernel::hwWrite32(uint32_t addr, uint32_t value, int size) {
         counterWrite(addr < 0x1F801400 ? (addr >> 4) & 3 : 3 + ((addr >> 4) & 3), (addr >> 2) & 3, value);
         return;
     }
+    if (addr >= 0x1F808200 && addr < 0x1F808284) {              // the controller port, for drivers with their own sio2man
+        if (sio2.write(addr - 0x1F808200, value)) { sio2OutDma(); raiseIrq(17); }
+        return;
+    }
+    if (addr >= 0x1F801540 && addr < 0x1F801560) {
+        const int ch = (addr >> 4) & 1;                         // 0x1F80154x: channel 11 (to the port), 0x1F80155x: 12 (from it)
+        const uint32_t shift = (addr & 3) * 8, mask = size >= 4 ? 0xFFFFFFFFu : (size == 2 ? 0xFFFFu : 0xFFu) << shift;
+        uint32_t& r = sio2Dma_[ch][(addr >> 2) & 3];
+        r = (r & ~mask) | ((value << shift) & mask);
+        if (ch == 0 && ((addr >> 2) & 3) == 2 && (r & 0x01000000u)) {
+            const uint32_t n = std::min<uint32_t>((sio2Dma_[0][1] & 0xFFFF) * (sio2Dma_[0][1] >> 16) * 4, 4096);
+            for (uint32_t i = 0; i < n; ++i) sio2.push(cpu.read8((sio2Dma_[0][0] & 0x1FFFFF) + i));
+            r &= ~0x01000000u;
+            raiseIrq(32 + 11);
+        }
+        return;
+    }
     if (addr == 0x1F8010F0) { dpcr_ = value; return; }
     if (addr == 0x1F8010F4) { dicr_ = value & ~(value & 0x7F000000u); return; }
     if (addr == 0x1F801570) { dpcr2_ = value; return; }
@@ -1476,6 +1603,16 @@ void IopKernel::hwWrite32(uint32_t addr, uint32_t value, int size) {
         unknownHw_.push_back(addr | 1);
         if (log) { char buf[96]; std::snprintf(buf, sizeof buf, "[iop] write of hardware 0x%08X = 0x%X\n", addr, value); log(buf); }
     }
+}
+
+// The controller port's answers, when a driver asked for them by DMA.
+void IopKernel::sio2OutDma() {
+    uint32_t* d = sio2Dma_[1];
+    if (!(d[2] & 0x01000000u)) return;
+    const uint32_t n = std::min<uint32_t>((d[1] & 0xFFFF) * (d[1] >> 16) * 4, 4096);
+    for (uint32_t i = 0; i < n; ++i) cpu.write8((d[0] & 0x1FFFFF) + i, sio2.pop());
+    d[2] &= ~0x01000000u;
+    raiseIrq(32 + 12);
 }
 
 // SPU2 DMA: core 0 on IOP channel 4, core 1 on channel 7. Data moves between IOP RAM

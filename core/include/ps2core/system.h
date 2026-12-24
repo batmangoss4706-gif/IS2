@@ -406,6 +406,15 @@ private:
     int mcLogged_ = 0;
     struct EeFile { uint32_t lba, size, pos; std::string data; };   // data: a file that isn't on the disc
     std::map<int, EeFile> eeFiles_;                  // FILEIO handles (disc files opened by the EE)
+    // The last calls to IOP services, for the report when a game stops.
+    struct RpcNote { uint64_t frame; uint32_t sid, fn, sent, wants, in[4], out[2]; bool answered; };
+    std::deque<RpcNote> rpcNotes_;
+    size_t rpcNotesDropped_ = 0;
+    size_t noteRpc(uint32_t sid, uint32_t fn, uint32_t sent, uint32_t wants);
+    void noteRpcDone(size_t note, uint32_t recv, uint32_t size);
+    struct EeDir { std::vector<DiscFile> files; size_t next; };
+    std::map<int, EeDir> eeDirs_;                    // folders being read
+    std::vector<uint32_t> fileCallsLogged_;
     int nextEeFd_ = 3, fileLogged_ = 0;
 public:
     // Host time spent per part (seconds), for finding what to speed up.

@@ -2,7 +2,7 @@
     .set noreorder
     .text
 .macro lib name
-    .word 0x41E00000, 0, 0x101
+    .word 0x41E00000, 0, 0x204
 1:  .ascii "\name"
     .space 8-(.-1b)
 .endm
@@ -61,6 +61,7 @@
     end
     lib cdvdman
     fn sceCdRead, 6
+    fn sceCdSync, 11
     fn sceCdCallback, 37
     fn sceCdReadClock, 24
     fn sceCdStInit, 56
@@ -89,8 +90,20 @@
     fn EnableIntr, 6
     fn DisableIntr, 7
     fn CpuInvokeInKmode, 14
+    fn CpuSuspendIntr, 17
+    fn CpuResumeIntr, 18
     end
     lib dmacman
     fn dmac_ch_set_madr, 4
     fn dmac_ch_get_madr, 5
+    end
+    lib sio2man
+    fn sio2_pad2_transfer_init, 61
+    fn sio2_transfer2, 51
+    fn sio2_transfer_reset3, 62
+    fn sio2_stat6c_get, 6
+    end
+    lib modload
+    fn GetModuleIdList, 16
+    fn ReferModuleStatus, 17
     end

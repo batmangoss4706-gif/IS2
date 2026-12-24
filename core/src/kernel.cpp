@@ -68,14 +68,14 @@ void System::resetKernel(bool keepIop) {
         iopCycleDebt_ = 0;
         bindRetries_.clear();
         memcards.reset();
-        loggedRpcCalls_.clear();
+        loggedRpcCalls_.clear(); rpcNotes_.clear(); rpcNotesDropped_ = 0;
         iopHeapNext_ = 0;
         nextModuleId_ = 0;
         cdLastError_ = 0;
         cdReads_ = 0;
         streamLsn_ = streamSize_ = 0;
         searchLogged_ = 0;
-        eeFiles_.clear();
+        eeFiles_.clear(); eeDirs_.clear();
         execLow_ = 0xFFFFFFFFu; execHigh_ = 0;
         resetDma();
         loadedModules_.clear();
@@ -496,6 +496,28 @@ std::string System::stuckReport(uint64_t pictures) {
     return b + threadReport();
 }
 
+size_t System::noteRpc(uint32_t sid, uint32_t fn, uint32_t sent, uint32_t wants) {
+    RpcNote n{vblanks_, sid, fn, sent, wants, {}, {}, false};
+    if (!lastRpcPayload_.empty()) std::memcpy(n.in, lastRpcPayload_.data(), std::min(lastRpcPayload_.size(), sizeof n.in));
+    // The same call over and over (is a card there?) takes one line, not all of them.
+    if (!rpcNotes_.empty() && rpcNotes_.back().sid == sid && rpcNotes_.back().fn == fn && rpcNotes_.back().answered) {
+        rpcNotes_.pop_back();
+        rpcNotes_.push_back(n);
+        return rpcNotesDropped_ + rpcNotes_.size() - 1;
+    }
+    rpcNotes_.push_back(n);
+    if (rpcNotes_.size() > 24) { rpcNotes_.pop_front(); ++rpcNotesDropped_; }
+    return rpcNotesDropped_ + rpcNotes_.size() - 1;
+}
+
+void System::noteRpcDone(size_t note, uint32_t recv, uint32_t size) {
+    if (note < rpcNotesDropped_ || note - rpcNotesDropped_ >= rpcNotes_.size()) return;
+    RpcNote& n = rpcNotes_[note - rpcNotesDropped_];
+    n.answered = true;
+    for (uint32_t i = 0; i < 2 && recv && (i + 1) * 4 <= size; ++i)
+        if (const uint8_t* p = bus_.hostPointer(recv + i * 4, 4)) std::memcpy(&n.out[i], p, 4);
+}
+
 std::string System::threadReport() {
     char b[160];
     std::string out;
@@ -516,7 +538,8 @@ std::string System::threadReport() {
     };
     for (uint32_t i = 1; i < threads_.size(); ++i) {
         const Thread& t = threads_[i];
-        if (!t.used || t.status == kDormant) continue;
+        if (!t.used) continue;
+        if (t.status == kDormant) { std::snprintf(b, sizeof b, "thread %u isn't running (starts at %08X)\n", i, t.entry); out += b; continue; }
         const bool live = i == currentThread_ && !idle_;
         const auto& g = live ? cpu_.gpr : t.ctx.gpr;
         const uint32_t pc = live ? cpu_.pc : t.ctx.pc;
@@ -531,7 +554,7 @@ std::string System::threadReport() {
         // Its callers, from the return addresses on its stack.
         const uint32_t sp = static_cast<uint32_t>(g[29].lo);
         int shown = 0;
-        for (uint32_t k = 0; k < 0x200 && shown < (live ? 4 : 2); k += 4) {
+        for (uint32_t k = 0; k < 0x200 && shown < (live ? 6 : 4); k += 4) {
             const uint8_t* p = bus_.hostPointer(sp + k, 4);
             if (!p) break;
             uint32_t w, call; std::memcpy(&w, p, 4);
@@ -578,6 +601,19 @@ std::string System::threadReport() {
         bool waited = false;
         for (const Thread& t : threads_) if (t.used && t.status == kWait && t.waitType == kWaitSema && t.waitId == i + 1) waited = true;
         if (waited) { std::snprintf(b, sizeof b, "semaphore %zu count=%d max=%d is waited for\n", i + 1, s.count, s.max); out += b; }
+    }
+    out += "last calls to the IOP (frame: service/function sent>wanted: first words sent = answer):\n";
+    for (const RpcNote& n : rpcNotes_) {
+        std::snprintf(b, sizeof b, "  f%llu: %X/%u %u>%u: %X %X %X %X", static_cast<unsigned long long>(n.frame), n.sid, n.fn, n.sent, n.wants,
+                      n.in[0], n.in[1], n.in[2], n.in[3]);
+        out += b;
+        if (n.answered) std::snprintf(b, sizeof b, " = %X %X\n", n.out[0], n.out[1]); else std::snprintf(b, sizeof b, " NOT ANSWERED\n");
+        out += b;
+    }
+    if (iopk_) {
+        std::snprintf(b, sizeof b, "controller: %llu exchanges by the game's own driver, port 1 %s, port 2 %s\n",
+                      static_cast<unsigned long long>(iopk_->sio2.transfers), pads_[0].open ? "open" : "not open", pads_[1].open ? "open" : "not open");
+        out += b;
     }
     return out;
 }
@@ -734,6 +770,7 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
             }
             emit(line + "\n");
         }
+        const size_t note = noteRpc(sid, fn, sendSize, recvSize);
         if (iopActive_ && iopk_->serverByAddr(server)) {
             // Served by a real IOP module: its reply comes when the server function returns.
             std::vector<uint8_t> payload;
@@ -745,13 +782,19 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
             const uint64_t key = (static_cast<uint64_t>(sid) << 32) | fn;
             if (std::find(loggedRpcCalls_.begin(), loggedRpcCalls_.end(), key) == loggedRpcCalls_.end()) {
                 loggedRpcCalls_.push_back(key);
-                std::snprintf(buf, sizeof buf, "[iop] call to 0x%08X function %u (%u bytes, wants %u back) goes to the real module\n",
+                std::snprintf(buf, sizeof buf, "[iop] call to 0x%08X function %u (%u bytes, wants %u back) goes to the real module",
                               sid, fn, sendSize, recvSize);
-                emit(buf);
+                std::string line = buf;
+                for (size_t i = 0; i + 4 <= payload.size() && i < 32; i += 4) {
+                    uint32_t w; std::memcpy(&w, &payload[i], 4);
+                    std::snprintf(buf, sizeof buf, "%s%08X", i ? " " : ": ", w); line += buf;
+                }
+                emit(line + "\n");
             }
-            iopk_->rpcCall(sid, fn, payload, recvSize, [this, head, recv, recvSize, server, sid, fn](const std::vector<uint8_t>& r) {
+            iopk_->rpcCall(sid, fn, payload, recvSize, [this, head, recv, recvSize, server, sid, fn, note](const std::vector<uint8_t>& r) {
                 if (recv && recvSize)
                     for (uint32_t i = 0; i < recvSize && i < r.size(); ++i) bus_.write8(recv + i, r[i]);
+                noteRpcDone(note, recv, recvSize);
                 if (rpcTracing() && recvSize && recvSize <= 64) {
                     std::string l = "[rpc f" + std::to_string(vblanks_) + "]   reply " + std::to_string(sid & 0xFFFF) + "/" + std::to_string(fn) + ":";
                     char b[16];
@@ -766,7 +809,7 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
         }
         const uint64_t key = (static_cast<uint64_t>(sid) << 32) | fn;
         const bool known = sid == 0x80000001 || sid == 0x80000006 || sid == 0x80000400 || (sid & 0xFFFFFFF0u) == 0x80000590u ||
-                           (sid == 0x80000003 && fn && fn != 4 && fn != 5) || (sid == 0x046D046D && fn == 12) ||
+                           (sid == 0x80000003 && fn) || (sid == 0x046D046D && fn == 12) ||
                            ((sid == 0x80000100 || sid == 0x80000101 || sid == 0x8000010F || sid == 0x8000011F) && fn == 1);
         if (std::find(loggedRpcCalls_.begin(), loggedRpcCalls_.end(), key) == loggedRpcCalls_.end()) {
             loggedRpcCalls_.push_back(key);
@@ -829,6 +872,7 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
         for (const auto& sv : iopServices_) if (sv.server == server) svcBuffer = sv.buffer;
         if (svcBuffer != lastRpcPayloadDest_) lastRpcPayload_.clear();
         iopRpcCall(sid, fn, recv, recvSize);
+        noteRpcDone(note, recv, recvSize);
         lastRpcPayload_.clear();
         lastRpcPayloadDest_ = 0;
         queueIopReply(0x80000008, {bus_.read32(src + 0x10), bus_.read32(src + 0x14), bus_.read32(src + 0x18),
@@ -944,6 +988,11 @@ void System::setupIopKernel() {
     iopk_->eeMemory = [this](uint32_t addr, uint32_t n) { dmaWatch("IOP access", addr, n, 0); return bus_.hostPointer(addr & 0x1FFFFFFF, n); };
     iopk_->readSectors = [this](uint32_t lsn, uint32_t n, uint8_t* out) { return disc_ && disc_->readSectors(lsn, n, out); };
     iopk_->dualLayer = iso_ && iso_->dualLayer();
+    iopk_->sio2.readPad = [this](int port, uint32_t& buttons, uint32_t& sticks) {      // one DualShock 2, in port 1
+        buttons = padState.load(std::memory_order_relaxed) & 0xFFFF;
+        sticks = padAnalog.load(std::memory_order_relaxed);
+        return port == 0;
+    };
     // Games may load their drivers under any file name, or from memory: go by the name inside.
     iopk_->hostProvides = [](const std::string& name) {
         static const char* const kBuiltIn[] = {
@@ -981,7 +1030,9 @@ bool System::loadIopModule(const std::string& path, const std::string& args, int
         emit("[iop] couldn't read " + path + " from the disc\n");
         return false;
     }
-    emit("[iop] game loads IOP module " + path + " (runs for real)\n");
+    std::string shown;
+    for (char c : args) shown += c ? c : ' ';
+    emit("[iop] game loads IOP module " + path + (shown.empty() ? "" : " with \"" + shown + "\"") + " (runs for real)\n");
     bool done = false;
     const size_t slash = path.find_last_of("\\/:");
     std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
@@ -1086,6 +1137,13 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             reply32(0, ok ? 0 : static_cast<uint32_t>(-1));
             return true;
         }
+        if (fn == 4 && iopk_) {                         // AllocSysMemory: { size, where (lowest / highest / at the address), address }
+            const uint32_t at = iopk_->allocMemory(payload32(0), static_cast<int>(payload32(4)), payload32(8) & 0x1FFFFF);
+            if (!at) emit("[iop] no room for " + std::to_string(payload32(0)) + " bytes of IOP memory\n");
+            reply32(0, at);
+            return true;
+        }
+        if (fn == 5 && iopk_) { iopk_->freeMemory(payload32(0)); reply32(0, 0); return true; }
         if (fn == 6 && iopk_) { reply32(0, iopk_->maxFreeMemory()); return true; }   // QueryMaxFreeMemSize
         if (fn == 7 && iopk_) { reply32(0, iopk_->totalFreeMemory()); return true; } // QueryTotalFreeMemSize
         if (fn == 1) {                                  // alloc(size) -> address
@@ -1139,7 +1197,11 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             for (uint32_t i = 0; i < argLen && 260 + i < lastRpcPayload_.size(); ++i) args += static_cast<char>(lastRpcPayload_[260 + i]);
             bool done = false;
             int32_t id = 0, result = 0;
-            emit("[iop] game loads an IOP module from IOP memory (runs for real)\n");
+            char buf6[96];
+            std::string shown;
+            for (char c : args) shown += c >= 0x20 && c < 0x7F ? c : ' ';
+            std::snprintf(buf6, sizeof buf6, "[iop] game loads an IOP module from IOP memory 0x%05X with \"", payload32(0));
+            emit(buf6 + shown + "\" (runs for real)\n");
             if (iopk_->loadModuleAt(payload32(0), args, [&](int32_t i, int32_t r) { done = true; id = i; result = r; }) &&
                 runIopUntil(done, "module start")) {
                 reply32(0, static_cast<uint32_t>(id));
@@ -1183,13 +1245,19 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
         // libraries ("2800") start with a 3-word header { semaphore, result address, 4 }:
         // the IOP writes the result to EE memory and the EE waits on that semaphore.
         const uint32_t hdrSema = payload32(0), hdrAddr = payload32(4);
-        const bool sce = payload32(8) == 4 && hdrSema && hdrSema <= semas_.size() && semas_[hdrSema - 1].used &&
-                         hdrAddr >= 0x1000 && hdrAddr < 0x02000000;
+        // The result may be wanted anywhere in the EE's memory: a stack in the scratchpad
+        // (Crash Twinsanity) or an uncached address too.
+        const uint32_t hdrTop = hdrAddr >> 28;
+        const bool eeMemory = (hdrAddr & 0xFFFFC000u) == 0x70000000u ||
+                              ((hdrTop == 0 || hdrTop == 2 || hdrTop == 3 || hdrTop == 8 || hdrTop == 0xA) &&
+                               (hdrAddr & 0x0FFFFFFFu) >= 0x1000 && (hdrAddr & 0x0FFFFFFFu) < 0x02000000);
+        const bool sce = (payload32(8) == 4 || payload32(8) == 8) && hdrSema && hdrSema <= semas_.size() && semas_[hdrSema - 1].used && eeMemory;
         const size_t h = sce ? 12 : 0;
-        auto result = [&](int32_t v) {
+        auto result = [&](int64_t v) {
             reply32(0, static_cast<uint32_t>(v));
             if (!sce) return;
             bus_.write32(hdrAddr, static_cast<uint32_t>(v));
+            if (payload32(8) == 8) bus_.write32(hdrAddr + 4, static_cast<uint32_t>(v >> 32));
             Sema& sm = semas_[hdrSema - 1];
             uint32_t waiter = 0;
             for (uint32_t i = 1; i < threads_.size(); ++i) {
@@ -1201,9 +1269,32 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             else if (sm.max <= 0 || sm.count < sm.max) ++sm.count;
         };
         auto arg = [&](size_t i) { return payload32(h + 4 * i); };
+        // A path among the arguments, from word `i` on (some versions put a word more before it).
+        auto pathFrom = [&](size_t i, size_t last) {
+            for (size_t k = i; k < last; ++k) {
+                const std::string s = payloadString(h + 4 * k);
+                const size_t colon = s.find(':');
+                if (colon != std::string::npos && colon >= 2 && std::all_of(s.begin(), s.end(), [](char c) { return c >= 0x20 && c < 0x7F; })) return s;
+            }
+            return payloadString(h + 4 * i);
+        };
+        auto say = [&](const std::string& what) { if (fileLogged_ < 80) { ++fileLogged_; emit("[file] " + what + "\n"); } };
+        // What a disc file is like: { mode, attributes, size, three times, upper half of the size }.
+        auto writeStat = [&](uint32_t to, const DiscFile& f) {
+            for (uint32_t i = 0; i < 40; i += 4) bus_.write32(to + i, 0);
+            bus_.write32(to, (f.isDirectory ? 0x1000u : 0x2000u) | 0x16Du);
+            bus_.write32(to + 8, f.size);
+        };
+        auto onDisc = [&](std::string path, DiscFile& f) {
+            for (char& ch : path) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (path.compare(0, 5, "cdrom") != 0 || !iso_) return false;
+            const std::string rest = path.substr(path.find(':') + 1);
+            if (rest.find_first_not_of("\\/.;1") == std::string::npos) { f = iso_->root(); f.isDirectory = true; return true; }
+            return iso_->find(path, &f);
+        };
         switch (fn) {
         case 0: {                                       // open(mode, name[256])
-            const std::string name = payloadString(sce ? 20 : 4);
+            const std::string name = sce ? pathFrom(2, 4) : payloadString(4);
             std::string lower = name;
             for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             DiscFile f;
@@ -1216,13 +1307,13 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             }
             const bool cd = lower.compare(0, 5, "cdrom") == 0;
             if (!cd || !iso_ || !iso_->find(name, &f) || f.isDirectory || (arg(0) & 3) == 2) {
-                if (fileLogged_ < 40) { ++fileLogged_; emit("[file] open(\"" + name + "\") failed\n"); }
+                if (fileLogged_ < 80) { ++fileLogged_; emit("[file] open(\"" + name + "\") failed\n"); }
                 result(-2);                             // ENOENT
                 return true;
             }
             const int fd = nextEeFd_++;
             eeFiles_[fd] = EeFile{f.lba, f.size, 0, {}};
-            if (fileLogged_ < 40) { ++fileLogged_; emit("[file] open(\"" + name + "\") ok\n"); }
+            if (fileLogged_ < 80) { ++fileLogged_; emit("[file] open(\"" + name + "\") ok\n"); }
             result(fd);
             return true; }
         case 1:                                         // close(fd)
@@ -1259,8 +1350,60 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             ef.pos = static_cast<uint32_t>(std::max<int64_t>(0, np));
             result(static_cast<int32_t>(ef.pos));
             return true; }
+        case 3:                                         // write(fd, ptr, size): text to the console
+            result(arg(0) == 1 || arg(0) == 2 ? static_cast<int32_t>(arg(2)) : -9);
+            return true;
+        case 19: {                                      // lseek64(fd, -, 64-bit offset, whence)
+            auto it = eeFiles_.find(static_cast<int>(arg(0)));
+            if (it == eeFiles_.end()) { result(-9); return true; }
+            EeFile& ef = it->second;
+            const uint32_t lo = arg(sce ? 1 : 2), whence = arg(sce ? 3 : 4);
+            const int64_t base = whence == 1 ? ef.pos : whence == 2 ? ef.size : 0;
+            const int64_t off = static_cast<int64_t>(static_cast<uint64_t>(arg(sce ? 2 : 3)) << 32 | lo);
+            ef.pos = static_cast<uint32_t>(std::clamp<int64_t>(base + off, 0, ef.size));
+            result(ef.pos);
+            return true; }
+        case 12: {                                      // getstat(buffer, name)
+            const std::string name = pathFrom(1, 3);
+            DiscFile f;
+            const bool ok = onDisc(name, f);
+            say("getstat(\"" + name + (ok ? "\") ok" : "\") failed"));
+            if (ok && arg(0)) writeStat(arg(0), f);
+            result(ok ? 0 : -2);
+            return true; }
+        case 9: {                                       // dopen(name)
+            const std::string name = pathFrom(0, 3);
+            DiscFile f;
+            const bool ok = onDisc(name, f) && f.isDirectory;
+            say("dopen(\"" + name + (ok ? "\") ok" : "\") failed"));
+            if (!ok) { result(-2); return true; }
+            const int fd = nextEeFd_++;
+            eeDirs_[fd] = EeDir{iso_->list(f), 0};
+            result(fd);
+            return true; }
+        case 10:                                        // dclose(fd)
+            result(eeDirs_.erase(static_cast<int>(arg(0))) ? 0 : -9);
+            return true;
+        case 11: {                                      // dread(fd, { stat, name[256], - }): 0 at the end
+            auto it = eeDirs_.find(static_cast<int>(arg(0)));
+            if (it == eeDirs_.end()) { result(-9); return true; }
+            EeDir& d = it->second;
+            if (d.next >= d.files.size()) { result(0); return true; }
+            const DiscFile& f = d.files[d.next++];
+            const uint32_t to = arg(1), nameAt = to + (sce ? 64 : 40);      // Sony's stat ends with six words more
+            if (to) {
+                writeStat(to, f);
+                for (uint32_t i = 40; i < nameAt - to; i += 4) bus_.write32(to + i, 0);
+                for (uint32_t i = 0; i < 256; ++i) bus_.write8(nameAt + i, i < 255 && i < f.name.size() ? static_cast<uint8_t>(f.name[i]) : 0);
+            }
+            result(static_cast<int32_t>(f.name.size()));
+            return true; }
         default:
-            result(-1);                                 // write / ioctl / directories / ... on a read-only disc
+            if (std::find(fileCallsLogged_.begin(), fileCallsLogged_.end(), fn) == fileCallsLogged_.end()) {
+                fileCallsLogged_.push_back(fn);
+                say("call " + std::to_string(fn) + " isn't possible on a disc (\"" + pathFrom(0, 4) + "\")");
+            }
+            result(-1);                                 // write / ioctl / ... on a read-only disc
             return true;
         }
     }

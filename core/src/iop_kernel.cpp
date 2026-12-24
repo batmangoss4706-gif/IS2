@@ -21,7 +21,7 @@ const char* const kHostLibs[] = {
     "loadcore", "sysmem", "thbase", "thsemap", "thevent", "intrman", "sysclib", "stdio",
     "sifman", "sifcmd", "cdvdman", "ioman", "timrman", "vblank", "thmsgbx", "modload", "dmacman",
     "libsd",     // used only when no module on the IOP exports it (games that load rom0:LIBSD)
-    "heaplib", "thfpool", "thvpool",
+    "heaplib", "thfpool", "thvpool", "sio2man",
 };
 constexpr int kNumHostLibs = sizeof(kHostLibs) / sizeof(kHostLibs[0]);
 }
@@ -35,7 +35,7 @@ void IopKernel::reset() {
     blocks_.push_back({kHeapStart, kRamSize - kHeapStart, false});
     threads_.clear(); current_ = -1; nextId_ = 1; readySeq_ = 0; needResched_ = false;
     semas_.clear(); events_.clear(); boxes_.clear(); pools_.clear(); alarms_.clear(); vblankHandlers_.clear(); nextVblank_ = 0;
-    cdCallback_ = stLsn_ = stSize_ = strtokNext_ = 0;
+    cdBusyUntil_ = 0; cdReason_ = 0; cdCallback_ = stLsn_ = stSize_ = strtokNext_ = 0;
     handlers_.clear(); irqEnabled_ = 0; pendingIrqs_ = 0; intrEnabled_ = true; inInterrupt_ = false; intrStack_.clear();
     deferredCalls_.clear();
     for (HwTimer& t : timers_) t = HwTimer{};
@@ -59,6 +59,8 @@ void IopKernel::reset() {
     cpu.ioRead = [this](uint32_t a, int size) { return hwRead32(a, size); };
     cpu.ioWrite = [this](uint32_t a, uint32_t v, int size) { hwWrite32(a, v, size); };
     pendingModuleDone_.clear();
+    sio2.reset(); sio2Auto_ = false; semas_[kSio2Sema] = Sema{1, 1, 0, 0, {}};
+    std::memset(sio2Slots_, 0, sizeof sio2Slots_); std::memset(sio2Dma_, 0, sizeof sio2Dma_);
     spu.reset();
     spu.onIrq = [this] { raiseIrq(9); };                    // SPU2 interrupt
     spuCycles_ = 0; timerFires_ = cdReads_ = fileReads_ = intrCalls_ = 0;
@@ -213,7 +215,8 @@ void IopKernel::run(uint64_t cycles) {
         // wake delayed threads
         for (auto& [id, t] : threads_)
             if (t.state == TS::Waiting && t.wait == Wait::Delay && cycles_ >= t.wakeAt) makeReady(t, 0);
-        while (!deferredCalls_.empty() && !inInterrupt_) {
+        cdEvent();
+        while (!deferredCalls_.empty() && !inInterrupt_ && intrEnabled_) {
             auto f = deferredCalls_.front(); deferredCalls_.pop_front(); f();
         }
         if (!inInterrupt_ && intrEnabled_ && (!alarms_.empty() || !vblankHandlers_.empty())) timedCalls();
@@ -228,6 +231,7 @@ void IopKernel::run(uint64_t cycles) {
             for (const HwTimer& t : timers_) if (t.used && t.running) next = std::min(next, t.next);
             for (const RootCounter& c : counters_) next = std::min(next, c.due);
             for (uint64_t d : dmaDoneAt_) if (d) next = std::min(next, d);
+            if (cdReason_) next = std::min(next, cdBusyUntil_);
             next = std::min(next, spuCycles_ + 768);
             if (intrEnabled_ && (!alarms_.empty() || !vblankHandlers_.empty())) next = std::min(next, nextTimedCall());
             cycles_ = std::max(cycles_ + 1, std::min(next, end));
@@ -236,6 +240,7 @@ void IopKernel::run(uint64_t cycles) {
         uint64_t slice = std::min<uint64_t>(end - cycles_, 2000);
         for (const HwTimer& t : timers_) if (t.used && t.running && t.next > cycles_) slice = std::min(slice, t.next - cycles_);
         for (const RootCounter& c : counters_) if (c.due > cycles_) slice = std::min(slice, c.due - cycles_);
+        if (cdReason_ && cdBusyUntil_ > cycles_) slice = std::min(slice, cdBusyUntil_ - cycles_);
         if (!slice) slice = 1;
         const uint64_t n = cpu.run(slice);
         cycles_ += n ? n : 1;
@@ -400,7 +405,10 @@ void IopKernel::linkImports(uint32_t text, uint32_t size, const std::string& mod
         for (uint32_t s = a + 20;; s += 8) {
             const uint32_t w0 = cpu.read32(s), w1 = cpu.read32(s + 4);
             if (w0 != 0x03E00008u || (w1 & 0xFFFF0000u) != 0x24000000u) break;
-            const uint32_t idx = w1 & 0xFFFF;
+            uint32_t idx = w1 & 0xFFFF;
+            // sio2man 1.x: two functions fewer in the middle, and the port is given back by itself.
+            if (host >= 0 && !modLib && lib == "sio2man" && (cpu.read32(a + 8) & 0xFFFF) < 0x200)
+                idx = idx >= 49 ? idx + 2 : idx == 23 || idx == 24 ? idx + 0x40 : idx;
             // A library a loaded module exports wins over the host version (a game's own
             // LIBSD.IRX instead of ours); host-only kernel libraries are never exported.
             if (modLib && idx < modLib->funcs.size() && modLib->funcs[idx]) {
@@ -538,7 +546,8 @@ bool IopKernel::loadModule(const std::string& name, const std::vector<uint8_t>& 
         for (char c : argv[i]) cpu.write8(sp++, static_cast<uint8_t>(c));
         cpu.write8(sp++, 0);
     }
-    modules_.push_back({id, name, internal, base, total, base + entryRel, base + gpRel, argBlock});
+    modules_.push_back({id, name, internal, base, total, base + entryRel, base + gpRel, argBlock,
+                        rd16(modinfoOff + 24), textSize, dataSize, bssSize});
     runModuleThread(name + " start", base + entryRel, base + gpRel, static_cast<uint32_t>(argv.size()), argBlock, id,
                     std::move(done));
     return true;
@@ -791,6 +800,7 @@ void IopKernel::callHostLib(int lib, int fn) {
     case 18: libHeaplib(fn); break;
     case 19: libPool(fn, true); break;
     case 20: libPool(fn, false); break;
+    case 21: libSio2man(fn); break;
     default: ret(0); break;
     }
 }
