@@ -13,8 +13,22 @@ enum GameArt {
         return dir
     }()
 
-    static func cover(_ id: UUID) -> UIImage? { load("\(id.uuidString)-cover.jpg") }
-    static func shot(_ id: UUID) -> UIImage? { load("\(id.uuidString)-shot.jpg") }
+    static func coverName(_ id: UUID) -> String { "\(id.uuidString)-cover.jpg" }
+    static func shotName(_ id: UUID) -> String { "\(id.uuidString)-shot.jpg" }
+    static func cover(_ id: UUID) -> UIImage? { load(coverName(id)) }
+    static func shot(_ id: UUID) -> UIImage? { load(shotName(id)) }
+
+    /// The same picture, small enough to have a whole shelf of them in memory.
+    static func small(_ name: String) -> UIImage? {
+        let key = "small-" + name
+        if let hit = cache.object(forKey: key as NSString) { return hit }
+        guard let image = UIImage(contentsOfFile: folder.appendingPathComponent(name).path),
+              image.size.width > 0, image.size.height > 0 else { return nil }
+        let scale = min(1, 560 / max(image.size.width, image.size.height))
+        let made = image.preparingThumbnail(of: CGSize(width: image.size.width * scale, height: image.size.height * scale)) ?? image
+        cache.setObject(made, forKey: key as NSString)
+        return made
+    }
     static func saveCover(_ data: Data, for id: UUID) { save(data, "\(id.uuidString)-cover.jpg") }
     static func saveShot(_ data: Data, for id: UUID) { save(data, "\(id.uuidString)-shot.jpg") }
     static func removeCover(_ id: UUID) { remove("\(id.uuidString)-cover.jpg") }
@@ -27,7 +41,8 @@ enum GameArt {
     static func bundled(_ name: String) -> UIImage? {
         if let hit = cache.object(forKey: name as NSString) { return hit }
         guard let path = Bundle.main.path(forResource: name, ofType: nil),
-              let image = UIImage(contentsOfFile: path) else { return nil }
+              let file = UIImage(contentsOfFile: path) else { return nil }
+        let image = file.preparingForDisplay() ?? file
         cache.setObject(image, forKey: name as NSString)
         return image
     }
@@ -55,11 +70,20 @@ enum GameArt {
     private static func save(_ data: Data, _ name: String) {
         try? data.write(to: folder.appendingPathComponent(name), options: .atomic)
         cache.removeObject(forKey: name as NSString)
+        cache.removeObject(forKey: "small-" + name as NSString)
     }
 
     private static func remove(_ name: String) {
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         cache.removeObject(forKey: name as NSString)
+        cache.removeObject(forKey: "small-" + name as NSString)
+    }
+
+    /// Lets go of the big menu pictures: a running game needs the memory more.
+    static func forgetScenes() { cache.removeAllObjects() }
+    /// Gets the pictures for starting a game ready, so that the first time is smooth too.
+    static func warmUp(_ names: [String]) {
+        DispatchQueue.global(qos: .utility).async { for name in names { _ = bundled(name) } }
     }
 }
 

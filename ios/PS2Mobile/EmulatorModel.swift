@@ -207,6 +207,8 @@ final class EmulatorModel: ObservableObject {
     func cameBack() { if inGame && playing != nil && playingSince == nil { playingSince = Date() } }
 
     @Published var library: [Game] = []
+    /// Games added just now, until the menu has put them on the shelf.
+    @Published var arrived: Set<UUID> = []
     /// True while a game is on screen; false shows the game menu.
     @Published var inGame = false
 
@@ -287,6 +289,7 @@ final class EmulatorModel: ObservableObject {
                 library.removeAll { $0.id == old.id }
             }
             library.append(game)
+            arrived.insert(game.id)
             CrashLogAppend("[library] imported \(game.fileName) (\(gameID))\n")
             return nil
         } catch {
@@ -405,7 +408,7 @@ final class EmulatorModel: ObservableObject {
     }
 
     /// The game waiting to be continued, and the one the player is asked about.
-    private var paused: UUID?
+    @Published private(set) var paused: UUID?
     @Published var askingToContinue: Game?
 
     /// What the menu's play buttons do.
@@ -464,6 +467,7 @@ final class EmulatorModel: ObservableObject {
             if scoped { discURL = url }
             emulator.start()
             inGame = true
+            GameArt.forgetScenes()
             status = "Running \(emulator.gameID ?? url.lastPathComponent)"
         } catch {
             if scoped { url.stopAccessingSecurityScopedResource() }

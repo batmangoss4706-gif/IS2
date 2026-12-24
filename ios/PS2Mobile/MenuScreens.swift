@@ -2,7 +2,7 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-/// Everything outside a game: the living room (last game), all games, the first-start screen,
+/// Everything outside a game: the room with the TV (last game) and the shelf (all games), the first-start screen,
 /// settings and profile, with the tab bar over them.
 struct MenuView: View {
     @ObservedObject var model: EmulatorModel
@@ -11,11 +11,21 @@ struct MenuView: View {
 
     enum Tab { case games, settings, profile }
     @State private var tab = Tab.games
-    @State private var showAll = false
+    /// The camera is down at the shelf (all games) instead of at the TV (the last game).
+    @State private var shelf = false
     @State private var searching = false
     @State private var coverGame: EmulatorModel.Game?
     @State private var pickingCover = false
     @State private var pickedPhoto: PhotosPickerItem?
+    @State private var opening: Opening?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// A game whose disc is on its way into the console.
+    private struct Opening: Equatable {
+        let game: EmulatorModel.Game
+        let from: CGRect
+        static func == (a: Opening, b: Opening) -> Bool { a.game.id == b.game.id }
+    }
 
     private var light: Bool { tab == .games && model.library.isEmpty }
 
@@ -23,11 +33,15 @@ struct MenuView: View {
         GeometryReader { geo in
             let wide = geo.size.width > geo.size.height
             ZStack(alignment: .bottom) {
-                content(wide: wide)
-                MenuTabBar(tab: $tab, wide: wide, light: light, add: { showImporter = true }, home: {
-                    showAll = false
-                    searching = false
-                })
+                content(wide: wide, topInset: geo.safeAreaInsets.top)
+                MenuTabBar(tab: $tab, wide: wide, light: light, add: { showImporter = true }, home: { goToTV() })
+                if let opening {
+                    DiscShow(game: opening.game, from: opening.from) {
+                        self.opening = nil
+                        model.play(opening.game)
+                    }
+                    .ignoresSafeArea()
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -38,9 +52,14 @@ struct MenuView: View {
             guard let item, let game = coverGame else { return }
             Task { await useCover(item, for: game) }
         }
+        .onChange(of: model.arrived) { _, new in if !new.isEmpty { showArrivals() } }
+        .onAppear {
+            if !model.arrived.isEmpty { showArrivals() }
+            GameArt.warmUp(["SceneConsole.jpg", "SceneConsoleLit.jpg", "BoxTray.png", "BoxInside.png", "GameDisc.png"])
+        }
     }
 
-    @ViewBuilder private func content(wide: Bool) -> some View {
+    @ViewBuilder private func content(wide: Bool, topInset: CGFloat) -> some View {
         switch tab {
         case .settings:
             SettingsScreen(model: model, showCards: $showCards)
@@ -48,17 +67,33 @@ struct MenuView: View {
             ProfileScreen(model: model)
         case .games:
             if let game = model.featured {
-                if showAll {
-                    LibraryScreen(model: model, featured: game, wide: wide, searching: $searching,
-                                  showCards: $showCards, back: { showAll = false; searching = false }, chooseCover: chooseCover)
-                } else {
-                    LivingRoomScreen(model: model, game: game, wide: wide, showCards: $showCards,
-                                     search: { searching = true; showAll = true }, all: { showAll = true })
-                }
+                HomeScreen(model: model, featured: game, wide: wide, topInset: topInset, out: opening?.game.id,
+                           shelf: $shelf, searching: $searching, showCards: $showCards,
+                           back: goToTV, chooseCover: chooseCover, open: open)
             } else {
                 StudioScreen(model: model, wide: wide, showImporter: $showImporter, showCards: $showCards)
             }
         }
+    }
+
+    private func goToTV() {
+        withAnimation(RoomView.pan) { shelf = false; searching = false }
+    }
+
+    /// Goes down to the shelf, where the new boxes drop into place.
+    private func showArrivals() {
+        tab = .games
+        searching = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { withAnimation(RoomView.pan) { shelf = true } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { model.arrived = [] }
+    }
+
+    private func open(_ game: EmulatorModel.Game, from: CGRect) {
+        guard opening == nil else { return }
+        // A paused game's disc is still in the console.
+        if model.paused == game.id || reduceMotion { model.choose(game); return }
+        searching = false
+        opening = Opening(game: game, from: from)
     }
 
     private func chooseCover(_ game: EmulatorModel.Game) {
@@ -81,11 +116,11 @@ struct MenuView: View {
 // MARK: - Shared pieces
 
 private let ink = Color(red: 0.106, green: 0.090, blue: 0.078)
-private let surface = Color(red: 0.071, green: 0.071, blue: 0.078)
+let surface = Color(red: 0.071, green: 0.071, blue: 0.078)
 private let accent = Color(red: 1.0, green: 0.353, blue: 0.271)
 
 /// Glass for controls that float over the pictures.
-private struct Glass<S: Shape>: ViewModifier {
+struct Glass<S: Shape>: ViewModifier {
     let shape: S
     func body(content: Content) -> some View {
         content
@@ -95,7 +130,7 @@ private struct Glass<S: Shape>: ViewModifier {
     }
 }
 
-private struct RoundIcon: View {
+struct RoundIcon: View {
     let symbol: String
     var body: some View {
         Image(systemName: symbol)
@@ -107,7 +142,7 @@ private struct RoundIcon: View {
     }
 }
 
-private struct MoreMenu: View {
+struct MoreMenu: View {
     @ObservedObject var model: EmulatorModel
     @Binding var showCards: Bool
     var body: some View {
@@ -119,7 +154,7 @@ private struct MoreMenu: View {
     }
 }
 
-private struct PlayButton: View {
+struct PlayButton: View {
     var height: CGFloat = 52
     let action: () -> Void
     var body: some View {
@@ -201,14 +236,10 @@ private struct MenuTabBar: View {
     }
 }
 
-/// A picture that comes with the app, filling the whole screen, and on its TV whatever the
-/// game last showed. `tv` is where the tube sits in the picture (0...1).
+/// A picture that comes with the app, filling the whole screen.
 private struct SceneImage: View {
     let name: String
     let size: CGSize
-    var tv: CGRect?
-    var maskName = ""
-    var shot: UIImage?
 
     var body: some View {
         GeometryReader { geo in
@@ -219,11 +250,6 @@ private struct SceneImage: View {
                 if let image = GameArt.bundled(name) {
                     Image(uiImage: image).resizable().frame(width: w, height: h)
                 }
-                if let tv {
-                    tube
-                        .frame(width: tv.width * w, height: tv.height * h)
-                        .offset(x: tv.minX * w, y: tv.minY * h)
-                }
             }
             .frame(width: w, height: h, alignment: .topLeading)
             .offset(x: x)
@@ -231,8 +257,14 @@ private struct SceneImage: View {
         .ignoresSafeArea()
         .accessibilityHidden(true)
     }
+}
 
-    private var tube: some View {
+/// What's on the TV: the game's last picture in the shape of the tube.
+struct TubePicture: View {
+    let shot: UIImage?
+    let maskName: String
+
+    var body: some View {
         ZStack {
             if let shot {
                 Image(uiImage: shot).resizable()
@@ -253,90 +285,20 @@ private struct SceneImage: View {
     }
 }
 
-// MARK: - Living room: the last game
+// MARK: - The room: the last game on the TV, and the shelf with all of them
 
-private struct LivingRoomScreen: View {
-    @ObservedObject var model: EmulatorModel
-    let game: EmulatorModel.Game
-    let wide: Bool
-    @Binding var showCards: Bool
-    let search: () -> Void
-    let all: () -> Void
-
-    var body: some View {
-        ZStack {
-            Color(red: 0.043, green: 0.035, blue: 0.027).ignoresSafeArea()
-            if wide {
-                SceneImage(name: "SceneLivingWide.jpg", size: SceneInfo.wide, tv: SceneInfo.tvWide,
-                           maskName: "TubeWide.png", shot: GameArt.shot(game.id))
-                LinearGradient(colors: [.black.opacity(0.62), .black.opacity(0.35), .clear], startPoint: .leading, endPoint: .trailing)
-                    .ignoresSafeArea()
-            } else {
-                SceneImage(name: "SceneLiving.jpg", size: SceneInfo.tall, tv: SceneInfo.tvTall,
-                           maskName: "Tube.png", shot: GameArt.shot(game.id))
-                LinearGradient(stops: [.init(color: .black.opacity(0.4), location: 0), .init(color: .clear, location: 0.17),
-                                       .init(color: .clear, location: 0.47), .init(color: .black.opacity(0.72), location: 0.63),
-                                       .init(color: .black.opacity(0.93), location: 0.82)], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea()
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                header
-                Spacer(minLength: 0)
-                HStack(spacing: 0) {
-                    info.frame(maxWidth: wide ? 330 : .infinity, alignment: .leading)
-                    if wide { Spacer(minLength: 0) }
-                }
-            }
-            .padding(.horizontal, 21)
-            .padding(.top, 8)
-            .padding(.bottom, wide ? 74 : 104)
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            ISMark().fill(.white).frame(width: 25, height: 27).accessibilityHidden(true)
-            Spacer()
-            Button(action: search) { RoundIcon(symbol: "magnifyingglass") }.buttonStyle(.plain).accessibilityLabel("Search")
-            MoreMenu(model: model, showCards: $showCards)
-        }
-    }
-
-    private var info: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(game.lastPlayed == nil ? "Ready to play" : "Last played")
-                .font(.system(size: 13, weight: .semibold)).opacity(0.7)
-            Text(game.name)
-                .font(.system(size: wide ? 30 : 38, weight: .bold)).tracking(-0.8)
-                .lineLimit(2).minimumScaleFactor(0.65)
-                .padding(.top, 6)
-            Text(game.playedText).font(.system(size: 15)).opacity(0.7).padding(.top, 7)
-            HStack(spacing: 10) {
-                PlayButton(height: wide ? 46 : 52) { model.choose(game) }
-                Button(action: all) {
-                    Text("All games").font(.system(size: 17, weight: .semibold))
-                        .frame(width: 132, height: wide ? 46 : 52)
-                        .contentShape(Capsule())
-                        .modifier(Glass(shape: Capsule()))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.top, wide ? 14 : 20)
-        }
-        .foregroundStyle(.white)
-    }
-}
-
-// MARK: - All games
-
-private struct LibraryScreen: View {
+private struct HomeScreen: View {
     @ObservedObject var model: EmulatorModel
     let featured: EmulatorModel.Game
     let wide: Bool
+    let topInset: CGFloat
+    let out: UUID?
+    @Binding var shelf: Bool
     @Binding var searching: Bool
     @Binding var showCards: Bool
     let back: () -> Void
     let chooseCover: (EmulatorModel.Game) -> Void
+    let open: (EmulatorModel.Game, CGRect) -> Void
 
     @AppStorage("librarySort") private var sort = "recent"
     @State private var query = ""
@@ -352,45 +314,51 @@ private struct LibraryScreen: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            surface.ignoresSafeArea()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if searching { Color.clear.frame(height: 72) } else { hero }
-                    HStack {
-                        Text(searching ? "Results" : "Library").font(.system(size: 21, weight: .semibold))
-                        Spacer()
-                        Menu {
-                            Picker("Sort", selection: $sort) {
-                                Text("Recent").tag("recent")
-                                Text("Name").tag("name")
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(sort == "recent" ? "Recent" : "Name")
-                                Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold))
-                            }
-                            .font(.system(size: 14.5, weight: .medium)).foregroundStyle(.secondary)
-                            .frame(minHeight: 44)
-                        }
-                    }
-                    .padding(.horizontal, 21)
-                    if games.isEmpty {
-                        Text("No game with that name.").foregroundStyle(.secondary).padding(21)
-                    }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 100, maximum: 170), spacing: 13)], spacing: 20) {
-                        ForEach(games) { game in tile(game) }
-                    }
-                    .padding(.horizontal, 21)
-                    .padding(.bottom, 116)
+        ZStack {
+            Color(red: 0.043, green: 0.035, blue: 0.027).ignoresSafeArea()
+            GeometryReader { full in
+                RoomView(model: model, games: games, featured: featured, shelf: shelf, out: out, size: full.size, topInset: topInset,
+                         open: open, chooseCover: chooseCover, remove: { removing = $0 })
+            }
+            .ignoresSafeArea()
+            // At the TV the shelf is only a glimpse behind the words; a tap on it or a swipe up goes there.
+            shade
+                .contentShape(Rectangle())
+                .onTapGesture { point in if point.y > (wide ? 300 : 440) { goToShelf() } }
+                .gesture(DragGesture(minimumDistance: 24).onEnded { if $0.translation.height < -40 { goToShelf() } })
+                .ignoresSafeArea()
+                .opacity(shelf ? 0 : 1)
+                .allowsHitTesting(!shelf)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 0) {
+                Spacer(minLength: 0)
+                HStack(spacing: 0) {
+                    info.frame(maxWidth: wide ? 330 : .infinity, alignment: .leading)
+                    if wide { Spacer(minLength: 0) }
                 }
             }
-            .ignoresSafeArea(edges: searching ? [] : .top)
-            .scrollDismissesKeyboard(.immediately)
-            header
+            .padding(.horizontal, 21)
+            .padding(.bottom, wide ? 74 : 104)
+            .opacity(shelf ? 0 : 1)
+            .offset(y: shelf ? -90 : 0)
+            .allowsHitTesting(!shelf)
+            .accessibilityHidden(shelf)
+            VStack(spacing: 0) {
+                ZStack {
+                    roomHeader.opacity(shelf ? 0 : 1).allowsHitTesting(!shelf).accessibilityHidden(shelf)
+                    shelfHeader.opacity(shelf ? 1 : 0).allowsHitTesting(shelf).accessibilityHidden(!shelf)
+                }
+                .padding(.horizontal, 21)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+                .background(LinearGradient(colors: [.black.opacity(shelf ? 0.8 : 0), .clear], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+                if searching && games.isEmpty {
+                    Text("No game with that name.").foregroundStyle(.white.opacity(0.75)).padding(.top, 60)
+                }
+                Spacer(minLength: 0)
+            }
         }
         .foregroundStyle(.white)
-        .onAppear { typing = searching }
         .confirmationDialog("Remove this game?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { game in
             Button("Remove \(game.name)", role: .destructive) { model.remove(game) }
@@ -401,9 +369,40 @@ private struct LibraryScreen: View {
         }
     }
 
-    private var header: some View {
+    private func goToShelf() { withAnimation(RoomView.pan) { shelf = true } }
+
+    @ViewBuilder private var shade: some View {
+        if wide {
+            LinearGradient(colors: [.black.opacity(0.62), .black.opacity(0.35), .clear], startPoint: .leading, endPoint: .trailing)
+        } else {
+            LinearGradient(stops: [.init(color: .black.opacity(0.4), location: 0), .init(color: .clear, location: 0.17),
+                                   .init(color: .clear, location: 0.52), .init(color: .black.opacity(0.82), location: 0.65),
+                                   .init(color: .black.opacity(0.95), location: 0.8)], startPoint: .top, endPoint: .bottom)
+        }
+    }
+
+    private var roomHeader: some View {
         HStack(spacing: 10) {
-            Button(action: back) { RoundIcon(symbol: "chevron.left") }.buttonStyle(.plain).accessibilityLabel("Back")
+            ISMark().fill(.white).frame(width: 25, height: 27).accessibilityHidden(true)
+            Spacer()
+            Button {
+                searching = true
+                goToShelf()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { typing = true }
+            } label: { RoundIcon(symbol: "magnifyingglass") }
+            .buttonStyle(.plain).accessibilityLabel("Search")
+            MoreMenu(model: model, showCards: $showCards)
+        }
+    }
+
+    private var shelfHeader: some View {
+        HStack(spacing: 10) {
+            Button {
+                typing = false
+                query = ""
+                back()
+            } label: { RoundIcon(symbol: "chevron.up") }
+            .buttonStyle(.plain).accessibilityLabel("Back to the TV")
             if searching {
                 TextField("Search games", text: $query)
                     .focused($typing)
@@ -415,89 +414,56 @@ private struct LibraryScreen: View {
             } else {
                 Text("Games").font(.system(size: 30, weight: .bold)).tracking(-0.6)
                 Spacer()
+                Menu {
+                    Picker("Sort", selection: $sort) {
+                        Text("Recent").tag("recent")
+                        Text("Name").tag("name")
+                    }
+                } label: { RoundIcon(symbol: "arrow.up.arrow.down") }
+                .accessibilityLabel("Sort")
             }
             Button {
                 searching.toggle()
                 query = ""
-                typing = searching
+                let on = searching
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { typing = on }
             } label: { RoundIcon(symbol: searching ? "xmark" : "magnifyingglass") }
             .buttonStyle(.plain).accessibilityLabel(searching ? "Stop searching" : "Search")
             if !searching { MoreMenu(model: model, showCards: $showCards) }
         }
-        .padding(.horizontal, 21)
-        .padding(.top, 8)
-        .padding(.bottom, 10)
-        .background(LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
     }
 
-    private var hero: some View {
-        ZStack(alignment: .bottomLeading) {
-            Color.black
-                .overlay {
-                    if let art = GameArt.shot(featured.id) ?? GameArt.cover(featured.id) {
-                        Image(uiImage: art).resizable().scaledToFill()
-                    } else {
-                        NameArt(title: featured.name, showTitle: false)
-                    }
+    private var info: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(model.paused == featured.id ? "Paused" : featured.lastPlayed == nil ? "Ready to play" : "Last played")
+                .font(.system(size: 13, weight: .semibold)).opacity(0.7)
+            Text(featured.name)
+                .font(.system(size: wide ? 30 : 38, weight: .bold)).tracking(-0.8)
+                .lineLimit(2).minimumScaleFactor(0.65)
+                .padding(.top, 6)
+            Text(featured.playedText).font(.system(size: 15)).opacity(0.7).padding(.top, 7)
+            HStack(spacing: 10) {
+                PlayButton(height: wide ? 46 : 52) { open(featured, .zero) }
+                Button(action: goToShelf) {
+                    Text("All games").font(.system(size: 17, weight: .semibold))
+                        .frame(width: 132, height: wide ? 46 : 52)
+                        .contentShape(Capsule())
+                        .modifier(Glass(shape: Capsule()))
                 }
-                .clipped()
-            LinearGradient(stops: [.init(color: .clear, location: 0.35), .init(color: surface.opacity(0.85), location: 0.8),
-                                   .init(color: surface, location: 1)], startPoint: .top, endPoint: .bottom)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(featured.lastPlayed == nil ? "Ready to play" : "Last played")
-                    .font(.system(size: 13, weight: .semibold)).opacity(0.75)
-                Text(featured.name).font(.system(size: wide ? 28 : 34, weight: .bold)).tracking(-0.7)
-                    .lineLimit(2).minimumScaleFactor(0.7).padding(.top, 5)
-                HStack(spacing: 16) {
-                    PlayButton(height: 48) { model.choose(featured) }.frame(width: 142)
-                    Text(featured.playedText).font(.system(size: 13, weight: .medium)).opacity(0.75).lineLimit(2)
-                }
-                .padding(.top, 14)
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 21)
-            .padding(.bottom, 14)
+            .padding(.top, wide ? 14 : 20)
         }
-        .frame(height: wide ? 300 : 450)
-        .padding(.bottom, 12)
-    }
-
-    private func tile(_ game: EmulatorModel.Game) -> some View {
-        Button { model.choose(game) } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                Color.black
-                    .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                    .overlay {
-                        if let cover = GameArt.cover(game.id) {
-                            Image(uiImage: cover).resizable().scaledToFill()
-                        } else {
-                            NameArt(title: game.name, shot: GameArt.shot(game.id))
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.7))
-                Text(game.name).font(.system(size: 13.5, weight: .semibold)).lineLimit(1).padding(.top, 6)
-                Text(game.lastPlayed.map { $0.formatted(.relative(presentation: .named)) } ?? "Not played yet")
-                    .font(.system(size: 12.5)).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button { model.choose(game) } label: { Label("Play", systemImage: "play") }
-            Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
-            if GameArt.cover(game.id) != nil {
-                Button { GameArt.removeCover(game.id); model.artChanged() } label: { Label("Remove cover", systemImage: "xmark.circle") }
-            }
-            Button(role: .destructive) { removing = game } label: { Label("Remove game", systemImage: "trash") }
-        }
+        .foregroundStyle(.white)
     }
 }
 
 /// Stands in for a cover: the last picture from the game (or a colour of its own) and the name.
-private struct NameArt: View {
+struct NameArt: View {
     let title: String
     var shot: UIImage?
     var showTitle = true
+    var fontSize: CGFloat = 17
 
     private var hue: Double {
         var sum: UInt32 = 7
@@ -515,9 +481,9 @@ private struct NameArt: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
             }
             if showTitle {
-                Text(title).font(.system(size: 17, weight: .bold)).tracking(-0.3)
+                Text(title).font(.system(size: fontSize, weight: .bold)).tracking(-0.3)
                     .lineLimit(4).minimumScaleFactor(0.7).multilineTextAlignment(.leading)
-                    .foregroundStyle(.white).padding(11)
+                    .foregroundStyle(.white).padding(fontSize * 0.65)
             }
         }
     }

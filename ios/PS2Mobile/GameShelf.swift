@@ -1,0 +1,433 @@
+import SwiftUI
+import UIKit
+
+/// The numbers that tie the shelf's pictures together. They come from the 3D scene the pictures
+/// were made from; lengths are in the pictures' own pixels unless it says otherwise.
+enum ShelfInfo {
+    /// Everything about one way of holding the phone.
+    struct Side {
+        let room: String, roomSize: CGSize
+        /// Where the cabinet's top ends in the room picture; the first shelf starts there.
+        let seam: CGFloat
+        let row: String, rowSize: CGSize
+        /// In a row picture: where boxes stand, the middle of the shelf's front edge, and a box's width.
+        let base: CGFloat, edge: CGFloat, box: CGFloat
+        let columns: Int
+        /// Part of the width that boxes may use (0...1).
+        let from: CGFloat, to: CGFloat
+        let console: String, consoleLit: String
+        /// The disc slot in the close-up of the console, as parts of its size, and which way a disc
+        /// in it goes: `out` of the slot and `up`, as parts of the picture's width.
+        let slot: CGPoint, out: CGVector, up: CGVector
+        let discRadius: CGFloat
+    }
+    static let tall = Side(room: "SceneLiving.jpg", roomSize: SceneInfo.tall, seam: 1400,
+                           row: "ShelfRow.jpg", rowSize: CGSize(width: 1179, height: 543), base: 464.9, edge: 512.8, box: 269.7,
+                           columns: 3, from: 0.015, to: 0.985, console: "SceneConsole.jpg", consoleLit: "SceneConsoleLit.jpg",
+                           slot: CGPoint(x: 0.4088, y: 0.44677), out: CGVector(dx: -0.14011, dy: 0.01344), up: CGVector(dx: 0, dy: -0.17417), discRadius: 1.16)
+    static let wide = Side(room: "SceneLivingWide.jpg", roomSize: SceneInfo.wide, seam: 630,
+                           row: "ShelfRowWide.jpg", rowSize: CGSize(width: 1704, height: 338), base: 288.8, edge: 318.5, box: 167.5,
+                           columns: 6, from: 0.135, to: 0.985, console: "SceneConsoleWide.jpg", consoleLit: "SceneConsoleWideLit.jpg",
+                           slot: CGPoint(x: 0.33181, y: 0.38454), out: CGVector(dx: -0.06625, dy: 0.0062), up: CGVector(dx: 0, dy: -0.08039), discRadius: 1.16)
+
+    /// GameBox.png, BoxTray.png and BoxInside.png all show a closed box's outline with a little room
+    /// around it. Parts of the picture (0...1): the box itself, and its paper with the art.
+    static let boxPicture = CGSize(width: 660, height: 916)
+    static let boxOutline = CGRect(x: 0.0354, y: 0.0383, width: 0.9292, height: 0.9362)
+    static let paper = CGRect(x: 0.059, y: 0.1245, width: 0.882, height: 0.8362)
+    /// A box's height for its width, and a disc's width for its box's.
+    static let boxShape: CGFloat = 1.3968
+    static let disc: CGFloat = 0.889
+}
+
+/// What's printed on a game's box and disc: its cover, or a stand-in with its name.
+struct GamePrint: View {
+    let game: EmulatorModel.Game
+    var fontSize: CGFloat = 13
+    var showTitle = true
+    var body: some View {
+        if let cover = GameArt.small(GameArt.coverName(game.id)) {
+            Color.black.overlay { Image(uiImage: cover).resizable().scaledToFill() }.clipped()
+        } else {
+            NameArt(title: game.name, shot: GameArt.small(GameArt.shotName(game.id)), showTitle: showTitle, fontSize: fontSize)
+        }
+    }
+}
+
+/// A picture made for the box, laid out so that the box itself is `width` wide.
+private struct BoxPart<Under: View>: View {
+    let name: String
+    let width: CGFloat
+    @ViewBuilder let under: Under
+    var body: some View {
+        let w = width / ShelfInfo.boxOutline.width
+        let h = w * ShelfInfo.boxPicture.height / ShelfInfo.boxPicture.width
+        let p = ShelfInfo.paper
+        ZStack(alignment: .topLeading) {
+            under
+                .frame(width: p.width * w + 1, height: p.height * h + 1)
+                .offset(x: p.minX * w - 0.5, y: p.minY * h - 0.5)
+            if let image = GameArt.bundled(name) { Image(uiImage: image).resizable().frame(width: w, height: h) }
+        }
+        .frame(width: w, height: h, alignment: .topLeading)
+        .offset(x: -ShelfInfo.boxOutline.minX * w, y: -ShelfInfo.boxOutline.minY * h)
+        .frame(width: width, height: width * ShelfInfo.boxShape, alignment: .topLeading)
+    }
+}
+
+/// A game as a closed box.
+struct GameBox: View {
+    let game: EmulatorModel.Game
+    let width: CGFloat
+    var body: some View {
+        BoxPart(name: "GameBox.png", width: width) { GamePrint(game: game, fontSize: width * 0.145) }
+    }
+}
+
+/// A game's disc.
+struct GameDisc: View {
+    let game: EmulatorModel.Game
+    let size: CGFloat
+    var body: some View {
+        ZStack {
+            GamePrint(game: game, showTitle: false)
+                .frame(width: size * 0.985, height: size * 0.985)
+                .mask { Circle().strokeBorder(Color.black, lineWidth: size * 0.39) }
+            if let image = GameArt.bundled("GameDisc.png") { Image(uiImage: image).resizable() }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+private struct PullOut: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 1.05 : 1, anchor: .bottom)
+            .brightness(configuration.isPressed ? 0.06 : 0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
+/// One box standing on the shelf. A game that was just added drops into its place.
+private struct ShelfBox: View {
+    let game: EmulatorModel.Game
+    let width: CGFloat
+    let isNew: Bool
+    let isPaused: Bool
+    let isOut: Bool
+    let open: (CGRect) -> Void
+    @State private var landed: Bool
+
+    init(game: EmulatorModel.Game, width: CGFloat, isNew: Bool, isPaused: Bool, isOut: Bool, open: @escaping (CGRect) -> Void) {
+        self.game = game; self.width = width; self.isNew = isNew; self.isPaused = isPaused; self.isOut = isOut; self.open = open
+        _landed = State(initialValue: !isNew)
+    }
+
+    var body: some View {
+        let height = width * ShelfInfo.boxShape
+        ZStack(alignment: .bottom) {
+            // The dark it leaves on the wood and on the wall behind it.
+            RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.55))
+                .frame(width: width * 1.02, height: height * 0.97).blur(radius: 7).offset(x: 3, y: 1)
+                .opacity(landed && !isOut ? 1 : 0)
+            GeometryReader { g in
+                Button { open(g.frame(in: .global)) } label: {
+                    GameBox(game: game, width: width)
+                        .overlay(alignment: .bottom) { if isPaused { pausedTag } }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PullOut())
+            }
+            .frame(width: width, height: height)
+            .opacity(landed && !isOut ? 1 : 0)
+            .offset(y: landed ? 0 : -width * 1.1)
+        }
+        .frame(width: width, height: height)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(isPaused ? "\(game.name), paused" : game.name)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { open(.zero) }
+        .onAppear {
+            guard !landed else { return }
+            // After the camera has come down to the shelf.
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.6).delay(1.55)) { landed = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.78) { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+        }
+    }
+
+    private var pausedTag: some View {
+        Text("Paused").font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Color(red: 0.48, green: 0.27, blue: 0.95), in: Capsule())
+            .padding(.bottom, 8)
+    }
+}
+
+/// The room and, under the TV, the shelf with every game. `shelf` moves the camera between them.
+struct RoomView: View {
+    @ObservedObject var model: EmulatorModel
+    let games: [EmulatorModel.Game]
+    let featured: EmulatorModel.Game
+    let shelf: Bool
+    /// The game whose box is being opened.
+    let out: UUID?
+    let size: CGSize
+    let topInset: CGFloat
+    let open: (EmulatorModel.Game, CGRect) -> Void
+    let chooseCover: (EmulatorModel.Game) -> Void
+    let remove: (EmulatorModel.Game) -> Void
+
+    static let pan = Animation.timingCurve(0.5, 0, 0.15, 1, duration: 0.95)
+
+    private var wide: Bool { size.width > size.height }
+    private var side: ShelfInfo.Side { wide ? ShelfInfo.wide : ShelfInfo.tall }
+    private var roomScale: CGFloat { max(size.width / side.roomSize.width, size.height / side.roomSize.height) }
+    private var seam: CGFloat { side.seam * roomScale }
+    private var rowScale: CGFloat { size.width / side.rowSize.width }
+    private var rowHeight: CGFloat { side.rowSize.height * rowScale }
+    /// How far the camera goes down: until a strip of the cabinet's top is left under the title.
+    private var drop: CGFloat { max(0, seam - topInset - (wide ? 84 : 92)) }
+    private var rows: Int {
+        let used = (games.count + side.columns - 1) / side.columns
+        return max(used + 1, Int((size.height / rowHeight).rounded(.up)) + 1)
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    room.id("room")
+                    ForEach(0..<rows, id: \.self) { row($0) }
+                }
+                .frame(width: size.width)
+                .offset(y: shelf ? -drop : 0)
+                .padding(.bottom, shelf ? -drop : 0)
+            }
+            .scrollDisabled(!shelf)
+            .onChange(of: shelf) { _, on in
+                if !on { withAnimation(Self.pan) { proxy.scrollTo("room", anchor: .top) } }
+            }
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private var room: some View {
+        let w = side.roomSize.width * roomScale, h = side.roomSize.height * roomScale
+        let tv = wide ? SceneInfo.tvWide : SceneInfo.tvTall
+        return ZStack(alignment: .topLeading) {
+            if let image = GameArt.bundled(side.room) { Image(uiImage: image).resizable().frame(width: w, height: h) }
+            TubePicture(shot: GameArt.shot(featured.id), maskName: wide ? "TubeWide.png" : "Tube.png")
+                .frame(width: tv.width * w, height: tv.height * h)
+                .offset(x: tv.minX * w, y: tv.minY * h)
+        }
+        .frame(width: w, height: h, alignment: .topLeading)
+        .frame(width: size.width, height: seam, alignment: .top)
+        .clipped()
+        .accessibilityHidden(true)
+    }
+
+    private func row(_ r: Int) -> some View {
+        let w = side.box * rowScale, h = w * ShelfInfo.boxShape
+        let pitch = (side.to - side.from) * size.width / CGFloat(side.columns)
+        return ZStack(alignment: .topLeading) {
+            if let image = GameArt.bundled(side.row) {
+                Image(uiImage: image).resizable().frame(width: size.width, height: rowHeight).accessibilityHidden(true)
+            }
+            ForEach(0..<side.columns, id: \.self) { c in
+                let i = r * side.columns + c
+                if i < games.count {
+                    let game = games[i]
+                    let x = side.from * size.width + pitch * (CGFloat(c) + 0.5)
+                    Text(game.name)
+                        .font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
+                        .foregroundStyle(.white.opacity(0.92))
+                        .shadow(color: .black.opacity(0.8), radius: 2, y: 1)
+                        .frame(width: pitch - 10, height: 16)
+                        .offset(x: x - pitch / 2 + 5, y: side.edge * rowScale - 8)
+                        .opacity(shelf ? 1 : 0)
+                        .accessibilityHidden(true)
+                    ShelfBox(game: game, width: w, isNew: model.arrived.contains(game.id), isPaused: model.paused == game.id,
+                             isOut: out == game.id, open: { open(game, $0) })
+                        .contextMenu {
+                            Button { open(game, .zero) } label: { Label("Play", systemImage: "play") }
+                            Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
+                            if GameArt.cover(game.id) != nil {
+                                Button { GameArt.removeCover(game.id); model.artChanged() } label: { Label("Remove cover", systemImage: "xmark.circle") }
+                            }
+                            Button(role: .destructive) { remove(game) } label: { Label("Remove game", systemImage: "trash") }
+                        }
+                        .id(game.id)
+                        .offset(x: x - w / 2, y: side.base * rowScale - h)
+                }
+            }
+        }
+        .frame(width: size.width, height: rowHeight, alignment: .topLeading)
+    }
+}
+
+/// A game being started: its box comes off the shelf and opens, the disc comes out and goes into
+/// the console. A tap skips the rest. Everything is worked out from the time since it began.
+struct DiscShow: View {
+    let game: EmulatorModel.Game
+    /// Where the box was on the screen; empty: it comes up from below.
+    let from: CGRect
+    let done: () -> Void
+
+    static let length = 3.45
+    private static let discIn = 2.62
+    @State private var start = Date()
+    @State private var finished = false
+
+    var body: some View {
+        GeometryReader { geo in
+            TimelineView(.animation) { line in
+                picture(at: line.date.timeIntervalSince(start), size: geo.size)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { finish() }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Starting \(game.name)")
+        .task {
+            let tap = UIImpactFeedbackGenerator(style: .light), click = UIImpactFeedbackGenerator(style: .rigid)
+            tap.prepare()
+            try? await Task.sleep(nanoseconds: 520_000_000)
+            if Task.isCancelled { return }
+            tap.impactOccurred()
+            click.prepare()
+            try? await Task.sleep(nanoseconds: UInt64((Self.discIn - 0.52) * 1_000_000_000))
+            if Task.isCancelled { return }
+            click.impactOccurred()
+            try? await Task.sleep(nanoseconds: UInt64((Self.length - Self.discIn) * 1_000_000_000))
+            if !Task.isCancelled { finish() }
+        }
+    }
+
+    private func finish() {
+        guard !finished else { return }
+        finished = true
+        done()
+    }
+
+    /// 0 before `a`, 1 after `b`, smoothly in between.
+    private func ease(_ t: Double, _ a: Double, _ b: Double) -> CGFloat {
+        let x = min(max((t - a) / (b - a), 0), 1)
+        return CGFloat(x * x * (3 - 2 * x))
+    }
+    private func mix(_ a: CGFloat, _ b: CGFloat, _ k: CGFloat) -> CGFloat { a + (b - a) * k }
+
+    @ViewBuilder private func picture(at t: Double, size: CGSize) -> some View {
+        let wide = size.width > size.height
+        let side = wide ? ShelfInfo.wide : ShelfInfo.tall
+        // The box: off the shelf to the middle, then open like a book.
+        let lift = ease(t, 0, 0.5), opened = ease(t, 0.48, 1.0), leave = ease(t, 1.2, 1.6)
+        let big = wide ? size.height * 0.60 / ShelfInfo.boxShape : size.width * 0.44
+        let begin = from.width > 1 ? from : CGRect(x: (size.width - big * 0.6) / 2, y: size.height + 20, width: big * 0.6, height: big * 0.6 * ShelfInfo.boxShape)
+        let boxW = mix(begin.width, big, lift)
+        let boxX = mix(begin.midX, size.width / 2 + big / 2 * opened, lift)
+        let boxY = mix(begin.midY, size.height * (wide ? 0.5 : 0.46), lift) + leave * size.height * 0.10
+        // The disc: out of the box, over to the console, into the slot.
+        let rise = ease(t, 0.98, 1.4), fly = ease(t, 1.38, 1.95), push = ease(t, 2.0, Self.discIn)
+        let scene = ease(t, 1.38, 1.8), lit = ease(t, 2.58, 2.9), end = ease(t, 2.95, 3.4)
+        let zoom = 1.07 - 0.07 * ease(t, 1.38, 2.2) + 0.10 * end
+
+        ZStack(alignment: .topLeading) {
+            Color.black.opacity(0.78 * ease(t, 0, 0.45))
+            console(side, size: size, scene: scene, lit: lit)
+                .overlay(alignment: .topLeading) {
+                    if t >= 0.98 {
+                        disc(side, size: size, boxW: boxW, boxCentre: CGPoint(x: boxX, y: boxY - leave * size.height * 0.10), rise: rise, fly: fly, push: push)
+                    }
+                }
+                .scaleEffect(fly > 0 ? 1 + (zoom - 1) * fly : 1)
+            if leave < 1 {
+                box(width: boxW, opened: opened, discInside: t < 0.98)
+                    .offset(x: boxX - boxW / 2, y: boxY - boxW * ShelfInfo.boxShape / 2)
+                    .opacity(1 - leave)
+                    .allowsHitTesting(false)
+            }
+            Color.black.opacity(end)
+        }
+        .frame(width: size.width, height: size.height)
+        .clipped()
+    }
+
+    private func box(width: CGFloat, opened: CGFloat, discInside: Bool) -> some View {
+        let height = width * ShelfInfo.boxShape
+        let angle = 176 * Double(opened)
+        return ZStack(alignment: .topLeading) {
+            if opened > 0 {
+                BoxPart(name: "BoxTray.png", width: width) { Color.clear }
+                if discInside {
+                    GameDisc(game: game, size: width * ShelfInfo.disc)
+                        .offset(x: width * (1 - ShelfInfo.disc) / 2, y: (height - width * ShelfInfo.disc) / 2)
+                }
+            }
+            Group {
+                if angle < 90 {
+                    GameBox(game: game, width: width)
+                } else {
+                    BoxPart(name: "BoxInside.png", width: width) { Color.clear }.scaleEffect(x: -1)
+                }
+            }
+            .rotation3DEffect(.degrees(-angle), axis: (x: 0, y: 1, z: 0), anchor: .leading, perspective: 0.45)
+        }
+        .frame(width: width, height: height, alignment: .topLeading)
+        .shadow(color: .black.opacity(0.5), radius: 18, y: 12)
+    }
+
+    private func console(_ side: ShelfInfo.Side, size: CGSize, scene: CGFloat, lit: CGFloat) -> some View {
+        let f = Fit(side, size)
+        return ZStack(alignment: .topLeading) {
+            if scene > 0 {
+                if let image = GameArt.bundled(side.console) { Image(uiImage: image).resizable().frame(width: f.width, height: f.height) }
+                if lit > 0, let image = GameArt.bundled(side.consoleLit) {
+                    Image(uiImage: image).resizable().frame(width: f.width, height: f.height).opacity(lit)
+                }
+            }
+        }
+        .offset(x: f.x, y: f.y)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .opacity(scene)
+    }
+
+    /// How a scene picture lies on the screen: it fills it, the same way round everywhere.
+    private struct Fit {
+        let width: CGFloat, height: CGFloat, x: CGFloat, y: CGFloat
+        init(_ side: ShelfInfo.Side, _ size: CGSize) {
+            let k = max(size.width / side.roomSize.width, size.height / side.roomSize.height)
+            width = side.roomSize.width * k; height = side.roomSize.height * k
+            x = (size.width - width) / 2; y = (size.height - height) / 2
+        }
+    }
+
+    private func disc(_ side: ShelfInfo.Side, size: CGSize, boxW: CGFloat, boxCentre: CGPoint, rise: CGFloat, fly: CGFloat, push: CGFloat) -> some View {
+        let f = Fit(side, size)
+        let slot = CGPoint(x: f.x + side.slot.x * f.width, y: f.y + side.slot.y * f.height)
+        let r = side.discRadius
+        let out = CGVector(dx: side.out.dx * f.width, dy: side.out.dy * f.width)
+        let up = CGVector(dx: side.up.dx * f.width, dy: side.up.dy * f.width)
+        // In front of the slot, seen from the side as the console is; then in, past its edge.
+        let away = mix(r * 1.12, -r * 1.05, push)
+        let there = CGPoint(x: slot.x + out.dx * away, y: slot.y + out.dy * away)
+        // In the box, then up out of it towards the player.
+        let flat = boxW * ShelfInfo.disc / 2 * (1 + 0.16 * rise)
+        let here = CGPoint(x: mix(boxCentre.x, size.width / 2, rise), y: boxCentre.y - rise * size.height * 0.05)
+        // The disc's centre and its half-axes to the right and down, on the screen.
+        let c = CGPoint(x: mix(here.x, there.x, fly), y: mix(here.y, there.y, fly) - sin(.pi * fly) * size.height * 0.04)
+        let ux = mix(flat, -out.dx * r, fly), uy = mix(0, -out.dy * r, fly)
+        let vx = mix(0, -up.dx * r, fly), vy = mix(flat, -up.dy * r, fly)
+        let d: CGFloat = 260
+        let place = CGAffineTransform(a: 2 * ux / d, b: 2 * uy / d, c: 2 * vx / d, d: 2 * vy / d,
+                                      tx: c.x - ux - vx, ty: c.y - uy - vy)
+        return GameDisc(game: game, size: d)
+            .transformEffect(place)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .shadow(color: .black.opacity(0.45), radius: 14, y: 10)
+            .mask(alignment: .topLeading) {
+                // What has gone into the slot can't be seen any more.
+                Rectangle().frame(width: push > 0 ? max(0, slot.x) : size.width, height: size.height)
+            }
+            .allowsHitTesting(false)
+    }
+}

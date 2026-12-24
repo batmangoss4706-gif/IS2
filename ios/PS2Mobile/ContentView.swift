@@ -217,7 +217,11 @@ struct ContentView: View {
                 .aspectRatio(4.0 / 3.0, contentMode: .fit)
                 .overlay(alignment: .top) { if showStats { statsBadge } }
         } else {
-            Text("No picture yet").foregroundStyle(.secondary)
+            VStack(spacing: 14) {
+                ISMark().fill(Color(red: 0.76, green: 0.61, blue: 1)).frame(width: 46, height: 50)
+                    .shadow(color: Color(red: 0.48, green: 0.21, blue: 1), radius: 12)
+                Text("Starting").font(.subheadline).foregroundStyle(.secondary)
+            }
         }
     }
 
