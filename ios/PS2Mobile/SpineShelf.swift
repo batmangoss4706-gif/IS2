@@ -379,6 +379,9 @@ struct SpineShelf: View {
                 Menu {
                     if waiting { Button { play(game, shown, yaw) } label: { Label("Start over", systemImage: "arrow.counterclockwise") } }
                     Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
+                    if CoverFinder.problem(with: CoverFinder.address) == nil {
+                        Button { model.findCovers(for: [game], replace: true, tell: false) } label: { Label("Look up cover", systemImage: "arrow.down.circle") }
+                    }
                     if GameArt.cover(game.id) != nil {
                         Button { GameArt.removeCover(game.id); model.artChanged() } label: { Label("Remove cover", systemImage: "xmark.circle") }
                     }

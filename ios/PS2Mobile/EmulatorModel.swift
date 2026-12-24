@@ -302,6 +302,7 @@ final class EmulatorModel: ObservableObject {
     private func finishAdding(_ failed: [String]) {
         library.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         saveLibrary()
+        if CoverFinder.problem(with: CoverFinder.address) == nil { findCovers(for: library.filter { arrived.contains($0.id) }, tell: false) }
         guard !failed.isEmpty else { return }
         // The file picker is still closing: iOS drops an alert that comes up under it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
@@ -357,6 +358,59 @@ final class EmulatorModel: ObservableObject {
             }
         }
     }
+
+    /// Covers being looked up: how many are done, out of how many.
+    struct CoverSearch: Equatable { var done: Int, total: Int }
+    @Published private(set) var coverSearch: CoverSearch?
+    /// How the last search from Settings went.
+    @Published private(set) var coverResult: String?
+    private var coverTask: Task<Void, Never>?
+
+    /// Looks up covers for games that have none, at the address from Settings. `tell` is for a
+    /// search the player asked for: it says how it went.
+    func findCovers(for games: [Game], replace: Bool = false, tell: Bool) {
+        let address = CoverFinder.address
+        if let problem = CoverFinder.problem(with: address) {
+            if tell { coverResult = problem }
+            return
+        }
+        let wanted = games.filter { replace || GameArt.cover($0.id) == nil }
+        guard !wanted.isEmpty else {
+            if tell { coverResult = "Every game has a cover already." }
+            return
+        }
+        let before = coverTask
+        if tell { coverResult = nil }
+        coverTask = Task { @MainActor [weak self] in
+            _ = await before?.value                                 // one search at a time
+            var found = 0, missing = 0, trouble: String?
+            for (i, game) in wanted.enumerated() {
+                guard let self, !Task.isCancelled else { break }
+                self.coverSearch = CoverSearch(done: i, total: wanted.count)
+                switch await CoverFinder.find(address, serial: game.gameID, title: game.name) {
+                case .cover(let data):
+                    // (The game may have been removed, or been given a cover by hand, meanwhile.)
+                    guard self.library.contains(where: { $0.id == game.id }), replace || GameArt.cover(game.id) == nil else { continue }
+                    GameArt.saveCover(data, for: game.id)
+                    self.artChanged()
+                    found += 1
+                case .missing: missing += 1
+                case .failed(let why): trouble = why
+                }
+                if trouble != nil { break }                         // the site or the internet is down: don't keep trying
+            }
+            guard let self else { return }
+            let stopped = Task.isCancelled
+            self.coverSearch = nil
+            CrashLogAppend("[covers] \(found) found, \(missing) not there\(trouble.map { ", stopped: " + $0 } ?? "")\n")
+            guard tell else { return }
+            var text = found == 1 ? "Found 1 cover." : "Found \(found) covers."
+            if missing > 0 { text += missing == 1 ? " 1 game wasn't there." : " \(missing) games weren't there." }
+            if stopped { text += " Stopped." } else if let trouble { text += " Stopped: \(trouble)." }
+            self.coverResult = text
+        }
+    }
+    func stopFindingCovers() { coverTask?.cancel() }
 
     /// Takes a game off the list. The disc file is left alone, unless it's a copy the app
     /// unpacked for itself from a compressed file.

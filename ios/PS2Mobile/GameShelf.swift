@@ -40,12 +40,23 @@ enum ShelfInfo {
     static let disc: CGFloat = 0.889
 }
 
+/// Goes up when a cover changes, so that every box shows the new one.
+private struct ArtVersionKey: EnvironmentKey { static let defaultValue = 0 }
+extension EnvironmentValues {
+    var artVersion: Int {
+        get { self[ArtVersionKey.self] }
+        set { self[ArtVersionKey.self] = newValue }
+    }
+}
+
 /// What's printed on a game's box and disc: its cover, or a stand-in with its name.
 struct GamePrint: View {
     let game: EmulatorModel.Game
     var fontSize: CGFloat = 13
     var showTitle = true
+    @Environment(\.artVersion) private var artVersion
     var body: some View {
+        let _ = artVersion
         if let cover = GameArt.small(GameArt.coverName(game.id)) {
             Color.black.overlay { Image(uiImage: cover).resizable().scaledToFill() }.clipped()
         } else {
@@ -261,6 +272,9 @@ struct RoomView: View {
                         .contextMenu {
                             Button { open(game, .zero) } label: { Label("Play", systemImage: "play") }
                             Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
+                            if CoverFinder.problem(with: CoverFinder.address) == nil {
+                                Button { model.findCovers(for: [game], replace: true, tell: false) } label: { Label("Look up cover", systemImage: "arrow.down.circle") }
+                            }
                             if GameArt.cover(game.id) != nil {
                                 Button { GameArt.removeCover(game.id); model.artChanged() } label: { Label("Remove cover", systemImage: "xmark.circle") }
                             }

@@ -48,6 +48,7 @@ struct MenuView: View {
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .preferredColorScheme(light ? .light : .dark)
+        .environment(\.artVersion, model.artVersion)
         .photosPicker(isPresented: $pickingCover, selection: $pickedPhoto, matching: .images)
         .onChange(of: pickedPhoto) { _, item in
             guard let item, let game = coverGame else { return }
@@ -605,6 +606,8 @@ private struct SettingsScreen: View {
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
     @AppStorage("shelfStyle") private var shelfStyle = "spines"
+    @AppStorage(CoverFinder.key) private var coverAddress = ""
+    @FocusState private var typingAddress: Bool
 
     var body: some View {
         NavigationStack {
@@ -615,6 +618,7 @@ private struct SettingsScreen: View {
                         Text("Covers to the front").tag("covers")
                     }
                 }
+                covers
                 Section("Picture") {
                     Toggle("Smooth picture", isOn: $smoothPicture)
                     Toggle("Show FPS", isOn: $showStats)
@@ -659,6 +663,34 @@ private struct SettingsScreen: View {
         .onChange(of: eeBlocks) { _, on in model.setEeBlocks(on) }
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }
+    }
+
+    private var covers: some View {
+        Section {
+            TextField("https://", text: $coverAddress)
+                .focused($typingAddress)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .accessibilityLabel("Web address for covers")
+            if let search = model.coverSearch {
+                HStack {
+                    ProgressView(value: Double(search.done), total: Double(max(1, search.total)))
+                    Text("\(search.done) of \(search.total)").font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    Button("Stop") { model.stopFindingCovers() }.buttonStyle(.borderless)
+                }
+            } else {
+                Button {
+                    typingAddress = false
+                    model.findCovers(for: model.library, tell: true)
+                } label: { Label("Get missing covers", systemImage: "arrow.down.circle") }
+                .disabled(coverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.library.isEmpty)
+            }
+            if let result = model.coverResult, model.coverSearch == nil { Text(result).font(.footnote).foregroundStyle(.secondary) }
+        } header: { Text("Box covers") } footer: {
+            Text(verbatim: "Empty: nothing is looked up. To use a cover site, paste its address with ${serial} where the game's ID goes, for example https://example.com/covers/${serial}.jpg. New games are then looked up when you add them. Covers you chose yourself are kept.")
+        }
     }
 }
 
