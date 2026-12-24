@@ -57,6 +57,46 @@ enum GameArt {
         return image
     }
 
+    /// The light a game's last picture gives off, over the part of the room that is `lit` (from the
+    /// top): next to the tube the colours that are near its edge. A few pixels, to be drawn large.
+    static func screenLight(_ id: UUID, tube: CGRect, lit: CGFloat) -> UIImage? {
+        let key = "light-\(shotName(id))-\(Int(tube.minX * 1000))" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let picture = shot(id)?.cgImage, let space = CGColorSpace(name: CGColorSpace.sRGB), lit > 0 else { return nil }
+        let flags = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let across = 7, down = 5
+        var few = [UInt8](repeating: 0, count: across * down * 4)
+        let drawn = few.withUnsafeMutableBytes { raw -> Bool in
+            guard let c = CGContext(data: raw.baseAddress, width: across, height: down, bitsPerComponent: 8, bytesPerRow: across * 4, space: space, bitmapInfo: flags) else { return false }
+            c.interpolationQuality = .medium
+            c.draw(picture, in: CGRect(x: 0, y: 0, width: across, height: down))
+            return true
+        }
+        guard drawn else { return nil }
+        let w = 40, h = 40
+        var out = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                // Where on the tube, or the nearest place on its edge.
+                let u = ((CGFloat(x) + 0.5) / CGFloat(w) - tube.minX) / tube.width, v = ((CGFloat(y) + 0.5) / CGFloat(h) * lit - tube.minY) / tube.height
+                let px = min(max(u * CGFloat(across) - 0.5, 0), CGFloat(across - 1)), py = min(max(v * CGFloat(down) - 0.5, 0), CGFloat(down - 1))
+                let ix = min(Int(px), across - 2), iy = min(Int(py), down - 2), fx = px - CGFloat(ix), fy = py - CGFloat(iy)
+                for k in 0..<3 {
+                    func at(_ dx: Int, _ dy: Int) -> CGFloat { CGFloat(few[((iy + dy) * across + ix + dx) * 4 + k]) }
+                    let top = at(0, 0) * (1 - fx) + at(1, 0) * fx, low = at(0, 1) * (1 - fx) + at(1, 1) * fx
+                    out[(y * w + x) * 4 + k] = UInt8(min(255, (top * (1 - fy) + low * fy) * 2.1))
+                }
+            }
+        }
+        let image = out.withUnsafeMutableBytes { raw -> CGImage? in
+            CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space, bitmapInfo: flags)?.makeImage()
+        }
+        guard let image else { return nil }
+        let made = UIImage(cgImage: image)
+        cache.setObject(made, forKey: key)
+        return made
+    }
+
     /// A photo made small enough for a cover.
     static func coverData(from data: Data) -> Data? {
         guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
@@ -79,14 +119,17 @@ enum GameArt {
 
     private static func save(_ data: Data, _ name: String) {
         try? data.write(to: folder.appendingPathComponent(name), options: .atomic)
+        forget(name)
+    }
+    private static func forget(_ name: String) {
         cache.removeObject(forKey: name as NSString)
         cache.removeObject(forKey: "small-" + name as NSString)
+        for tube in [SceneInfo.tvTall, SceneInfo.tvWide] { cache.removeObject(forKey: "light-\(name)-\(Int(tube.minX * 1000))" as NSString) }
     }
 
     private static func remove(_ name: String) {
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
-        cache.removeObject(forKey: name as NSString)
-        cache.removeObject(forKey: "small-" + name as NSString)
+        forget(name)
     }
 
     /// Lets go of the big menu pictures: a running game needs the memory more.

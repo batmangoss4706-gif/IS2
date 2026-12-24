@@ -271,10 +271,14 @@ private struct SceneImage: View {
     }
 }
 
-/// What's on the TV: the game's last picture in the shape of the tube.
+/// What's on the TV: the game's last picture in the shape of the tube, behind its glass.
 struct TubePicture: View {
     let shot: UIImage?
     let maskName: String
+    /// The room with the TV switched off: in place of the tube it shows what the glass reflects.
+    let room: UIImage?
+    /// Where the tube is in the room (0...1).
+    let tube: CGRect
     @Environment(\.themeVersion) private var themeVersion
 
     var body: some View {
@@ -282,7 +286,12 @@ struct TubePicture: View {
         ZStack {
             if let shot {
                 Image(uiImage: shot).resizable()
-                RadialGradient(colors: [.clear, .black.opacity(0.45)], center: .center, startRadius: 40, endRadius: 170)
+                TubeLines()
+                // The tube is thick: less light comes out towards its edge.
+                GeometryReader { g in
+                    RadialGradient(stops: [.init(color: .clear, location: 0.45), .init(color: .black.opacity(0.22), location: 0.78), .init(color: .black.opacity(0.68), location: 1)],
+                                   center: .center, startRadius: 0, endRadius: g.size.width * 0.62)
+                }
             } else {
                 Color.black
                 RadialGradient(colors: [ThemeStore.idle, .black], center: .center, startRadius: 0, endRadius: 150)
@@ -292,9 +301,32 @@ struct TubePicture: View {
                         .position(x: g.size.width / 2, y: g.size.height / 2)
                 }
             }
+            if let room {
+                GeometryReader { g in
+                    let w = g.size.width / tube.width, h = g.size.height / tube.height
+                    Image(uiImage: room).resizable().frame(width: w, height: h)
+                        .offset(x: -tube.minX * w, y: -tube.minY * h)
+                        .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
+                        .clipped()
+                }
+                .blendMode(.plusLighter)
+            }
         }
+        .compositingGroup()
         .mask {
             if let mask = GameArt.bundled(maskName) { Image(uiImage: mask).resizable() } else { Color.black }
+        }
+    }
+}
+
+/// The fine dark lines of a tube.
+private struct TubeLines: View {
+    var body: some View {
+        Canvas { context, size in
+            var lines = Path()
+            var y: CGFloat = 0
+            while y < size.height { lines.addRect(CGRect(x: 0, y: y, width: size.width, height: 0.67)); y += 2 }
+            context.fill(lines, with: .color(.black.opacity(0.16)))
         }
     }
 }

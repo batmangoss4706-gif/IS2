@@ -167,6 +167,7 @@ private struct ShelfRun: View, Animatable {
         let lightX: CGFloat = m.size.width / 2 + (at - camera) * m.pitch - m.depth * 1.7
         ZStack(alignment: .topLeading) {
             background(camera).opacity(picture ? 1 : 0)
+            if !games.isEmpty { shadows(camera) }
             // The light under the chosen box.
             Ellipse().fill(glow.opacity(games.isEmpty ? 0 : 0.75)).frame(width: m.depth * 3.4, height: m.height * 0.05)
                 .blur(radius: 9).offset(x: lightX, y: m.base - m.height * 0.02)
@@ -179,17 +180,52 @@ private struct ShelfRun: View, Animatable {
                 let top: CGFloat = m.base - m.height + near * 2 - above
                 let seen: Double = out == game.id ? 0 : Double(min(1, max(0, drop * 1.6)))
                 GameSpine(game: game, width: m.depth, height: m.height)
-                    .overlay(Color.black.opacity(0.32 * Double(1 - near)))
+                    .overlay(Color.black.opacity(0.14 * Double(1 - near)))
+                    .overlay { shade(beside: CGFloat(i) - at, near: near) }
                     .overlay(alignment: .bottom) {
                         if paused == game.id { Circle().fill(paleGlow).frame(width: 7, height: 7).shadow(color: glow, radius: 5).padding(.bottom, 9) }
                     }
                     .scaleEffect(1 + 0.055 * near, anchor: .bottom)
-                    .shadow(color: .black.opacity(0.55), radius: 5, x: 1, y: 2)
+                    .shadow(color: .black.opacity(0.65 * Double(near)), radius: 7, x: -3, y: 3)
                     .opacity(seen)
                     .offset(x: left, y: top)
             }
         }
         .frame(width: m.size.width, height: m.size.height, alignment: .topLeading)
+    }
+
+    /// The whole row's shadow: on the wall behind it, to the left (the lamp is on the right), and on
+    /// the wood in front, where the boxes keep the light of the wall away.
+    private func shadows(_ camera: CGFloat) -> some View {
+        let m = metrics
+        let first: CGFloat = m.x(0, at: at, count: games.count) - m.depth / 2
+        let last: CGFloat = m.x(games.count - 1, at: at, count: games.count) + m.depth / 2
+        let left = max(first, -60), right = min(last, m.size.width + 60), wide = max(1, right - left)
+        let front = max(6, m.edge - m.base)
+        return ZStack(alignment: .topLeading) {
+            Rectangle().fill(Color.black.opacity(0.72))
+                .frame(width: wide, height: m.height * 0.96).blur(radius: 13)
+                .offset(x: left - m.height * 0.09, y: m.base - m.height * 0.95)
+            LinearGradient(colors: [.black.opacity(0.78), .black.opacity(0.28), .clear], startPoint: .top, endPoint: .bottom)
+                .frame(width: wide + m.depth * 0.6, height: front * 0.82).blur(radius: 3)
+                .offset(x: left - m.depth * 0.5, y: m.base - 3)
+        }
+        .opacity(Double(landed) * 0.8 + 0.2)
+        .allowsHitTesting(false)
+    }
+
+    /// Light on one spine: little at the top under the board and down at the wood, rounded at its
+    /// edges, and in the shadow of the chosen box if it stands next to that.
+    private func shade(beside d: CGFloat, near: CGFloat) -> some View {
+        let next = Double(max(0, 1 - abs(abs(d) - 1)) * (d < 0 ? 1 : 0.55))
+        return ZStack {
+            LinearGradient(stops: [.init(color: .black.opacity(0.26 - 0.18 * Double(near)), location: 0), .init(color: .clear, location: 0.20),
+                                   .init(color: .clear, location: 0.78), .init(color: .black.opacity(0.36), location: 1)], startPoint: .top, endPoint: .bottom)
+            LinearGradient(stops: [.init(color: .black.opacity(0.34), location: 0), .init(color: .clear, location: 0.28),
+                                   .init(color: .white.opacity(0.11), location: 0.72), .init(color: .black.opacity(0.16), location: 1)], startPoint: .leading, endPoint: .trailing)
+            LinearGradient(colors: [.black.opacity(0.62 * next), .clear], startPoint: d < 0 ? .trailing : .leading, endPoint: d < 0 ? .leading : .trailing)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 2))
     }
 
     private var visible: Range<Int> {

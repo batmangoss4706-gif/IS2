@@ -139,13 +139,24 @@ private struct ShelfBox: View {
     var body: some View {
         let height = width * ShelfInfo.boxShape
         ZStack(alignment: .bottom) {
-            // The dark it leaves on the wood and on the wall behind it.
-            RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.55))
-                .frame(width: width * 1.02, height: height * 0.97).blur(radius: 7).offset(x: 3, y: 1)
-                .opacity(landed && !isOut ? 1 : 0)
+            // Its shadow: long and soft on the wall (the lamp is on the right), short and dark where it stands.
+            Group {
+                RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.62))
+                    .frame(width: width * 0.98, height: height * 0.95).blur(radius: 9).offset(x: -width * 0.10, y: 2)
+                Ellipse().fill(Color.black.opacity(0.75))
+                    .frame(width: width * 1.10, height: width * 0.085).blur(radius: 3).offset(x: -width * 0.02, y: width * 0.035)
+            }
+            .opacity(isOut ? 0 : landed ? 1 : 0.15)
             GeometryReader { g in
                 Button { open(g.frame(in: .global)) } label: {
                     GameBox(game: game, width: width)
+                        .overlay {
+                            // The board above keeps the lamp off the top, the wood is dark below.
+                            LinearGradient(stops: [.init(color: .black.opacity(0.34), location: 0), .init(color: .clear, location: 0.22),
+                                                   .init(color: .clear, location: 0.80), .init(color: .black.opacity(0.26), location: 1)],
+                                           startPoint: .top, endPoint: .bottom)
+                                .clipShape(RoundedRectangle(cornerRadius: width * 0.02))
+                        }
                         .overlay(alignment: .bottom) { if isPaused { pausedTag } }
                         .contentShape(Rectangle())
                 }
@@ -241,7 +252,25 @@ struct RoomView: View {
         let tv = wide ? SceneInfo.tvWide : SceneInfo.tvTall
         return ZStack(alignment: .topLeading) {
             if let image = GameArt.bundled(side.room) { Image(uiImage: image).resizable().frame(width: w, height: h) }
-            TubePicture(shot: GameArt.shot(featured.id), maskName: wide ? "TubeWide.png" : "Tube.png")
+            // What the TV throws on its frame, the table and the console, in the picture's own colours.
+            if let light = GameArt.bundled(wide ? "TubeLightWide.jpg" : "TubeLight.jpg") {
+                let reach = w * light.size.height / light.size.width
+                ZStack {
+                    Image(uiImage: light).resizable()
+                    Group {
+                        if let colours = GameArt.screenLight(featured.id, tube: tv, lit: reach / h) {
+                            Image(uiImage: colours).resizable().interpolation(.high)
+                        } else {
+                            ThemeStore.idle.brightness(0.12)
+                        }
+                    }
+                    .blendMode(.multiply)
+                }
+                .compositingGroup()
+                .frame(width: w, height: reach)
+                .blendMode(.plusLighter)
+            }
+            TubePicture(shot: GameArt.shot(featured.id), maskName: wide ? "TubeWide.png" : "Tube.png", room: GameArt.bundled(side.room), tube: tv)
                 .frame(width: tv.width * w, height: tv.height * h)
                 .offset(x: tv.minX * w, y: tv.minY * h)
         }
@@ -378,7 +407,7 @@ struct DiscShow: View {
                         BoxInSpace(game: game, width: boxW, yaw: yaw * (1 - lift), x: boxW / 2, y: boxW * ShelfInfo.boxShape / 2)
                             .frame(width: boxW, height: boxW * ShelfInfo.boxShape, alignment: .topLeading)
                     } else {
-                        box(width: boxW, opened: opened, discInside: t < 0.98)
+                        box(width: boxW, opened: opened, discInside: t < 0.98, lift: lift)
                     }
                 }
                     .offset(x: boxX - boxW / 2, y: boxY - boxW * ShelfInfo.boxShape / 2)
@@ -391,7 +420,7 @@ struct DiscShow: View {
         .clipped()
     }
 
-    private func box(width: CGFloat, opened: CGFloat, discInside: Bool) -> some View {
+    private func box(width: CGFloat, opened: CGFloat, discInside: Bool, lift: CGFloat) -> some View {
         let height = width * ShelfInfo.boxShape
         let angle = 176 * Double(opened)
         return ZStack(alignment: .topLeading) {
@@ -412,7 +441,8 @@ struct DiscShow: View {
             .rotation3DEffect(.degrees(-angle), axis: (x: 0, y: 1, z: 0), anchor: .leading, perspective: 0.45)
         }
         .frame(width: width, height: height, alignment: .topLeading)
-        .shadow(color: .black.opacity(0.5), radius: 18, y: 12)
+        // Close to the shelf the shadow is small and dark; it spreads as the box comes forward.
+        .shadow(color: .black.opacity(0.75 - 0.3 * Double(lift)), radius: 4 + 18 * lift, x: -2 - 7 * lift, y: 3 + 13 * lift)
     }
 
     private func console(_ side: ShelfInfo.Side, size: CGSize, scene: CGFloat, lit: CGFloat) -> some View {
@@ -459,10 +489,18 @@ struct DiscShow: View {
         let d: CGFloat = 260
         let place = CGAffineTransform(a: 2 * ux / d, b: 2 * uy / d, c: 2 * vx / d, d: 2 * vy / d,
                                       tx: c.x - ux - vx, ty: c.y - uy - vy)
-        return GameDisc(game: game, size: d)
-            .transformEffect(place)
+        // On the wood under the disc: faint at first, clear when it is over the table, gone with it.
+        let ground = CGPoint(x: c.x - r * 0.16, y: f.y + (size.width > size.height ? 0.958 : 0.742) * f.height)
+        return ZStack(alignment: .topLeading) {
+            Ellipse().fill(Color.black.opacity(0.7 * Double(fly * fly * (1 - push))))
+                .frame(width: r * 1.5, height: r * 0.17).blur(radius: 6)
+                .offset(x: ground.x - r * 0.75, y: ground.y - r * 0.085)
+            GameDisc(game: game, size: d)
+                .transformEffect(place)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .shadow(color: .black.opacity(0.5), radius: mix(20, 5, fly), x: mix(-6, -3, fly), y: mix(18, 4, fly))
+        }
             .frame(width: size.width, height: size.height, alignment: .topLeading)
-            .shadow(color: .black.opacity(0.45), radius: 14, y: 10)
             .mask(alignment: .topLeading) {
                 // What has gone into the slot can't be seen any more.
                 Rectangle().frame(width: push > 0 ? max(0, slot.x) : size.width, height: size.height)
