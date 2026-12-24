@@ -191,12 +191,12 @@ final class TouchPadView: UIView {
             func y(_ v: CGFloat) -> CGFloat { low + v * k }
             xl = 94 * k
             crossY = y(548); stickY = y(706)
-            place(Self.home, w / 2, y(627), k)
+            place(Self.home, w / 2, y(796), 46 / 52 * k)
             dpadScale = k; stickScale = k; faceScale = k; spread = 44 * k
             place(.l2, 56 * k, y(438), k); place(.l1, 138 * k, y(438), k)
             place(.r1, w - 138 * k, y(438), k); place(.r2, w - 56 * k, y(438), k)
-            place(.l3, w / 2 - 110 * k, y(800), k); place(.select, w / 2 - 43 * k, y(800), k)
-            place(.start, w / 2 + 43 * k, y(800), k); place(.r3, w / 2 + 110 * k, y(800), k)
+            place(.l3, w / 2 - 128 * k, y(796), k); place(.select, w / 2 - 65 * k, y(796), k)
+            place(.start, w / 2 + 65 * k, y(796), k); place(.r3, w / 2 + 128 * k, y(796), k)
         }
         let xr = w - xl
         dpadCentre = CGPoint(x: xl, y: crossY)
