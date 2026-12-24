@@ -26,6 +26,7 @@ struct ContentView: View {
                 MenuView(model: model, showImporter: $showImporter, showCards: $showCards)
             }
         }
+        .overlay { if let job = model.unpacking { unpackingView(job) } }
         .sheet(isPresented: $showCards) { MemoryCardsView(model: model).preferredColorScheme(.dark) }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.wentToBackground() }
@@ -47,6 +48,32 @@ struct ContentView: View {
             Text(model.alertMessage ?? "")
         }
         .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
+    }
+
+    /// Shown over the menu while a compressed game is unpacked.
+    private func unpackingView(_ job: EmulatorModel.Unpacking) -> some View {
+        ZStack {
+            Color.black.opacity(0.6).ignoresSafeArea()
+            VStack(spacing: 14) {
+                Text("Unpacking").font(.headline)
+                Text(job.name).font(.subheadline).lineLimit(2).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                if job.total > 0 {
+                    ProgressView(value: min(1, Double(job.done) / Double(job.total)))
+                    Text("\(Double(job.done) / 1_000_000_000, specifier: "%.1f") of \(Double(job.total) / 1_000_000_000, specifier: "%.1f") GB")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                } else {
+                    ProgressView()
+                    Text("\(Double(job.done) / 1_000_000_000, specifier: "%.1f") GB").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Text("Keep the app open. This is only done once.").font(.caption).foregroundStyle(.secondary)
+                Button("Stop", role: .cancel) { model.stopUnpacking() }.buttonStyle(.bordered)
+            }
+            .padding(24)
+            .frame(maxWidth: 340)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+            .padding(24)
+        }
+        .environment(\.colorScheme, .dark)
     }
 
     /// The picture always gets the whole screen. The bar, the log and the touch controls lie on

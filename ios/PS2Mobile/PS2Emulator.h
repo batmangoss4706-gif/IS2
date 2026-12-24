@@ -66,6 +66,15 @@ NS_ASSUME_NONNULL_BEGIN
 /// and the disc's volume name. Returns nil (with the reason) if it isn't a PS2/PS1 disc.
 + (nullable NSDictionary<NSString *, NSString *> *)inspectDiscAtPath:(NSString *)path error:(NSError **)error;
 
+/// Whether the file has to be unpacked before it can be played (ZIP, 7-Zip, GZIP).
++ (BOOL)needsUnpackingAtPath:(NSString *)path;
+/// Unpacks the game in it into a folder and returns the new file's path. Takes a while: not for the
+/// main thread. `progress` gets the bytes done and in total (0: not known); returning NO stops it.
++ (nullable NSString *)unpackGameAtPath:(NSString *)path
+                               toFolder:(NSString *)folder
+                               progress:(NS_NOESCAPE BOOL (^)(uint64_t done, uint64_t total))progress
+                                  error:(NSError **)error;
+
 /// Game ID from the disc's SYSTEM.CNF (e.g. "SLUS-20312"), or nil for a plain ELF.
 @property (nonatomic, readonly, copy, nullable) NSString *gameID;
 - (BOOL)loadBIOSData:(NSData *)data;

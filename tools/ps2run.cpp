@@ -331,7 +331,7 @@ int main(int argc, char** argv) {
     std::string err, path = argv[1];
     std::string ext = path.size() > 4 ? path.substr(path.size() - 4) : "";
     for (char& c : ext) c = (char)std::tolower((unsigned char)c);
-    if (ext == ".iso" || ext == ".bin" || ext == ".img") {
+    if (ext == ".iso" || ext == ".bin" || ext == ".img" || ext == ".chd" || ext == ".cso" || ext == ".zso" || ext == ".zip") {
         if (!sys.bootDisc(path, &err)) { std::printf("disc boot failed: %s\n", err.c_str()); return 1; }
         if (!dumpSectors.empty() && sys.disc()) {
             char* e = nullptr;

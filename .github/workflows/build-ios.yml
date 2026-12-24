@@ -26,6 +26,9 @@ jobs:
           ./build/memcard_unit
           ./build/ee_block_unit
           ./build/iop_libs_unit tests/iop/libs.irx
+          python3 tests/make_test_iso.py plain.iso tests/bin/disctest.elf
+          zip -q packed.zip plain.iso && zip -q -0 stored.zip plain.iso && gzip -k plain.iso
+          ./build/packed_unit plain.iso packed.zip stored.zip plain.iso.gz
           ./build/ipu_unit tests/data/ipu_a.m2v tests/data/ipu_a.rgb 96 64
           ./build/ipu_unit tests/data/ipu_b.m2v tests/data/ipu_b.rgb 96 64
           ./build/ps2run tests/bin/cputest.elf | grep -v '^Loaded\|^Program\|^instructions' > got.txt
@@ -43,6 +46,8 @@ jobs:
           ./build/ps2run exec.iso --frames 200 | grep -F 'exec ok'
           ./build/ps2run tests/bin/kerneltest.elf --frames 100 | grep -v '^Loaded\|^Program\|^instructions\|^\[kernel\]\|^\[sif\]\|^\[iop\]\|^\[cd\]' > got_kernel.txt
           diff got_kernel.txt tests/bin/kerneltest_expected.txt
+          ./build/ps2run tests/bin/hwtest.elf --frames 60 | grep -v '^Loaded\|^Program\|^instructions\|^\[' > got_hw.txt
+          diff got_hw.txt tests/bin/hwtest_expected.txt
           ./build/ps2run tests/bin/threadtest.elf --frames 50 | grep -v '^Loaded\|^Program\|^instructions\|^\[' > got_threads.txt
           diff got_threads.txt tests/bin/threadtest_expected.txt
           ./build/ps2run tests/bin/gstest.elf --frames 5 --ppm gs.ppm

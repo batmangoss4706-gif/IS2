@@ -108,9 +108,9 @@ bool System::bootDisc(const std::string& path, std::string* error) {
         iopk_->discType = disc_->isDvd() ? 0x14 : 0x12;
     }
     char buf[200];
-    std::snprintf(buf, sizeof buf, "Disc: %s (%s), %s, %u sectors%s\n", info.gameId.c_str(),
+    std::snprintf(buf, sizeof buf, "Disc: %s (%s), %s, %u sectors%s%s%s\n", info.gameId.c_str(),
                   iso_->volumeId().c_str(), disc_->isDvd() ? "DVD" : "CD", disc_->sectorCount(),
-                  disc_->isRaw() ? ", raw BIN" : "");
+                  disc_->isRaw() ? ", raw BIN" : "", *disc_->packedFormat() ? ", inside " : "", disc_->packedFormat());
     emit(buf);
     emit("Booting " + info.bootPath + (info.videoMode.empty() ? "" : " (" + info.videoMode + ")") + "\n");
     return true;

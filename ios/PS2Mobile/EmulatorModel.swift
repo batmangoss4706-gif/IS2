@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import GameController
+import UIKit
 
 final class EmulatorModel: ObservableObject {
     /// The game has drawn something since it was started.
@@ -148,6 +149,8 @@ final class EmulatorModel: ObservableObject {
         var added = Date()
         var lastPlayed: Date?
         var secondsPlayed: Double?
+        /// The app made this file itself, from a compressed one.
+        var unpacked: Bool?
 
         /// The file's name without the usual tags: "Game (USA) [v1]" -> "Game".
         var name: String {
@@ -223,9 +226,29 @@ final class EmulatorModel: ObservableObject {
         if let data = try? JSONEncoder().encode(library) { try? data.write(to: libraryFile, options: .atomic) }
     }
 
+    /// A compressed game being unpacked: what the menu shows meanwhile.
+    struct Unpacking: Equatable {
+        var name: String
+        var done: Int64 = 0
+        var total: Int64 = 0
+    }
+    @Published var unpacking: Unpacking?
+    private final class Stopper { var stopped = false }
+    private var stopper: Stopper?
+    func stopUnpacking() { stopper?.stopped = true }
+
+    /// Games the app unpacked itself; in the Files app under On My iPhone › PS2 Mobile › Games.
+    private var gamesFolder: URL {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Games")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     /// Adds discs to the menu without starting them. ELF files are run straight away.
+    /// ISO, BIN, CHD, CSO and ZSO files are played from where they are; ZIP, 7-Zip and GZIP
+    /// files are unpacked first.
     func importFiles(_ urls: [URL]) {
-        var added: [String] = [], failed: [String] = []
+        var failed: [String] = [], packed: [URL] = []
         for url in urls {
             // PS2 programs (homebrew) start right away; anything else is judged by what's in it.
             if url.pathExtension.lowercased() == "elf" {
@@ -233,35 +256,113 @@ final class EmulatorModel: ObservableObject {
                 continue
             }
             let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let info = try PS2Emulator.inspectDisc(atPath: url.path(percentEncoded: false))
-                let bookmark = try url.bookmarkData()
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-                let gameID = info["gameID"] ?? ""
-                var game = Game(title: url.deletingPathExtension().lastPathComponent, gameID: gameID,
-                                platform: info["platform"] ?? "PS2", fileName: url.lastPathComponent, size: size, bookmark: bookmark)
-                // The same disc imported again replaces its old entry.
-                if let old = library.first(where: { $0.fileName == game.fileName && $0.gameID == game.gameID }) {
-                    game.id = old.id; game.added = old.added; game.lastPlayed = old.lastPlayed; game.secondsPlayed = old.secondsPlayed
-                    library.removeAll { $0.id == old.id }
-                }
-                library.append(game)
-                added.append(game.title)
-                CrashLogAppend("[library] imported \(game.fileName) (\(gameID))\n")
-            } catch {
-                failed.append("\(url.lastPathComponent): \(error.localizedDescription)")
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
-                CrashLogAppend("[library] couldn't add \(url.lastPathComponent) (\(size) bytes): \(error.localizedDescription)\n")
+            if PS2Emulator.needsUnpacking(atPath: url.path(percentEncoded: false)) {
+                packed.append(url)                      // (still accessible: unpack() ends that)
+                continue
             }
+            if let why = addDisc(url, unpacked: false) { failed.append(why) }
+            if scoped { url.stopAccessingSecurityScopedResource() }
         }
-        library.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-        saveLibrary()
-        if !failed.isEmpty { alertMessage = "Couldn't add:\n" + failed.joined(separator: "\n") }
+        finishAdding(failed)
+        if !packed.isEmpty { unpack(packed) }
     }
 
-    /// Takes a game off the list. The disc file itself is left alone.
+    /// Puts one disc on the list; returns what's wrong if it can't.
+    private func addDisc(_ url: URL, unpacked: Bool) -> String? {
+        do {
+            let info = try PS2Emulator.inspectDisc(atPath: url.path(percentEncoded: false))
+            if info["platform"] == "PS1" {
+                CrashLogAppend("[library] \(url.lastPathComponent) is a PS1 disc\n")
+                return "\(url.lastPathComponent): this is a PlayStation 1 game. The app plays PlayStation 2 games."
+            }
+            let bookmark = try url.bookmarkData()
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            let gameID = info["gameID"] ?? ""
+            var game = Game(title: url.deletingPathExtension().lastPathComponent, gameID: gameID,
+                            platform: info["platform"] ?? "PS2", fileName: url.lastPathComponent, size: size, bookmark: bookmark)
+            game.unpacked = unpacked ? true : nil
+            // The same disc imported again replaces its old entry.
+            if let old = library.first(where: { $0.fileName == game.fileName && $0.gameID == game.gameID }) {
+                game.id = old.id; game.added = old.added; game.lastPlayed = old.lastPlayed; game.secondsPlayed = old.secondsPlayed
+                library.removeAll { $0.id == old.id }
+            }
+            library.append(game)
+            CrashLogAppend("[library] imported \(game.fileName) (\(gameID))\n")
+            return nil
+        } catch {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
+            CrashLogAppend("[library] couldn't add \(url.lastPathComponent) (\(size) bytes): \(error.localizedDescription)\n")
+            return "\(url.lastPathComponent): \(error.localizedDescription)"
+        }
+    }
+
+    private func finishAdding(_ failed: [String]) {
+        library.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        saveLibrary()
+        guard !failed.isEmpty else { return }
+        // The file picker is still closing: iOS drops an alert that comes up under it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            self.alertMessage = "Couldn't add:\n" + failed.joined(separator: "\n")
+        }
+    }
+
+    /// Unpacks compressed games one after the other, away from the main thread.
+    private func unpack(_ urls: [URL]) {
+        guard unpacking == nil else {
+            for url in urls { url.stopAccessingSecurityScopedResource() }
+            finishAdding(["Another game is still being unpacked. Add these again when it's done."])
+            return
+        }
+        let folder = gamesFolder.path(percentEncoded: false)
+        let stop = Stopper()
+        stopper = stop
+        unpacking = Unpacking(name: urls[0].lastPathComponent)
+        UIApplication.shared.isIdleTimerDisabled = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failed: [String] = []
+            for url in urls {
+                let name = url.lastPathComponent
+                var made: String?
+                if !stop.stopped {
+                    DispatchQueue.main.async { self.unpacking = Unpacking(name: name) }
+                    do {
+                        made = try PS2Emulator.unpackGame(atPath: url.path(percentEncoded: false), toFolder: folder) { done, total in
+                            DispatchQueue.main.async { self.unpacking = Unpacking(name: name, done: Int64(done), total: Int64(total)) }
+                            return !stop.stopped
+                        }
+                    } catch {
+                        CrashLogAppend("[library] couldn't unpack \(name): \(error.localizedDescription)\n")
+                        if !stop.stopped { failed.append("\(name): \(error.localizedDescription)") }
+                    }
+                }
+                url.stopAccessingSecurityScopedResource()
+                if let made {
+                    let file = URL(fileURLWithPath: made)
+                    DispatchQueue.main.sync {
+                        if let why = self.addDisc(file, unpacked: true) {
+                            failed.append(why)
+                            try? FileManager.default.removeItem(at: file)       // not a game: don't leave it lying around
+                        }
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                self.unpacking = nil
+                self.stopper = nil
+                UIApplication.shared.isIdleTimerDisabled = false
+                self.finishAdding(failed)
+            }
+        }
+    }
+
+    /// Takes a game off the list. The disc file is left alone, unless it's a copy the app
+    /// unpacked for itself from a compressed file.
     func remove(_ game: Game) {
+        if game.unpacked == true {
+            var stale = false
+            if let url = try? URL(resolvingBookmarkData: game.bookmark, bookmarkDataIsStale: &stale),
+               url.deletingLastPathComponent().lastPathComponent == "Games" { try? FileManager.default.removeItem(at: url) }
+        }
         library.removeAll { $0.id == game.id }
         GameArt.removeAll(game.id)
         saveLibrary()

@@ -12,7 +12,8 @@ so it needs no StikDebug, no debugger tricks, and works on iOS 26.
 - **Memory map:** 32 MB RAM with its mirrors, 16 KB scratchpad, optional BIOS ROM.
 - **ELF loading:** loads homebrew and also the main executable of a game disc
   (`SLUS_xxx.xx` / `SCUS_xxx.xx`).
-- **Game discs:** opens your own `.iso` or raw `.bin` disc images (DVDs over 4 GB too),
+- **Game discs:** opens your own `.iso`, raw `.bin`, `.chd`, `.cso` and `.zso` disc images (DVDs over 4 GB too)
+  and unpacks games in `.zip`, `.7z` and `.gz` files,
   reads the ISO9660 file system, finds the boot file in `SYSTEM.CNF`, and loads the
   game's main program from the disc. The image is read on demand, never loaded whole.
 - **The full set of R5900 128-bit multimedia (MMI) instructions.**

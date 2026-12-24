@@ -1,6 +1,7 @@
 #import "PS2Emulator.h"
 #import "CrashLog.h"
 #include "ps2core/disc.h"
+#include "ps2core/packed.h"
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #import <AVFoundation/AVFoundation.h>
@@ -178,6 +179,24 @@ using ps2::AudioRing;
         @"volume": [NSString stringWithUTF8String:iso.volumeId().c_str()] ?: @"",
         @"platform": info.isPs2 ? @"PS2" : @"PS1",
     };
+}
+
++ (BOOL)needsUnpackingAtPath:(NSString *)path {
+    return ps2::needsUnpacking(path.fileSystemRepresentation);
+}
+
++ (NSString *)unpackGameAtPath:(NSString *)path
+                      toFolder:(NSString *)folder
+                      progress:(NS_NOESCAPE BOOL (^)(uint64_t done, uint64_t total))progress
+                         error:(NSError **)error {
+    std::string why;
+    const std::string made = ps2::unpackGame(path.fileSystemRepresentation, folder.fileSystemRepresentation,
+                                             [&](uint64_t done, uint64_t total) { return progress(done, total) == YES; }, &why);
+    if (made.empty()) {
+        if (error) *error = [NSError errorWithDomain:@"PS2Mobile" code:3 userInfo:@{NSLocalizedDescriptionKey: ToNSString(why)}];
+        return nil;
+    }
+    return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:made.c_str() length:made.size()];
 }
 
 - (BOOL)bootDiscAtPath:(NSString *)path error:(NSError **)error {

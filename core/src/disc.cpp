@@ -1,4 +1,5 @@
 #include "ps2core/disc.h"
+#include "ps2core/packed.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -77,9 +78,13 @@ bool parseRecord(const uint8_t* r, DiscFile* out) {
 
 // ---------------------------------------------------------------- Disc
 
+Disc::Disc() = default;
 Disc::~Disc() { close(); }
 
+const char* Disc::packedFormat() const { return source_ ? source_->format() : ""; }
+
 void Disc::close() {
+    source_.reset();
     for (std::FILE* f : parts_) if (f != file_) std::fclose(f);
     parts_.clear(); extents_.clear();
     if (recordTo_) std::fclose(recordTo_);
@@ -146,12 +151,12 @@ bool Disc::openPartial(const std::string& path, std::string* error) {
 // What a file that isn't a disc image is, if it's one of the usual suspects: the text for the player.
 static const char* otherKind(const uint8_t* h, size_t n, const std::string& path) {
     auto is = [&](const char* magic, size_t len) { return n >= len && std::memcmp(h, magic, len) == 0; };
-    if (is("MComprHD", 8)) return "this is a compressed CHD file, which the app can't read. Convert it to ISO first (chdman extractdvd or extractcd)";
-    if (is("CISO", 4) || is("ZISO", 4)) return "this is a compressed CSO/ZSO file, which the app can't read. Convert it to ISO first";
-    if (is("PK\x03\x04", 4) || is("PK\x05\x06", 4)) return "this is a ZIP file. Unpack it first (tap it in the Files app), then add the ISO inside";
-    if (is("7z\xBC\xAF", 4)) return "this is a 7-Zip file. Unpack it first, then add the ISO inside";
-    if (is("Rar!", 4)) return "this is a RAR file. Unpack it first, then add the ISO inside";
-    if (is("\x1F\x8B", 2)) return "this is a GZIP file. Unpack it first, then add the ISO inside";
+    if (is("MComprHD", 8)) return "this CHD file can't be read";
+    if (is("CISO", 4) || is("ZISO", 4)) return "this CSO/ZSO file can't be read";
+    if (is("PK\x03\x04", 4) || is("PK\x05\x06", 4)) return "this is a ZIP file: add it from the menu, which unpacks it";
+    if (is("7z\xBC\xAF", 4)) return "this is a 7-Zip file: add it from the menu, which unpacks it";
+    if (is("Rar!", 4)) return "this is a RAR file, which the app can't unpack. Unpack it with another app or a computer first, then add the ISO inside";
+    if (is("\x1F\x8B", 2)) return "this is a GZIP file: add it from the menu, which unpacks it";
     std::string end = path.size() > 4 ? upper(path.substr(path.size() - 4)) : "";
     if (is("FILE \"", 6) || end == ".CUE") return "this is only the list of tracks (CUE). Add the BIN file next to it instead";
     if (end == ".MDS" || end == ".CCD" || end == ".SUB") return "this is only the disc's description. Add the big file next to it (MDF, IMG or BIN) instead";
@@ -164,21 +169,29 @@ bool Disc::open(const std::string& path, std::string* error) {
     file_ = openUtf8(path);
     if (!file_) return bad("couldn't open the file");
     if (seek64(file_, 0, SEEK_END) != 0) return bad("couldn't read the file size");
-    const uint64_t size = static_cast<uint64_t>(tell64(file_));
+    uint64_t size = static_cast<uint64_t>(tell64(file_));
     seek64(file_, 0, SEEK_SET);
 
     uint8_t head[16] = {};
     if (std::fread(head, 1, sizeof head, file_) != sizeof head) return bad("file is too small to be a disc image");
     if (!std::memcmp(head, kPartialMagic, 8)) return openPartial(path, error);
+    std::string packedError;
+    source_ = openPackedImage([this](uint64_t off, uint8_t* to, size_t n) { return readFile(off, to, n); }, size, &packedError);
+    if (!packedError.empty()) return bad(packedError);
+    if (source_) {
+        size = source_->size();
+        if (!readAt(0, head, sizeof head)) return bad(std::string("this ") + source_->format() + " file is damaged");
+    }
     // Go by what's inside, not by the file's name: the volume descriptor ("CD001") is in sector 16.
     // Raw CD images keep more than the 2048 bytes of data per sector.
     static const struct { uint32_t sector, data; } layouts[] = {
         {2048, 0}, {2352, 24}, {2352, 16}, {2448, 24}, {2448, 16}, {2336, 8}, {2336, 0}, {2340, 12}, {2340, 4}, {2056, 8},
+        {2448, 0},                                  // a CD-style CHD of a plain ISO
     };
     bool known = false;
     for (const auto& l : layouts) {
         uint8_t id[6] = {};
-        if (seek64(file_, static_cast<FileOffset>(16ull * l.sector + l.data), SEEK_SET) != 0 || std::fread(id, 1, 6, file_) != 6) continue;
+        if (17ull * l.sector > size || !readAt(16ull * l.sector + l.data, id, 6)) continue;
         if (std::memcmp(id + 1, "CD001", 5) != 0) continue;
         rawSectorSize_ = l.sector; dataOffset_ = l.data;
         known = true;
@@ -205,6 +218,10 @@ bool Disc::open(const std::string& path, std::string* error) {
 // still fetching, an interrupted call) get several more tries before giving up;
 // a failure is counted so it shows in the logs instead of handing the game junk.
 bool Disc::readAt(uint64_t off, uint8_t* out, size_t len) {
+    return source_ ? source_->read(off, out, len) : readFile(off, out, len);
+}
+
+bool Disc::readFile(uint64_t off, uint8_t* out, size_t len) {
     size_t done = 0;
     for (int attempt = 0; attempt < 8 && done < len; ++attempt) {
         if (attempt) {

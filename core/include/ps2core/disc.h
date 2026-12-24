@@ -4,22 +4,26 @@
 // never has to fit in the iPhone's memory.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 namespace ps2 {
 
+class ImageSource;
+
 class Disc {
 public:
     static constexpr uint32_t kSectorSize = 2048;   // user data per sector
 
-    Disc() = default;
+    Disc();
     ~Disc();
     Disc(const Disc&) = delete;
     Disc& operator=(const Disc&) = delete;
 
-    // Opens a .iso (2048-byte sectors) or a raw .bin (2352-byte sectors).
+    // Opens a .iso (2048-byte sectors), a raw .bin (2352-byte sectors), or one of these inside a
+    // CSO, ZSO or CHD file or an uncompressed ZIP (see packed.h).
     bool open(const std::string& path, std::string* error);
     void close();
     bool isOpen() const { return file_ != nullptr; }
@@ -31,11 +35,15 @@ public:
     ReadStats readStats;
 
     uint32_t sectorCount() const { return sectors_; }
+    // "CHD", "CSO"... for a compressed image, "" for a plain one.
+    const char* packedFormat() const;
     bool isRaw() const { return rawSectorSize_ != kSectorSize; }
     bool isDvd() const { return static_cast<uint64_t>(sectors_) * kSectorSize > 800ull * 1024 * 1024; }
 
 private:
     bool readAt(uint64_t off, uint8_t* out, size_t len);
+    bool readFile(uint64_t off, uint8_t* out, size_t len);
+    std::unique_ptr<ImageSource> source_;         // the image, if the file is a compressed one
     std::FILE* file_ = nullptr;
     uint32_t sectors_ = 0;
     uint32_t rawSectorSize_ = kSectorSize;

@@ -394,8 +394,10 @@ private struct LibraryScreen: View {
         .confirmationDialog("Remove this game?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { game in
             Button("Remove \(game.name)", role: .destructive) { model.remove(game) }
-        } message: { _ in
-            Text("It only leaves this list. The disc file and your memory cards stay.")
+        } message: { game in
+            Text(game.unpacked == true
+                 ? "The copy the app unpacked is deleted. The compressed file it came from and your memory cards stay."
+                 : "It only leaves this list. The disc file and your memory cards stay.")
         }
     }
 
