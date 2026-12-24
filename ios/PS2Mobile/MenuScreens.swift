@@ -24,6 +24,7 @@ struct MenuView: View {
     private struct Opening: Equatable {
         let game: EmulatorModel.Game
         let from: CGRect
+        let yaw: CGFloat
         static func == (a: Opening, b: Opening) -> Bool { a.game.id == b.game.id }
     }
 
@@ -36,7 +37,7 @@ struct MenuView: View {
                 content(wide: wide, topInset: geo.safeAreaInsets.top)
                 MenuTabBar(tab: $tab, wide: wide, light: light, add: { showImporter = true }, home: { goToTV() })
                 if let opening {
-                    DiscShow(game: opening.game, from: opening.from) {
+                    DiscShow(game: opening.game, from: opening.from, yaw: opening.yaw) {
                         self.opening = nil
                         model.play(opening.game)
                     }
@@ -55,7 +56,7 @@ struct MenuView: View {
         .onChange(of: model.arrived) { _, new in if !new.isEmpty { showArrivals() } }
         .onAppear {
             if !model.arrived.isEmpty { showArrivals() }
-            GameArt.warmUp(["SceneConsole.jpg", "SceneConsoleLit.jpg", "BoxTray.png", "BoxInside.png", "GameDisc.png"])
+            GameArt.warmUp(["SceneConsole.jpg", "SceneConsoleLit.jpg", "BoxTray.png", "BoxInside.png", "GameDisc.png", "ShelfClose.jpg", "GameSpine.png"])
         }
     }
 
@@ -69,7 +70,8 @@ struct MenuView: View {
             if let game = model.featured {
                 HomeScreen(model: model, featured: game, wide: wide, topInset: topInset, out: opening?.game.id,
                            shelf: $shelf, searching: $searching, showCards: $showCards,
-                           back: goToTV, chooseCover: chooseCover, open: open)
+                           back: goToTV, chooseCover: chooseCover, open: { open($0, from: $1) },
+                           start: { open($0, from: $1, yaw: $2, fresh: true) })
             } else {
                 StudioScreen(model: model, wide: wide, showImporter: $showImporter, showCards: $showCards)
             }
@@ -88,12 +90,16 @@ struct MenuView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { model.arrived = [] }
     }
 
-    private func open(_ game: EmulatorModel.Game, from: CGRect) {
+    private func open(_ game: EmulatorModel.Game, from: CGRect) { open(game, from: from, yaw: 0, fresh: false) }
+
+    /// `fresh` starts a paused game over instead of asking.
+    private func open(_ game: EmulatorModel.Game, from: CGRect, yaw: CGFloat, fresh: Bool) {
         guard opening == nil else { return }
+        if fresh && reduceMotion { model.play(game); return }
         // A paused game's disc is still in the console.
-        if model.paused == game.id || reduceMotion { model.choose(game); return }
+        if !fresh && (model.paused == game.id || reduceMotion) { model.choose(game); return }
         searching = false
-        opening = Opening(game: game, from: from)
+        opening = Opening(game: game, from: from, yaw: yaw)
     }
 
     private func chooseCover(_ game: EmulatorModel.Game) {
@@ -155,13 +161,14 @@ struct MoreMenu: View {
 }
 
 struct PlayButton: View {
+    var title = "Play"
     var height: CGFloat = 52
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: "play.fill").font(.system(size: 16, weight: .semibold))
-                Text("Play").font(.system(size: 17, weight: .semibold))
+                Text(title).font(.system(size: 17, weight: .semibold))
             }
             .foregroundStyle(ink)
             .frame(maxWidth: .infinity)
@@ -299,8 +306,13 @@ private struct HomeScreen: View {
     let back: () -> Void
     let chooseCover: (EmulatorModel.Game) -> Void
     let open: (EmulatorModel.Game, CGRect) -> Void
+    let start: (EmulatorModel.Game, CGRect, CGFloat) -> Void
 
     @AppStorage("librarySort") private var sort = "recent"
+    /// "spines": one shelf close by, boxes side by side; "covers": all shelves, covers to the front.
+    @AppStorage("shelfStyle") private var style = "spines"
+    @State private var selected = 0
+    @State private var picked: EmulatorModel.Game?
     @State private var query = ""
     @State private var removing: EmulatorModel.Game?
     @FocusState private var typing: Bool
@@ -317,8 +329,13 @@ private struct HomeScreen: View {
         ZStack {
             Color(red: 0.043, green: 0.035, blue: 0.027).ignoresSafeArea()
             GeometryReader { full in
-                RoomView(model: model, games: games, featured: featured, shelf: shelf, out: out, size: full.size, topInset: topInset,
-                         open: open, chooseCover: chooseCover, remove: { removing = $0 })
+                if style == "spines" {
+                    SpineShelf(model: model, games: games, featured: featured, shelf: shelf, playing: out, size: full.size, topInset: topInset,
+                               selected: $selected, picked: $picked, play: start, chooseCover: chooseCover, remove: { removing = $0 })
+                } else {
+                    RoomView(model: model, games: games, featured: featured, shelf: shelf, out: out, size: full.size, topInset: topInset,
+                             open: open, chooseCover: chooseCover, remove: { removing = $0 })
+                }
             }
             .ignoresSafeArea()
             // At the TV the shelf is only a glimpse behind the words; a tap on it or a swipe up goes there.
@@ -352,13 +369,19 @@ private struct HomeScreen: View {
                 .padding(.top, 8)
                 .padding(.bottom, 10)
                 .background(LinearGradient(colors: [.black.opacity(shelf ? 0.8 : 0), .clear], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+                .opacity(picked == nil ? 1 : 0)
+                .animation(.easeOut(duration: 0.2), value: picked == nil)
+                .allowsHitTesting(picked == nil)
                 if searching && games.isEmpty {
                     Text("No game with that name.").foregroundStyle(.white.opacity(0.75)).padding(.top, 60)
                 }
                 Spacer(minLength: 0)
             }
+            if style == "spines" && !games.isEmpty { browser }
         }
         .foregroundStyle(.white)
+        .onChange(of: sort) { _, _ in selected = 0 }
+        .onChange(of: query) { _, _ in selected = 0 }
         .confirmationDialog("Remove this game?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { game in
             Button("Remove \(game.name)", role: .destructive) { model.remove(game) }
@@ -367,6 +390,32 @@ private struct HomeScreen: View {
                  ? "The copy the app unpacked is deleted. The compressed file it came from and your memory cards stay."
                  : "It only leaves this list. The disc file and your memory cards stay.")
         }
+    }
+
+    /// The chosen game's name and the glowing bar.
+    private var browser: some View {
+        let on = shelf && picked == nil
+        let i = min(max(selected, 0), games.count - 1), game = games[i]
+        return VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            if !wide {
+                Text(game.name).font(.system(size: 25, weight: .bold)).tracking(-0.5).lineLimit(1).minimumScaleFactor(0.6)
+                Text(model.paused == game.id ? "Paused" : "\(i + 1) of \(games.count)")
+                    .font(.system(size: 14, weight: .medium)).foregroundStyle(.white.opacity(0.65)).padding(.top, 5).padding(.bottom, 22)
+            }
+            HStack(spacing: 0) {
+                if wide { Spacer().frame(width: 336) }
+                GlowBar(count: games.count, selected: $selected)
+                if wide { Spacer().frame(width: 66) }
+            }
+        }
+        .padding(.horizontal, 21)
+        .padding(.bottom, wide ? 1 : 96)
+        .opacity(on ? 1 : 0)
+        .offset(y: shelf ? 0 : 60)
+        .allowsHitTesting(on)
+        .accessibilityHidden(!on)
+        .animation(.easeOut(duration: 0.25), value: picked == nil)
     }
 
     private func goToShelf() { withAnimation(RoomView.pan) { shelf = true } }
@@ -419,8 +468,12 @@ private struct HomeScreen: View {
                         Text("Recent").tag("recent")
                         Text("Name").tag("name")
                     }
+                    Picker("Shelf", selection: $style) {
+                        Label("Side by side", systemImage: "books.vertical").tag("spines")
+                        Label("Covers", systemImage: "square.grid.2x2").tag("covers")
+                    }
                 } label: { RoundIcon(symbol: "arrow.up.arrow.down") }
-                .accessibilityLabel("Sort")
+                .accessibilityLabel("Sort and shelf style")
             }
             Button {
                 searching.toggle()
@@ -551,10 +604,17 @@ private struct SettingsScreen: View {
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
+    @AppStorage("shelfStyle") private var shelfStyle = "spines"
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("Game shelf") {
+                    Picker("Boxes", selection: $shelfStyle) {
+                        Text("Side by side").tag("spines")
+                        Text("Covers to the front").tag("covers")
+                    }
+                }
                 Section("Picture") {
                     Toggle("Smooth picture", isOn: $smoothPicture)
                     Toggle("Show FPS", isOn: $showStats)

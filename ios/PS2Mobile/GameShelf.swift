@@ -173,6 +173,8 @@ struct RoomView: View {
     let out: UUID?
     let size: CGSize
     let topInset: CGFloat
+    /// Only the picture, without boxes and scrolling (behind the other kind of shelf).
+    var still = false
     let open: (EmulatorModel.Game, CGRect) -> Void
     let chooseCover: (EmulatorModel.Game) -> Void
     let remove: (EmulatorModel.Game) -> Void
@@ -192,14 +194,22 @@ struct RoomView: View {
         return max(used + 1, Int((size.height / rowHeight).rounded(.up)) + 1)
     }
 
+    private var everything: some View {
+        VStack(spacing: 0) {
+            room.id("room")
+            ForEach(0..<rows, id: \.self) { row($0) }
+        }
+        .frame(width: size.width)
+    }
+
     var body: some View {
+        if still { everything.frame(width: size.width, height: size.height, alignment: .top) } else { scrolling }
+    }
+
+    private var scrolling: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 0) {
-                    room.id("room")
-                    ForEach(0..<rows, id: \.self) { row($0) }
-                }
-                .frame(width: size.width)
+                everything
                 .offset(y: shelf ? -drop : 0)
                 .padding(.bottom, shelf ? -drop : 0)
             }
@@ -271,6 +281,8 @@ struct DiscShow: View {
     let game: EmulatorModel.Game
     /// Where the box was on the screen; empty: it comes up from below.
     let from: CGRect
+    /// How the box was turned there: 0 with its cover to the front.
+    var yaw: CGFloat = 0
     let done: () -> Void
 
     static let length = 3.45
@@ -341,7 +353,14 @@ struct DiscShow: View {
                 }
                 .scaleEffect(fly > 0 ? 1 + (zoom - 1) * fly : 1)
             if leave < 1 {
-                box(width: boxW, opened: opened, discInside: t < 0.98)
+                Group {
+                    if yaw != 0, lift < 1 {
+                        BoxInSpace(game: game, width: boxW, yaw: yaw * (1 - lift), x: boxW / 2, y: boxW * ShelfInfo.boxShape / 2)
+                            .frame(width: boxW, height: boxW * ShelfInfo.boxShape, alignment: .topLeading)
+                    } else {
+                        box(width: boxW, opened: opened, discInside: t < 0.98)
+                    }
+                }
                     .offset(x: boxX - boxW / 2, y: boxY - boxW * ShelfInfo.boxShape / 2)
                     .opacity(1 - leave)
                     .allowsHitTesting(false)
