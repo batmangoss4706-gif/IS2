@@ -620,6 +620,7 @@ private struct SettingsScreen: View {
                     }
                 }
                 covers
+                RetroSection()
                 Section("Picture") {
                     Toggle("Smooth picture", isOn: $smoothPicture)
                     Toggle("Show FPS", isOn: $showStats)

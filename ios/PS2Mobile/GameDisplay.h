@@ -8,6 +8,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface GameDisplay : UIView
 /// YES: smooth edges, no colour bands, sharpened. NO: the picture in plain squares.
 @property (atomic) BOOL smooth;
+/// Retro look: 0 none, 1 old TV, 2 arcade monitor, 3 video tape, 4 16-bit console, 5 pocket
+/// console, 6 black and white TV. It takes the place of enlarging and sharpening.
+@property (atomic) int filter;
+/// How strong the look is, 0 to 1.
+@property (atomic) float filterAmount;
 /// Shows a picture (32-bit RGBX). Any thread; the pixels are copied. Returns at once: if the
 /// screen is still busy with earlier ones, this one is dropped.
 - (void)showPixels:(const uint32_t *)pixels width:(size_t)width height:(size_t)height;

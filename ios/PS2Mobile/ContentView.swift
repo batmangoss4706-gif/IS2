@@ -20,6 +20,8 @@ struct ContentView: View {
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
+    @AppStorage(RetroLook.key) private var retroLook = 0
+    @AppStorage(RetroLook.amountKey) private var retroAmount = 1.0
 
     var body: some View {
         Group {
@@ -58,7 +60,9 @@ struct ContentView: View {
         } message: { _ in
             Text("This game is paused. Continue where you left off, or start it over? Starting over loses anything you haven't saved in the game.")
         }
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setOriginalDiscSpeed(originalDiscSpeed) }
+        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setOriginalDiscSpeed(originalDiscSpeed); model.setRetroFilter(retroLook, amount: retroAmount) }
+        .onChange(of: retroLook) { _, look in model.setRetroFilter(look, amount: retroAmount) }
+        .onChange(of: retroAmount) { _, amount in model.setRetroFilter(retroLook, amount: amount) }
     }
 
     /// Shown over the menu while a compressed game is unpacked.
@@ -147,6 +151,14 @@ struct ContentView: View {
             }
             Button { showControls.toggle() } label: {
                 Label("Touch", systemImage: showControls ? "hand.tap.fill" : "hand.tap")
+            }
+            // How the picture looks: old TV, arcade, video tape and so on.
+            Menu {
+                Picker("Retro filter", selection: $retroLook) {
+                    ForEach(RetroLook.allCases) { Text($0.name).tag($0.rawValue) }
+                }
+            } label: {
+                Label("Retro filter", systemImage: retroLook == 0 ? "tv" : "tv.fill")
             }
             Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
             Button { showStats.toggle() } label: {

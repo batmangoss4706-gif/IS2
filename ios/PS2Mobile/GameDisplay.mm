@@ -9,21 +9,22 @@
 #include "DisplayShader.h"
 
 namespace {
-struct DisplayInfo { float srcW, srcH, dstW, dstH, sharp, pad0, pad1, pad2; };   // as in the shader
+struct DisplayInfo { float srcW, srcH, dstW, dstH, sharp, style, time, amount; };   // as in the shader
 constexpr int kSlots = 3;
 }
 
 @implementation GameDisplay {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _commands;
-    id<MTLRenderPipelineState> _smoothPipe, _enlargePipe, _sharpenPipe, _plainPipe, _softPipe;
+    id<MTLRenderPipelineState> _smoothPipe, _enlargePipe, _sharpenPipe, _plainPipe, _softPipe, _retroPipe;
     id<MTLTexture> _frames[kSlots];              // pictures from the emulator, used in turn
     id<MTLTexture> _clean, _big;                 // after smoothEdges; after enlarge
     dispatch_queue_t _queue;                     // encodes; may wait for the screen
     dispatch_semaphore_t _free;                  // free slots in _frames
-    int _next;
+    int _next, _last;                            // _last: the slot shown most recently, -1 at first
     std::atomic<bool> _background;
-    std::atomic<int> _economy;
+    std::atomic<int> _economy, _filter;
+    std::atomic<float> _amount;
     std::atomic<uint64_t> _shown, _dropped, _gpuMicros;
     std::mutex _paceMutex;                       // for the three below
     double _lastOnScreen, _longest;
@@ -35,6 +36,7 @@ constexpr int kSlots = 3;
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.smooth = YES;
+    _amount = 1; _last = -1;
     self.opaque = YES;
     self.backgroundColor = UIColor.blackColor;
     self.userInteractionEnabled = NO;
@@ -68,6 +70,7 @@ constexpr int kSlots = 3;
     _enlargePipe = pipe(@"enlargePass", MTLPixelFormatRGB10A2Unorm);
     _sharpenPipe = pipe(@"sharpenPass", MTLPixelFormatBGRA8Unorm);
     _softPipe = pipe(@"softPass", MTLPixelFormatBGRA8Unorm);
+    _retroPipe = pipe(@"retroPass", MTLPixelFormatBGRA8Unorm);
     _plainPipe = pipe(@"plainPass", MTLPixelFormatBGRA8Unorm);
     // iOS stops apps that use the GPU while in the background.
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -98,6 +101,21 @@ constexpr int kSlots = 3;
     std::lock_guard<std::mutex> lock(_paceMutex);
     *even = _even; *total = _total; *longestMs = (int)std::lround(_longest * 1000);
     _even = _total = 0; _longest = 0;
+}
+
+- (int)filter { return _filter.load(); }
+- (float)filterAmount { return _amount.load(); }
+- (void)setFilter:(int)look { if (_filter.exchange(look) != look) [self showAgain]; }
+- (void)setFilterAmount:(float)amount { if (_amount.exchange(amount) != amount) [self showAgain]; }
+
+// The last picture once more, for a look chosen while the game is paused. (A running game
+// brings the next one by itself; if this one finds no free slot, that is why.)
+- (void)showAgain {
+    if (!_plainPipe || _background || dispatch_semaphore_wait(_free, DISPATCH_TIME_NOW) != 0) return;
+    dispatch_async(_queue, ^{ @autoreleasepool {
+        id<MTLTexture> t = self->_last >= 0 ? self->_frames[self->_last] : nil;
+        if (t) [self draw:t]; else dispatch_semaphore_signal(self->_free);
+    } });
 }
 
 - (int)economy { return _economy.load(); }
@@ -132,7 +150,7 @@ constexpr int kSlots = 3;
     id<MTLTexture> t = _frames[slot] = [self textureLike:_frames[slot] width:w height:h format:MTLPixelFormatRGBA8Unorm target:NO];
     if (!t) { dispatch_semaphore_signal(_free); return; }
     [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels bytesPerRow:w * 4];
-    dispatch_async(_queue, ^{ @autoreleasepool { [self draw:t]; } });
+    dispatch_async(_queue, ^{ @autoreleasepool { self->_last = slot; [self draw:t]; } });
 }
 
 - (void)draw:(id<MTLTexture>)frame {
@@ -145,6 +163,13 @@ constexpr int kSlots = 3;
     if (!cb) { ++_dropped; dispatch_semaphore_signal(freeSlots); return; }
     const NSUInteger W = drawable.texture.width, H = drawable.texture.height;
     DisplayInfo info{(float)frame.width, (float)frame.height, (float)W, (float)H, 0.7f, 0, 0, 0};
+    const int look = _retroPipe ? _filter.load() : 0;
+    if (look > 0) {
+        info.style = (float)look;
+        info.amount = MIN(1.0f, MAX(0.0f, _amount.load()));
+        info.time = (float)fmod(CACurrentMediaTime(), 600.0);
+        info.sharp = _economy >= 2 ? 0 : 1;      // hot: without the glow
+    }
     auto pass = [&](id<MTLRenderPipelineState> pipe, id<MTLTexture> from, id<MTLTexture> to) {
         MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
         d.colorAttachments[0].texture = to;
@@ -161,10 +186,14 @@ constexpr int kSlots = 3;
     const BOOL soft = smooth && _economy >= 2 && _softPipe;
     if (smooth) {
         _clean = [self textureLike:_clean width:frame.width height:frame.height format:MTLPixelFormatRGB10A2Unorm target:YES];
-        if (!soft) _big = [self textureLike:_big width:W height:H format:MTLPixelFormatRGB10A2Unorm target:YES];
-        smooth = _clean && (soft || _big);
+        if (!soft && !look) _big = [self textureLike:_big width:W height:H format:MTLPixelFormatRGB10A2Unorm target:YES];
+        smooth = _clean && (soft || look || _big);
     }
-    if (smooth && soft) {
+    if (look > 0) {                              // (the two with big pixels take the picture as it is)
+        const bool clean = smooth && look != 4 && look != 5;
+        if (clean) pass(_smoothPipe, frame, _clean);
+        pass(_retroPipe, clean ? _clean : frame, drawable.texture);
+    } else if (smooth && soft) {
         pass(_smoothPipe, frame, _clean);
         pass(_softPipe, _clean, drawable.texture);
     } else if (smooth) {

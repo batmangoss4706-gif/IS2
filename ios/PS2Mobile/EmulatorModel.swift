@@ -30,6 +30,7 @@ final class EmulatorModel: ObservableObject {
     func setOriginalDiscSpeed(_ on: Bool) { emulator.originalDiscSpeed = on }
     func setVuLag(_ on: Bool) { emulator.vuLag = on }
     func setSmoothPicture(_ on: Bool) { emulator.display.smooth = on }
+    func setRetroFilter(_ look: Int, amount: Double) { emulator.display.filterAmount = Float(amount); emulator.display.filter = Int32(look) }
     func setGpuRenderer(_ on: Bool) { emulator.gpuRenderer = on }
     func setGpuRaster(_ on: Bool) { emulator.gpuRaster = on }
     private var statsTimer: Timer?
