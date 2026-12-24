@@ -77,7 +77,7 @@ void onSignal(int sig, siginfo_t *info, void *uap) {
         const int fd = openNamed("crash-");
         if (fd >= 0) {
             char ts[32]; stamp(ts, time(nullptr));
-            put(fd, "PS2 Mobile crash report\ntime (UTC): "); put(fd, ts);
+            put(fd, "IS2 crash report\ntime (UTC): "); put(fd, ts);
             put(fd, "\nsignal: "); put(fd, sigName(sig));
             put(fd, "\nfault address: "); putHex(fd, (uint64_t)(uintptr_t)(info ? info->si_addr : nullptr));
             put(fd, "\nthread: "); putHex(fd, (uint64_t)(uintptr_t)pthread_self());
@@ -110,7 +110,7 @@ void onSignal(int sig, siginfo_t *info, void *uap) {
 void onException(NSException *e) {
     const int fd = openNamed("crash-");
     if (fd >= 0) {
-        put(fd, "PS2 Mobile crash report\nObjective-C exception: ");
+        put(fd, "IS2 crash report\nObjective-C exception: ");
         put(fd, e.name.UTF8String); put(fd, "\nreason: "); put(fd, e.reason.UTF8String);
         put(fd, "\n\n--- backtrace ---\n");
         for (NSString *s in e.callStackSymbols) { put(fd, s.UTF8String); put(fd, "\n"); }
@@ -165,7 +165,7 @@ void CrashLogInstall(void) {
     gSessionFd = open(gSessionPath, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
     char head[512];
-    snprintf(head, sizeof head, "PS2 Mobile session log\nstarted (UTC): %s\nbuild: %s (%s)\niOS: %s\n\n", ts,
+    snprintf(head, sizeof head, "IS2 session log\nstarted (UTC): %s\nbuild: %s (%s)\niOS: %s\n\n", ts,
              [info[@"CFBundleShortVersionString"] UTF8String] ?: "?", [info[@"CFBundleVersion"] UTF8String] ?: "?",
              NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
     CrashLogAppend(head);
@@ -221,7 +221,7 @@ void CrashLogWriteSession(void) {
     const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
     char ts[32]; stamp(ts, time(nullptr));
-    put(fd, "PS2 Mobile session snapshot (rewritten every few seconds while the emulator runs)\nlast update (UTC): ");
+    put(fd, "IS2 session snapshot (rewritten every few seconds while the emulator runs)\nlast update (UTC): ");
     put(fd, ts); put(fd, "\nIf the app froze or closed without a crash file, this shows where it was.\n");
     writeTail(fd);
     close(fd);

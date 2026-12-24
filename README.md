@@ -1,4 +1,4 @@
-# PS2 Mobile: a PS2 emulator for iPhone, built from scratch (milestone 1)
+# IS2: a PS2 emulator for iPhone, built from scratch
 
 This is the start of a PlayStation 2 emulator that runs on an iPhone **without JIT**,
 so it needs no StikDebug, no debugger tricks, and works on iOS 26.

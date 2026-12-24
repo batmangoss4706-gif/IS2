@@ -41,7 +41,7 @@ struct ContentView: View {
             case .failure(let error): model.alertMessage = "Couldn't open that file:\n\(error.localizedDescription)"
             }
         }
-        .alert("PS2 Mobile", isPresented: Binding(
+        .alert("IS2", isPresented: Binding(
             get: { model.alertMessage != nil },
             set: { if !$0 { model.alertMessage = nil } })
         ) {
@@ -317,7 +317,7 @@ struct MemoryCardsView: View {
                     }
                     Button { model.createMemoryCard() } label: { Label("New memory card", systemImage: "plus") }
                 } header: { Text("All cards") } footer: {
-                    Text("Each card is a folder in Files › On My iPhone › PS2 Mobile › memcards. Copy a folder to back up or share a card; drop one in to add it. Swipe a card to rename or delete it.")
+                    Text("Each card is a folder in Files › On My iPhone › IS2 › memcards. Copy a folder to back up or share a card; drop one in to add it. Swipe a card to rename or delete it.")
                 }
             }
             .navigationTitle("Memory Cards")

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-rem Runs a PS2 .iso (or .bin / .elf) in the PS2 Mobile core and saves the output to log.txt.
+rem Runs a PS2 .iso (or .bin / .elf) in the IS2 core and saves the output to log.txt.
 rem Either drag the game file onto this .bat, or double-click it and paste the file's path.
 set "GAME=%~1"
 if "%GAME%"=="" (

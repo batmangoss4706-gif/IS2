@@ -1,5 +1,5 @@
 // Crash and session logs kept in the app's own Documents folder
-// (Files app > On My iPhone > PS2 Mobile > CrashLogs), so nothing has to be
+// (Files app > On My iPhone > IS2 > CrashLogs), so nothing has to be
 // pulled out of the system's analytics.
 #pragma once
 #ifdef __cplusplus

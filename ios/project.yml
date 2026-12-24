@@ -28,7 +28,13 @@ targets:
     info:
       path: PS2Mobile/Info.plist
       properties:
-        CFBundleDisplayName: PS2 Mobile
+        CFBundleDisplayName: IS2                  # (the bundle's identifier stays, or saves would be lost)
+        CFBundleIcons:                            # plain files (AppIcon60x60@2x.png, @3x), no asset catalog needed
+          CFBundlePrimaryIcon:
+            CFBundleIconFiles: [AppIcon60x60]
+        CFBundleIcons~ipad:
+          CFBundlePrimaryIcon:
+            CFBundleIconFiles: [AppIcon60x60, AppIcon76x76, AppIcon83.5x83.5]
         UILaunchScreen: {}
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

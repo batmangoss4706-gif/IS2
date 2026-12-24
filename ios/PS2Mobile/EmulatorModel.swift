@@ -77,7 +77,7 @@ final class EmulatorModel: ObservableObject {
 
     // MARK: Memory cards
 
-    /// Where the cards live; shown in the Files app under On My iPhone › PS2 Mobile › memcards.
+    /// Where the cards live; shown in the Files app under On My iPhone › IS2 › memcards.
     var memoryCardFolder: URL { URL(fileURLWithPath: emulator.memoryCardFolder) }
 
     private func setUpMemoryCards() {
@@ -241,7 +241,7 @@ final class EmulatorModel: ObservableObject {
     private var stopper: Stopper?
     func stopUnpacking() { stopper?.stopped = true }
 
-    /// Games the app unpacked itself; in the Files app under On My iPhone › PS2 Mobile › Games.
+    /// Games the app unpacked itself; in the Files app under On My iPhone › IS2 › Games.
     private var gamesFolder: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Games")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
