@@ -125,12 +125,20 @@ void System::restoreState(const CpuState& s, bool keepV0) {
     if (keepV0) cpu_.gpr[2] = v0;
 }
 
-void System::startUserFunction(uint32_t fn, uint32_t a0, uint32_t a1) {
+// Runs a game's interrupt handler. Like the console's kernel, on a stack of the kernel's own (a game's
+// idle thread may have hardly any) and with the global pointer the handler was installed with (the
+// interrupted thread's may be anything: Vice City's idle thread has none).
+void System::startInterrupt(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t gp) {
+    startInterrupt(fn, a0, a1);
+    cpu_.gpr[28].lo = sext(gp);
+}
+
+void System::startInterrupt(uint32_t fn, uint32_t a0, uint32_t a1) {
     cpu_.gpr[4].lo = sext(a0);
     cpu_.gpr[5].lo = sext(a1);
     cpu_.gpr[6].lo = 0;
     cpu_.gpr[31].lo = sext(kTrampoline);
-    cpu_.gpr[29].lo = sext((static_cast<uint32_t>(cpu_.gpr[29].lo) - 0x200) & ~15u);  // room below the game's stack
+    cpu_.gpr[29].lo = sext(kInterruptStack - 0x20);
     cpu_.pc = fn;
     cpu_.nextPc = fn + 4;
 }
@@ -148,7 +156,7 @@ void System::userFunctionReturned() {
         auto next = top.pending.front();
         top.pending.erase(top.pending.begin());
         restoreState(top.saved, false);
-        startUserFunction(next.first, top.cause, next.second);
+        startInterrupt(next.fn, top.cause, next.arg, next.gp);
         return;
     }
     CpuState saved = top.saved;
@@ -210,7 +218,7 @@ void System::deliverPendingIntc() {
                               timerCount(3) & 0xFFFF, timers_[3].comp, timers_[3].mode);
                 emit(m);
             }
-            startUserFunction(alarmEntry, 12, 0);
+            startInterrupt(alarmEntry, 12, 0);
             cpu_.cop0[12] |= 2;                          // runs at exception level, as in the real kernel
             return;
         }
@@ -230,9 +238,9 @@ void System::deliverPendingIntc() {
         call.saved = saveState();
         call.cause = cause;
         call.isInterrupt = true;
-        for (size_t i = 1; i < list.size(); ++i) call.pending.push_back({list[i].fn, list[i].arg});
+        for (size_t i = 1; i < list.size(); ++i) call.pending.push_back({list[i].fn, list[i].arg, list[i].gp});
         userCalls_.push_back(call);
-        startUserFunction(list[0].fn, cause, list[0].arg);
+        startInterrupt(list[0].fn, cause, list[0].arg, list[0].gp);
         return;
     }
     // DMA channel interrupts, dispatched to AddDmacHandler handlers by channel.
@@ -249,9 +257,9 @@ void System::deliverPendingIntc() {
         call.saved = saveState();
         call.cause = ch;
         call.isInterrupt = true;
-        for (size_t i = 1; i < list.size(); ++i) call.pending.push_back({list[i].fn, list[i].arg});
+        for (size_t i = 1; i < list.size(); ++i) call.pending.push_back({list[i].fn, list[i].arg, list[i].gp});
         userCalls_.push_back(call);
-        startUserFunction(list[0].fn, ch, list[0].arg);
+        startInterrupt(list[0].fn, ch, list[0].arg, list[0].gp);
         return;
     }
 }
@@ -485,7 +493,12 @@ std::string System::stuckReport(uint64_t pictures) {
     char b[160];
     std::snprintf(b, sizeof b, "[stuck] nothing new drawn and shown for %d s (%llu pictures so far); state for finding out why:\n", stuckFor_,
                   static_cast<unsigned long long>(pictures));
-    std::string out = b;
+    return b + threadReport();
+}
+
+std::string System::threadReport() {
+    char b[160];
+    std::string out;
     auto code = [&](const char* what, uint32_t at, uint32_t before, uint32_t after) {
         at &= ~3u;
         for (uint32_t a = at - before; a != at + after; a += 4) {
@@ -531,7 +544,19 @@ std::string System::stuckReport(uint64_t pictures) {
             ++shown;
         }
     }
-    out += "registers it read last:";
+    out += "the EE was at, oldest first (address<-caller/thread, * in a handler):";
+    for (uint32_t i = 0; i < 32; ++i) {
+        const Slice& t = trail_[(trailPos_ + i) & 31];
+        std::snprintf(b, sizeof b, " %X<-%X/%u%s", t.pc, t.ra, t.thread, t.cause ? "*" : "");
+        if (t.pc) out += b;
+    }
+    if (!userCalls_.empty()) {
+        const CpuState& s = userCalls_.back().saved;
+        std::snprintf(b, sizeof b, "\nin a handler for %u; interrupted at %08X (sp=%X gp=%X)", userCalls_.back().cause, s.pc,
+                      static_cast<uint32_t>(s.gpr[29].lo), static_cast<uint32_t>(s.gpr[28].lo));
+        out += b;
+    }
+    out += "\nregisters it read last:";
     std::vector<uint32_t> seen;
     for (uint32_t i = 0; i < 16; ++i) {
         const uint32_t a = ioReads_[(ioReadPos_ - 1 - i) & 15];
@@ -1422,7 +1447,7 @@ void System::builtinSyscall(EE& ee, int32_t n) {
     // ---- interrupts
     case 0x10: case 0x12: {                             // AddIntcHandler / AddDmacHandler(cause, fn, next, arg, flag)
         auto& list = handlerList(num == 0x12, arg(0));
-        Handler h{nextHandlerId_++, arg(1), arg(3)};
+        Handler h{nextHandlerId_++, arg(1), arg(3), static_cast<uint32_t>(ee.gpr[28].lo)};
         if (static_cast<int32_t>(arg(2)) == 0) list.insert(list.begin(), h); else list.push_back(h);
         ret(h.id);
         break; }

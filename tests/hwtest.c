@@ -89,6 +89,14 @@ int main(void) {
     REG32(0x1000D080) = 0x100; dma(0x1000D000, back, 4, 0x108);
     SHOW("interleaved back", back[16] == 16 && back[32] == 32 && back[48] == 48 && back[4] == 0);
 
+    // toIPU: a chain that ended at a refe tag and is started again goes on with the tag after it.
+    static u64 tags[4] __attribute__((aligned(16)));
+    tags[0] = 1 | ((u64)(unsigned)(unsigned long)pkt << 32); tags[2] = 1 | ((u64)(unsigned)(unsigned long)tex << 32);
+    REG32(0x10002010) = 0x40000000;                               // IPU reset
+    REG32(0x1000B430) = (unsigned)(unsigned long)tags; dma(0x1000B400, 0, 0, 0x105); while (REG32(0x1000B400) & 0x100) {}
+    SHOW("next tag after the first part", REG32(0x1000B430) == (unsigned)(unsigned long)&tags[2]);
+    REG32(0x1000B400) = 0x105; while (REG32(0x1000B400) & 0x100) {}
+    SHOW("the second part came from the next tag", REG32(0x1000B410) == (unsigned)(unsigned long)tex + 16);
     ps2_print("done\n");
     return 0;
 }

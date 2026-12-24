@@ -106,6 +106,8 @@ public:
     // for a while, returns once (a few times per game) what it is waiting for: the code around each
     // thread's position, registers, and the hardware registers it keeps reading. Otherwise empty.
     std::string stuckReport(uint64_t pictures);
+    // The same details at this moment (added to the log when a game crashes).
+    std::string threadReport();
     // Memory cards: set memcards.root to a folder before booting to enable saving.
     MemoryCards memcards;
     uint64_t intcRaised_[16] = {}, intcDelivered_[16] = {};
@@ -188,13 +190,15 @@ private:
     struct UserCall {
         CpuState saved;
         bool keepV0 = false;                          // custom syscall: pass its return value back
-        std::vector<std::pair<uint32_t, uint32_t>> pending;   // further (handler, arg) to run
+        struct Next { uint32_t fn, arg, gp; };
+        std::vector<Next> pending;                    // further handlers to run
         uint32_t cause = 0;
         bool isInterrupt = false;                     // restore Status/EPC on return, like ERET
     };
     CpuState saveState() const;
     void restoreState(const CpuState& s, bool keepV0);
-    void startUserFunction(uint32_t fn, uint32_t a0, uint32_t a1);
+    void startInterrupt(uint32_t fn, uint32_t a0, uint32_t a1);
+    void startInterrupt(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t gp);
     void userFunctionReturned();
     void raiseIntc(uint32_t cause);
     void deliverPendingIntc();
@@ -537,7 +541,7 @@ private:
 
     // ---- HLE kernel state
     struct Sema { bool used = false; int32_t count = 0, max = 0, init = 0; uint32_t attr = 0, option = 0; };
-    struct Handler { uint32_t id, fn, arg; };
+    struct Handler { uint32_t id, fn, arg, gp; };
     std::vector<Sema> semas_;
     std::vector<Handler> intcHandlers_[16];
     std::vector<Handler> dmacHandlers_[16];
@@ -554,6 +558,7 @@ private:
     // interrupt is taken and the kernel clears it. Handlers run between instructions here, so the
     // bit is kept for that thread's next read. [0] = INTC_STAT, [1] = D_STAT.
     uint32_t ioReads_[16] = {}, ioReadPos_ = 0;           // addresses of the last register reads
+    struct Slice { uint32_t pc, ra, thread, cause; } trail_[32] = {}; uint32_t trailPos_ = 0;   // where the EE has been
     uint64_t stuckPictures_ = 0, stuckDrawn_ = 0; int stuckFor_ = 0, stuckReports_ = 0;
     struct StatPoll { uint64_t at = ~0ull; uint32_t thread = 0, seen = 0, kept = 0; } statPoll_[2];
     void keepForPoll(int which, uint32_t bit);
@@ -568,6 +573,7 @@ private:
     std::vector<UserCall> userCalls_;
     uint64_t cyclesInFrame_ = 0, vblanks_ = 0;
     bool vblankStartFired_ = false;
+    static constexpr uint32_t kInterruptStack = 0x80018000u;   // top of the kernel's own stack, for handlers
     static constexpr uint32_t kTrampoline = 0x80001000u;   // kernel RAM the game never uses
     std::string lineBuf_;
     bool halted_ = false;

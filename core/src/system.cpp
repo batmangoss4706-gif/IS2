@@ -158,6 +158,7 @@ StopReason System::runFrame() {
             addTime(hostEe_, std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count());
         }
         cyclesInFrame_ += cpu_.instructionCount - before;
+        trail_[trailPos_++ & 31] = {cpu_.pc, static_cast<uint32_t>(cpu_.gpr[31].lo), idle_ ? 0 : currentThread_, userCalls_.empty() ? 0u : 1u};
         const bool inProfile = profDetail_ && vblanks_ >= profFrom_ && vblanks_ <= profTo_;
         cpu_.callCounts = inProfile ? &profCalls_ : nullptr;
         if (inProfile) {
@@ -190,7 +191,7 @@ StopReason System::runFrame() {
             halted_ = true;
             if (!lineBuf_.empty()) { emit(lineBuf_ + "\n"); lineBuf_.clear(); }
             if (r == StopReason::Exit) emit("Program exited.\n");
-            else emit("CPU stopped: " + cpu_.errorMessage + "\n");
+            else { emit(threadReport()); emit("CPU stopped: " + cpu_.errorMessage + "\n"); }
             return r;
         }
         if (!vblankStartFired_ && cyclesInFrame_ >= kVBlankStartCycle) {

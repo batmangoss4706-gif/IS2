@@ -5,6 +5,8 @@ vblank end handler ran: 1
 cause: 2
 arg: 4660
 5 vblank waits took 5 vblanks: 1
+handler gp: 4660
+handler on the kernel's stack: 1
 disabled stays quiet: 1
 sema id: 1
 poll 1: 1

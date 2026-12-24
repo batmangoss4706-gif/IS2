@@ -193,9 +193,8 @@ bool System::deliverAlarm() {
     call.isInterrupt = true;
     call.keepV0 = true;
     userCalls_.push_back(call);
-    startUserFunction(a.callback, a.id, a.lines);
+    startInterrupt(a.callback, a.id, a.lines, a.gp);
     cpu_.gpr[6].lo = sext(a.arg);
-    cpu_.gpr[28].lo = sext(a.gp);
     return true;
 }
 

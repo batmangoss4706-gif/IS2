@@ -238,7 +238,7 @@ void System::dmaStart(int ch) {
         bool end = false;
         uint32_t dataAt = c.tadr + 16, next = 0;
         switch (id) {
-        case 0: dataAt = addr; end = true; break;                                   // refe
+        case 0: dataAt = addr; next = c.tadr + 16; end = true; break;               // refe
         case 1: next = c.tadr + 16 + qwc * 16; break;                               // cnt
         case 2: next = addr; break;                                                 // next
         case 3: case 4: dataAt = addr; next = c.tadr + 16; break;                   // ref, refs
@@ -262,7 +262,7 @@ void System::dmaStart(int ch) {
             if (const uint8_t* p = dmaPointer(dataAt, qwc * 16)) dmaDeliver(ch, p, qwc);
         }
         c.madr = dataAt + qwc * 16;
-        if (!end) c.tadr = next;
+        if (!end || id == 0) c.tadr = next;
         if (end || (irq && tie)) break;
     }
     dmaFinish(ch);
@@ -321,7 +321,9 @@ bool System::ipuPull(uint8_t* qw) {
             std::fprintf(ipuDumpLog_, "toIPU tag at %08x: %016llx (id %u qwc %u addr %08x) madr was %08x fed=%llu vblank=%llu\n", c.tadr,
                          (unsigned long long)tag, id, qwc, addr, c.madr, (unsigned long long)ipuFed_, (unsigned long long)vblanks_);
         switch (id) {
-        case 0: c.madr = addr; ipuChainEnded_ = true; break;                         // refe
+        // (TADR moves past a refe tag too: a chain started again goes on with the next one. Without
+        // that, Vice City's movie got the block of every such tag twice and broke up.)
+        case 0: c.madr = addr; c.tadr += 16; ipuChainEnded_ = true; break;            // refe
         case 1: c.madr = c.tadr + 16; c.tadr = c.madr + qwc * 16; break;              // cnt
         case 2: c.madr = c.tadr + 16; c.tadr = addr; break;                           // next
         case 3: case 4: c.madr = addr; c.tadr += 16; break;                           // ref / refs
