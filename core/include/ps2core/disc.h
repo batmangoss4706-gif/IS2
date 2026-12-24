@@ -34,6 +34,15 @@ public:
     struct ReadStats { uint64_t retried = 0, failed = 0; uint32_t lastFailedLba = 0; int lastErrno = 0; };
     ReadStats readStats;
 
+    // A whole 2352-byte sector: as stored in a raw image, made up (with its address, no error
+    // correction) for one that only has the user data. False past the end.
+    bool readRaw(uint32_t lba, uint8_t* out);
+    // `size` bytes as the drive hands a sector over: 2048 (the data), 2328 (with what follows it),
+    // 2340 (with the headers too), 2352 and up (all of it: CD audio).
+    bool readAs(uint32_t lba, uint32_t size, uint8_t* out);
+    // The table of contents, in the drive's own layout (2064 bytes).
+    std::vector<uint8_t> tableOfContents(bool dualLayer, uint32_t layer1Start) const;
+
     uint32_t sectorCount() const { return sectors_; }
     // "CHD", "CSO"... for a compressed image, "" for a plain one.
     const char* packedFormat() const;
@@ -66,6 +75,20 @@ private:
 public:
     uint64_t missingSectors = 0;                  // reads of sectors a partial disc doesn't have
     uint32_t firstMissing = 0;
+};
+
+// How long the drive takes. The game sees reads that take time, as on the console, only much
+// faster; `likeConsole` gives the real drive's speed, for games that count on it.
+struct DriveTiming {
+    bool likeConsole = false;
+    uint32_t head = 0;                            // the sector after the last one read
+    double seconds(uint32_t lba, uint32_t sectors, bool dvd) {
+        const uint32_t away = lba > head ? lba - head : head - lba;
+        head = lba + sectors;
+        if (!likeConsole) return (away ? 0.0003 : 0.0001) + 0.00003 * sectors;
+        const double seek = away < 16 ? 0.0003 * away : away < (dvd ? 14764u : 4371u) ? 0.030 : 0.100;
+        return 0.0002 + seek + (dvd ? 0.00037 : 0.00057) * sectors;
+    }
 };
 
 struct DiscFile {

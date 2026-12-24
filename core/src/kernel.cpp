@@ -71,7 +71,7 @@ void System::resetKernel(bool keepIop) {
         loggedRpcCalls_.clear(); rpcNotes_.clear(); rpcNotesDropped_ = 0;
         iopHeapNext_ = 0;
         nextModuleId_ = 0;
-        cdLastError_ = 0;
+        cdLastError_ = 0; cdJobs_.clear(); drive_.head = 0;
         cdReads_ = 0;
         streamLsn_ = streamSize_ = 0;
         searchLogged_ = 0;
@@ -224,6 +224,11 @@ void System::deliverPendingIntc() {
         }
     }
     if (!alarms_.empty() && deliverAlarm()) return;
+    auto switchedOn = [](const std::vector<Handler>& all) {
+        std::vector<Handler> on;
+        for (const Handler& h : all) if (h.enabled) on.push_back(h);
+        return on;
+    };
     uint32_t pending = intcStat_ & intcMask_;
     while (pending) {
         uint32_t cause = 0;
@@ -231,7 +236,7 @@ void System::deliverPendingIntc() {
         pending &= ~(1u << cause);
         intcStat_ &= ~(1u << cause);                    // the kernel acknowledges before dispatching
         keepForPoll(0, 1u << cause);
-        const auto& list = intcHandlers_[cause & 15];
+        const std::vector<Handler> list = switchedOn(intcHandlers_[cause & 15]);
         if (list.empty()) continue;
         ++intcDelivered_[cause & 15];
         UserCall call;
@@ -251,7 +256,7 @@ void System::deliverPendingIntc() {
         dpending &= ~(1u << ch);
         dmacStat_ &= ~(1u << ch);                       // acknowledged by the kernel
         keepForPoll(1, 1u << ch);
-        const auto& list = dmacHandlers_[ch];
+        const std::vector<Handler> list = switchedOn(dmacHandlers_[ch]);
         if (list.empty()) continue;
         UserCall call;
         call.saved = saveState();
@@ -808,7 +813,7 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
             return;
         }
         const uint64_t key = (static_cast<uint64_t>(sid) << 32) | fn;
-        const bool known = sid == 0x80000001 || sid == 0x80000006 || sid == 0x80000400 || (sid & 0xFFFFFFF0u) == 0x80000590u ||
+        const bool known = sid == 0x80000001 || sid == 0x80000006 || sid == 0x80000400 || sid == 0x80000901 || sid == 0x80000902 || sid == 0x80000903 || (sid & 0xFFFFFFF0u) == 0x80000590u ||
                            (sid == 0x80000003 && fn) || (sid == 0x046D046D && fn == 12) ||
                            ((sid == 0x80000100 || sid == 0x80000101 || sid == 0x8000010F || sid == 0x8000011F) && fn == 1);
         if (std::find(loggedRpcCalls_.begin(), loggedRpcCalls_.end(), key) == loggedRpcCalls_.end()) {
@@ -866,11 +871,20 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
                 if (text.size() >= 4) emit("[iop]   text: \"" + text + "\"\n");
             }
         }
-        if (recv && recvSize && recvSize <= 0x10000)
-            for (uint32_t i = 0; i < recvSize; i += 4) bus_.write32(recv + i, 0);
         uint32_t svcBuffer = 0;
         for (const auto& sv : iopServices_) if (sv.server == server) svcBuffer = sv.buffer;
         if (svcBuffer != lastRpcPayloadDest_) lastRpcPayload_.clear();
+        if (const double takes = cdCommandSeconds(sid, fn); takes >= 0) {
+            const uint64_t from = cdJobs_.empty() ? now() : std::max(now(), cdJobs_.back().due);
+            cdJobs_.push_back({from + static_cast<uint64_t>(takes * 59.94 * kCyclesPerFrame), sid, fn, recv, recvSize, server,
+                               {bus_.read32(src + 0x10), bus_.read32(src + 0x14), bus_.read32(src + 0x18), bus_.read32(src + 0x1C)},
+                               std::move(lastRpcPayload_), note, false});
+            lastRpcPayload_.clear();
+            lastRpcPayloadDest_ = 0;
+            return;
+        }
+        if (recv && recvSize && recvSize <= 0x10000)
+            for (uint32_t i = 0; i < recvSize; i += 4) bus_.write32(recv + i, 0);
         iopRpcCall(sid, fn, recv, recvSize);
         noteRpcDone(note, recv, recvSize);
         lastRpcPayload_.clear();
@@ -987,6 +1001,13 @@ void System::setupIopKernel() {
     iopk_->log = [this](const std::string& s) { emit(s); };
     iopk_->eeMemory = [this](uint32_t addr, uint32_t n) { dmaWatch("IOP access", addr, n, 0); return bus_.hostPointer(addr & 0x1FFFFFFF, n); };
     iopk_->readSectors = [this](uint32_t lsn, uint32_t n, uint8_t* out) { return disc_ && disc_->readSectors(lsn, n, out); };
+    iopk_->readSectorAs = [this](uint32_t lsn, uint32_t bytes, uint8_t* out) { return disc_ && disc_->readAs(lsn, bytes, out); };
+    iopk_->tableOfContents = [this] {
+        return disc_ ? disc_->tableOfContents(iso_ && iso_->dualLayer(), iso_ ? iso_->layer1Start() : 0) : std::vector<uint8_t>();
+    };
+    iopk_->discType = disc_ && !disc_->isDvd() ? 0x12 : 0x14;
+    if (const char* real = std::getenv("PS2_DISC_REAL"); real && *real == '1') drive_.likeConsole = true;    // for tests
+    iopk_->drive.likeConsole = drive_.likeConsole;
     iopk_->dualLayer = iso_ && iso_->dualLayer();
     iopk_->sio2.readPad = [this](int port, uint32_t& buttons, uint32_t& sticks) {      // one DualShock 2, in port 1
         buttons = padState.load(std::memory_order_relaxed) & 0xFFFF;
@@ -1452,9 +1473,14 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
         default: result(1); return true;                // actuators, vref, end...
         }
     }
+    case 0x80000901: case 0x80000902: case 0x80000903:  // multitap: open port, close port, is one there? { port, answer }
+        reply32(0, payload32(0));
+        reply32(4, sid == 0x80000903 ? 0 : 1);
+        return true;
     case 0x80000400: {                                  // memory cards (MCSERV.IRX)
         std::vector<uint8_t> out(recvSize);
         if (!memcards.call(fn, lastRpcPayload_, out)) return false;
+        fn = MemoryCards::commandNumber(fn);
         if (fn != 1 && mcLogged_ < 400) {               // every card operation except the constant "is a card there?" polls
             ++mcLogged_;
             int32_t res = 0;
@@ -1489,6 +1515,7 @@ const char* System::iopServiceName(uint32_t sid) {
     case 0x80000006: return "module loader";
     case 0x80000100: case 0x80000101: case 0x8000010F: case 0x8000011F: return "controllers";
     case 0x80000400: return "memory cards";
+    case 0x80000900: case 0x80000901: case 0x80000902: case 0x80000903: return "multitap";
     case 0x80000592: return "CD/DVD init";
     case 0x80000593: return "CD/DVD commands";
     case 0x80000595: return "CD/DVD reads";
@@ -1512,9 +1539,26 @@ void System::queueIopReply(uint32_t cid, const std::vector<uint32_t>& payload) {
     iopReplies_.push_back(pkt);
 }
 
+// Carries out the drive commands that are due and answers them.
+void System::finishCdJobs() {
+    while (!cdJobs_.empty() && now() >= cdJobs_.front().due) {
+        CdJob j = std::move(cdJobs_.front());
+        cdJobs_.pop_front();
+        std::swap(lastRpcPayload_, j.payload);                  // (another call's may be waiting there)
+        if (j.recv && j.recvSize && j.recvSize <= 0x10000)
+            for (uint32_t i = 0; i < j.recvSize; i += 4) bus_.write32(j.recv + i, 0);
+        iopRpcCall(j.sid, j.fn, j.recv, j.recvSize);
+        std::swap(lastRpcPayload_, j.payload);
+        if (j.aborted) cdLastError_ = 1;
+        noteRpcDone(j.note, j.recv, j.recvSize);
+        queueIopReply(0x80000008, {j.head[0], j.head[1], j.head[2], j.head[3], 0x8000000Au, j.server, 0, 0});
+    }
+}
+
 // Delivers the next IOP reply once the EE has handled the previous one (its SIF0
 // interrupt bit was acknowledged). Called between CPU slices, never mid-syscall.
 void System::processIopReplies() {
+    if (!cdJobs_.empty()) finishCdJobs();
     if (iopReplies_.empty() || !eeCmdBuffer_ || (dmacStat_ & (1u << 5))) return;
     const std::vector<uint32_t> pkt = iopReplies_.front();
     iopReplies_.erase(iopReplies_.begin());
@@ -1613,6 +1657,15 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         if (enable) deliverPendingIntc();
         break; }
 
+    case 0x5C: case 0x5D: case 0x5E: case 0x5F: {       // Enable / Disable one IntcHandler / DmacHandler(cause, id)
+        bool found = false;
+        for (Handler& h : handlerList(num >= 0x5E, arg(0))) if (h.id == arg(1)) { h.enabled = !(num & 1); found = true; }
+        ret(found ? 1 : 0);
+        if (found && !(num & 1)) deliverPendingIntc();
+        break; }
+    case 0x0D: case 0x0E: case 0x0F: ret(0); break;     // SetVTLBRefillHandler, SetVCommonHandler...: only for crashes
+    case 0x27: case 0x28: ret(0); break;
+    case 0x4C: case 0x4D: case 0x4E: case 0x4F: case 0x80: ret(0); break;   // fine adjustment of the picture's position
     case 0x4B:                                          // GetOsdConfigParam(ptr): English, 4:3, default settings
         bus_.write32(arg(0), 1u << 16);                 // language field: 1 = English
         break;

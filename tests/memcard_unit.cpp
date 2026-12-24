@@ -54,6 +54,14 @@ int main() {
     check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/BASLUS-21355/*")) == 3, "getdir lists . .. SAVE.DAT");
     check(std::strcmp(reinterpret_cast<char*>(&ee[0x5000 + 2 * 64 + 32]), "SAVE.DAT") == 0, "getdir name");
     check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/*")) == 1, "root lists the save folder");
+    // The same through the numbers of the early libraries, which also have a smaller block for extra answers.
+    ee[0x6000 + 48] = 0xAA;
+    check(call(mc, 0x78, desc(0, 0, 1, 1, 1, 0, 0x6000)) == 0 && ee[0x6000] == 2 && ee[0x6000 + 48] == 0xAA, "early get info");
+    const int early = call(mc, 0x71, nameParam(0, 1, 0, 0, "/BASLUS-21355/SAVE.DAT"));
+    std::memset(&ee[0x3000], 0, 64);
+    check(early > 0 && call(mc, 0x75, desc(early, 0, 0, 6, 0, 0, 0)) == 6 && call(mc, 0x73, desc(early, 0, 100, 0, 0, 0x3000, 0x4000)) == 33, "early open, seek, read");
+    check(std::memcmp(&ee[0x3000], text + 6, 33) == 0 && call(mc, 0x72, desc(early, 0, 0, 0, 0, 0, 0)) == 0, "early data, close");
+    check(call(mc, 0x76, nameParam(0, 0, 8, 0x5000, "/BASLUS-21355/*")) == 3 && call(mc, 0x70, desc(0, 0, 0, 0, 0, 0, 0)) == 0, "early getdir, init");
     // Midnight Club 3 only saves over a save whose folder date is still the one it saw when
     // loading (or after its last save): the date moves when something is written, never else.
     const std::string host = root + "/slot1/BASLUS-21355/SAVE.DAT";

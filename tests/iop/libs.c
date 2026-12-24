@@ -51,6 +51,18 @@ static int padCommand(int ports, int bytes, int cmd, int a, int b, int c) {
 }
 static struct { char name[56]; unsigned version; int id; unsigned entry, gp, text, textSize, dataSize, bssSize, none[2]; } status;
 
+// A server that fetches its requests itself, the way some drivers do; the test calls it.
+int SleepThread(), CreateEventFlag(), WaitEventFlag(), PollEventFlag(), sceCdSC(), sceCdRE(), sceCdNop(), sceCdstm0Cb(), sceCdGetError(), sceCdGetToc(), sceCdDiskReady();
+int sceSifSetRpcQueue(), sceSifRegisterRpc(), sceSifGetNextRequest(), sceSifExecRequest();
+static unsigned queue[16], serverData[32], serverBuf[16], serverReply[4]; static volatile int streamed;
+static void* onRequest(int fn, unsigned* data, int size) { DelayThread(300); serverReply[0] = fn * 1000 + data[0] + size; return serverReply; }
+static void server(void* a) {
+    (void)a; sceSifSetRpcQueue(queue, GetThreadId());
+    sceSifRegisterRpc(serverData, 0x1234, onRequest, serverBuf, 0, 0, queue);
+    for (;;) { int r; while ((r = sceSifGetNextRequest(queue))) sceSifExecRequest(r); SleepThread(); }
+}
+static void onStream(int x) { (void)x; ++streamed; }
+
 int _start(int argc, char** argv) {
     struct { unsigned attr, option; } mb = {0, 0}, mbp = {4, 0};
     struct { unsigned attr, option; void* entry; unsigned stack, prio; } th = {0x02000000, 0, receiver, 0x800, 20};
@@ -104,6 +116,17 @@ int _start(int argc, char** argv) {
     CHECK(padCommand(1, 21, 0x42, 0, 0, 0) == 1 && back[1] == 0x79 && back[5] == 0x11 && back[8] == 0x44 && back[15] == 0xFF && back[16] == 0);
     { int ids[4], n = 0; CHECK(GetModuleIdList(ids, 4, &n) == 1 && n == 1 && ReferModuleStatus(ids[0], &status) == 0 && status.id == ids[0]);
       CHECK(status.name[0] == 't' && (unsigned)_start >= status.text && (unsigned)_start < status.text + status.textSize && ReferModuleStatus(99, &status) == -202); }
+    // What Sony's streaming driver does with the drive: its own callback, its own kind of read, the event flag.
+    { int err = 9, bits = 0, flag = sceCdSC(-11, &err); static unsigned char toc[2064]; cdDone = 0;
+      CHECK(flag > 0 && PollEventFlag(flag, 1, 0, &bits) == 0 && sceCdSC(-1, &err) == 0 && err == 0);
+      sceCdstm0Cb(onStream); CHECK(sceCdSC(1, &err) == 1 && sceCdSC(-1, &err) == 1);
+      CHECK(sceCdRE(6, 1, buf, 0) == 1 && PollEventFlag(flag, 1, 0, &bits) != 0 && sceCdDiskReady(1) == 6);
+      CHECK(WaitEventFlag(flag, 1, 0, &bits) == 0); DelayThread(100); CHECK(streamed == 1 && !cdDone && buf[0] == 6);
+      CHECK(sceCdNop() == 1); DelayThread(1000); CHECK(streamed == 2); sceCdSC(0, &err);
+      CHECK(sceCdRead(6, 1, buf, 0) == 1 && sceCdSync(0) == 0); DelayThread(100); CHECK(streamed == 2 && cdDone == 1);
+      CHECK(sceCdRead(0x7000000, 1, buf, 0) == 1 && sceCdSync(0) == 0 && sceCdGetError() == 0x30);
+      CHECK(sceCdGetToc(toc) == 1 && toc[1] == 0x55); }
+    th.entry = server; th.prio = 9; StartThread(CreateThread(&th), 0);
     printf(ok ? "libraries ok\n" : "libraries FAILED\n");
     return ok ? 0 : 2;
 }

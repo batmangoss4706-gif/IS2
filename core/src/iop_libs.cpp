@@ -55,7 +55,7 @@ void IopKernel::libLoadcore(int fn) {
     switch (fn) {
     case 4: case 5: ret(0); break;                              // FlushIcache / FlushDcache
     case 6: registerExports(arg(0)); ret(KE_OK); break;         // RegisterLibraryEntries
-    case 7: ret(KE_OK); break;                                  // ReleaseLibraryEntries
+    case 7: case 8: case 9: case 11: case 13: case 14: case 15: case 16: case 17: case 20: ret(KE_OK); break;   // ReleaseLibraryEntries, (un)link, locks...
     case 10: registerExports(arg(0)); ret(KE_OK); break;        // RegisterNonAutoLinkEntries
     case 12: ret(0); break;                                     // QueryBootMode
     case 21: ret(0); break;                                     // SetCacheCtrl
@@ -608,8 +608,18 @@ void IopKernel::libSifcmd(int fn) {
         const uint32_t cd = arg(0), fn2 = arg(1), mode = arg(2), send = arg(3), ssize = arg(4);
         const uint32_t recv = arg(5), rsize = arg(6), endf = arg(7), endp = arg(8);
         const uint32_t server = cpu.read32(cd + 36), buf = cpu.read32(cd + 20);
-        if (const Server* local = serverByAddr(server)) {       // IOP -> IOP: not expected; answer empty
-            (void)local; ret(0); break;
+        if (const Server* local = serverByAddr(server)) {       // from module to module, without the EE
+            std::vector<uint8_t> payload(ssize);
+            for (uint32_t i = 0; i < ssize; ++i) payload[i] = cpu.read8(send + i);
+            Thread* c = cur();
+            eeCalls_[cd] = EeCall{c ? c->id : 0, false, endf, endp, cpu.gpr[28]};
+            ret(0);
+            if (c && !(mode & 1)) block(Wait::EeRpc, static_cast<int>(cd));
+            rpcCall(local->sid, fn2, payload, rsize, [this, cd, recv, rsize, server](const std::vector<uint8_t>& r) {
+                for (uint32_t i = 0; recv && i < rsize && i < r.size(); ++i) cpu.write8(recv + i, r[i]);
+                rpcEndFromEe({0, 0, 0, 0, 0, 0, 0, cd, 0x8000000Au, server, 0, 0});
+            });
+            break;
         }
         if (ssize && buf && eeMemory)
             if (uint8_t* ee = eeMemory(buf, ssize)) for (uint32_t i = 0; i < ssize; ++i) ee[i] = cpu.read8(send + i);
@@ -638,10 +648,29 @@ void IopKernel::libSifcmd(int fn) {
         Thread* c = cur();
         if (!c) { ret(0); break; }
         queueThread_[q] = c->id;
+        if (std::find(loopQueues_.begin(), loopQueues_.end(), q) == loopQueues_.end()) loopQueues_.push_back(q);
         if (!rpcQueues_[q].empty()) serveRpc(q, *c, cpu.save(), true);
         else block(Wait::Rpc, static_cast<int>(q));
         break; }
-    case 20: ret(0); break;                                     // sceSifGetNextRequest (none outside RpcLoop)
+    // Servers that don't sit in sceSifRpcLoop: woken up by a request, they fetch and run it themselves.
+    case 20: {                                                  // sceSifGetNextRequest(q) -> the server it is for, or 0
+        const auto q = rpcQueues_.find(arg(0));
+        ret(q != rpcQueues_.end() && !q->second.empty() ? q->second.front().sd : 0);
+        break; }
+    case 21: {                                                  // sceSifExecRequest(server)
+        const Server* sv = serverByAddr(arg(0));
+        if (!sv || rpcQueues_[sv->queue].empty()) { ret(0); break; }
+        const Server server = *sv;
+        auto req = std::make_shared<RpcRequest>(std::move(rpcQueues_[server.queue].front()));
+        rpcQueues_[server.queue].pop_front();
+        for (size_t i = 0; i < req->payload.size(); ++i) cpu.write8(server.buf + static_cast<uint32_t>(i), req->payload[i]);
+        callOnThread(server.func, {req->fn, server.buf, static_cast<uint32_t>(req->payload.size()), 0}, cpu.gpr[28], [this, req](uint32_t data) {
+            std::vector<uint8_t> out(req->recvSize);
+            if (data) for (uint32_t i = 0; i < req->recvSize; ++i) out[i] = cpu.read8(data + i);
+            if (req->reply) req->reply(out);
+            ret(0);
+        });
+        break; }
     case 23: {                                                  // sceSifGetOtherData(rd, src(EE), dst(IOP), size, mode)
         const uint32_t src = arg(1), dst = arg(2), size = arg(3);
         if (uint8_t* ee = eeMemory ? eeMemory(src, size) : nullptr)
@@ -662,22 +691,40 @@ void IopKernel::libCdvdman(int fn) {
     case 5: case 7: case 15: case 38:                           // standby / seek / stop / pause
         if (cdReason_) { ret(0); break; }
         ret(1);
-        cdStart(fn == 7 ? 4 : fn == 5 ? 5 : fn == 15 ? 3 : 6, 0);
+        cdError_ = 0;
+        cdStart(fn == 7 ? 4 : fn == 5 ? 5 : fn == 15 ? 6 : 7, fn == 7 ? drive.seconds(arg(0), 0, discType == 0x14) : 0.0002);
         break;
-    case 6: case 62: {                                          // sceCdRead(lsn, sectors, buf, mode)
-        const uint32_t lsn = arg(0), n = arg(1), buf = arg(2);
-        if (cdReason_) { ret(0); break; }                       // still busy: drivers ask again
-        ++cdReads_;
-        if (log && cdReads_ <= 12) {
-            char b[160];
-            std::snprintf(b, sizeof b, "[iop] sceCdRead(lsn %u, %u sectors) into IOP 0x%05X\n", lsn, n, buf & 0x1FFFFF);
-            log(b);
+    case 6: case 62: case 76: case 114:                         // sceCdRead, Read0, ReadFull, RE (lsn, sectors, buf, mode)
+        ret(cdRead(arg(0), arg(1), arg(2), arg(3)) ? 1 : 0);
+        break;
+    case 46:                                                    // sceCdNop
+        if (cdReason_) { ret(0); break; }
+        ret(1);
+        cdStart(kCdNop, 0.0001);
+        break;
+    case 40: {                                                  // sceCdReadCDDA(lsn, sectors, buf, mode): whole sectors
+        if (cdReason_ || discType == 0x14 || !readSectorAs) { ret(0); break; }
+        const uint32_t layout = arg(3) > 0x1000 ? cpu.read8(arg(3) + 2) : 0, bytes = layout == 1 ? 2368 : layout == 2 ? 2448 : 2352;
+        std::vector<uint8_t> one(bytes);
+        bool ok = true;
+        for (uint32_t i = 0; i < arg(1) && ok; ++i) {
+            ok = readSectorAs(arg(0) + i, bytes, one.data());
+            for (uint32_t k = 0; k < bytes && ok; ++k) cpu.write8(arg(2) + i * bytes + k, one[k]);
         }
-        const bool ok = readDisc(lsn, n, buf);
-        ret(ok ? 1 : 0);
-        if (ok) cdStart(1, n);
+        cdError_ = ok ? 0 : 0x30;
+        ret(1);
+        cdStart(2, drive.seconds(arg(0), std::min(arg(1), 0x8000u), false));
         break; }
-    case 9: ret(1); break;                                      // sceCdGetToc
+    case 48: case 49: cdStreamCb_[fn - 48] = arg(0); cdStreamCbGp_[fn - 48] = cpu.gpr[28]; ret(0); break;   // sceCdstm0Cb / 1Cb
+    case 47: if (!cdBlock_) cdBlock_ = alloc(1024); ret(alloc(0x3000)); break;      // sceGetFsvRbuf
+    case 50: libCdSC(arg(0), arg(1)); break;                    // sceCdSC
+    case 9: case 19: {                                          // sceCdGetToc(buffer) / GetToc2(buffer, status)
+        const std::vector<uint8_t> toc = tableOfContents ? tableOfContents() : std::vector<uint8_t>();
+        for (uint32_t i = 0; i < toc.size(); ++i) cpu.write8(arg(0) + i, toc[i]);
+        if (fn == 19 && arg(1)) cpu.write32(arg(1), 0);
+        ret(1);
+        if (!cdReason_) cdStart(3, 0.0002);
+        break; }
     case 14: if (arg(1)) cpu.write32(arg(1), 0); ret(1); break; // sceCdTrayReq
     case 16: {                                                  // sceCdPosToInt(minute, second, sector as decimal digits)
         auto dec = [&](uint32_t a) { const uint32_t v = cpu.read8(a); return (v >> 4) * 10 + (v & 15); };
@@ -687,8 +734,8 @@ void IopKernel::libCdvdman(int fn) {
         const uint32_t v = arg(0) + 150, p = arg(1);
         cpu.write8(p, bcd(v / 4500)); cpu.write8(p + 1, bcd(v / 75 % 60)); cpu.write8(p + 2, bcd(v % 75));
         ret(p); break; }
-    case 39: cdBusyUntil_ = cycles_; ret(1); break;             // sceCdBreak
-    case 44: ret(0); break;                                     // sceCdGetReadPos
+    case 39: if (cdReason_) { cdBusyUntil_ = cycles_; cdError_ = 1; } ret(1); break;      // sceCdBreak: over at once, as aborted
+    case 44: ret(cdReason_ == 1 ? 0 : cdReadBytes_); break;     // sceCdGetReadPos
     case 56: stSize_ = arg(0); ret(1); break;                   // sceCdStInit(sectors, parts, buffer)
     case 59: stLsn_ = arg(0); ret(1); break;                    // sceCdStStart(lsn, mode)
     case 58: case 77: stLsn_ = arg(0); ret(1); break;           // sceCdStSeek
@@ -700,7 +747,7 @@ void IopKernel::libCdvdman(int fn) {
         ret(ok ? n : 0); break; }
     case 60: ret(stSize_); break;                               // sceCdStStat: everything is buffered
     case 61: case 67: case 68: ret(1); break;                   // sceCdStStop / Pause / Resume
-    case 8: ret(0); break;                                      // sceCdGetError
+    case 8: ret(cdError_); break;                               // sceCdGetError
     case 10: {                                                  // sceCdSearchFile(sceCdlFILE*, name)
         std::string name = readString(arg(1), 256);
         uint32_t lsn = 0, size = 0;
@@ -725,8 +772,11 @@ void IopKernel::libCdvdman(int fn) {
         block(Wait::Delay, 0);
         ret(0); break;
     case 12: ret(discType); break;                              // sceCdGetDiskType
-    case 13: ret(2); break;                                     // sceCdDiskReady: ready
-    case 21: ret(1); break;                                     // sceCdCheckCmd: accepted
+    case 13:                                                    // sceCdDiskReady(0: wait, 1: ask, 8: the drive's own bits)
+        if (arg(0) == 8) { ret(cdReason_ ? 0 : 0x40); break; }
+        if (!cdReason_ || arg(0) == 0) { ret(2); break; }
+        ret(6); break;
+    case 21: ret(cdReason_ ? 0 : 1); break;                     // sceCdCheckCmd: is the drive free?
     case 28: ret(cdReason_ == 1 ? 0x06 : 0x0A); break;          // sceCdStatus: reading, or spinning and ready
     case 37: { const uint32_t old = cdCallback_; cdCallback_ = arg(0); cdCallbackGp_ = cpu.gpr[28]; ret(old); break; }   // sceCdCallback
     case 75: ret(1); break;                                     // sceCdMmode
@@ -753,21 +803,26 @@ void IopKernel::libCdvdman(int fn) {
         bool ok = true;
         const uint32_t p = arg(0);
         uint32_t all = 0;
+        double takes = 0;
         for (uint32_t i = 0; i < 65 && ok; ++i) {
             const uint32_t lsn = cpu.read32(p + i * 12), n = cpu.read32(p + i * 12 + 4), to = cpu.read32(p + i * 12 + 8);
             if (lsn == 0xFFFFFFFFu || n == 0xFFFFFFFFu || to == 0xFFFFFFFFu) break;
             ok = readDisc(lsn, n, to & ~1u);
             all += n;
+            takes += drive.seconds(lsn, std::min(n, 0x8000u), discType == 0x14);
         }
-        ret(ok ? 1 : 0);
-        if (ok) cdStart(1, all);
+        cdError_ = ok ? 0 : 0x30;
+        cdReadBytes_ = all * 2048;
+        ret(1);
+        cdStart(1, takes);
         break; }
     case 73: case 78: ret(0); break;                            // power-off callbacks: none before
-    case 20: case 40: ret(0); break;                            // video discs, CD audio: can't be read
+    case 20: ret(0); break;                                     // video discs: can't be read
     case 90: ret(0x0A); break;                                  // sceCdStatus2
     // Settings, tray, power and drive tricks: done. (Drivers try again until these say so.)
     case 22: case 23: case 25: case 26: case 27: case 29: case 30: case 31: case 32: case 33: case 34: case 41: case 43:
-    case 45: case 46: case 50: case 51: case 52: case 54: case 55: case 63: case 64: case 65: case 69: case 71: case 72:
+    case 35: case 36: case 42: case 53: case 70: case 109: case 110: case 112: case 115: case 116: case 120: case 125:
+    case 45: case 51: case 52: case 54: case 55: case 63: case 64: case 65: case 69: case 71: case 72:
     case 74: case 79: case 80: case 81: case 82:
         for (int i = 0; i < 4; ++i) if (((fn == 41 || fn == 45 || fn == 52 || fn == 72 || fn == 74) && i == (fn == 74 || fn == 52 ? 0 : 1)) && arg(i) > 0x1000 && arg(i) < 0x200000) cpu.write32(arg(i), 0);
         ret(1); break;
@@ -1190,17 +1245,83 @@ bool IopKernel::readDisc(uint32_t lsn, uint32_t n, uint32_t buf) {
 // A disc command begins. Its data is there at once, but it is only reported as done a while
 // later, as on the console: drivers note that they started something after the call returns, and
 // would miss a callback that came before that.
-void IopKernel::cdStart(int reason, uint32_t sectors) {
-    cdBusyUntil_ = cycles_ + 7000 + 2500ull * std::min<uint32_t>(sectors, 512);     // about 0.2 ms, and 0.07 ms a sector
+void IopKernel::cdStart(int reason, double seconds) {
+    cdBusyUntil_ = cycles_ + std::max<uint64_t>(1000, static_cast<uint64_t>(seconds * 36864000.0));
     cdReason_ = reason;
+    if (auto e = events_.find(cdEvents_); e != events_.end()) e->second.bits &= ~1u;
 }
 
-// The command is through: the callback set with sceCdCallback gets to know.
+// The command is through: whoever waits for it gets to know, by the callback set with
+// sceCdCallback or, while a streaming driver has the drive, by that driver's own.
 void IopKernel::cdEvent() {
     if (!cdReason_ || cycles_ < cdBusyUntil_) return;
-    const uint32_t f = cdCallback_, gp = cdCallbackGp_;
     const int reason = std::exchange(cdReason_, 0);
-    if (f) deferredCalls_.push_back([this, f, gp, reason] { callInInterrupt(f, static_cast<uint32_t>(reason), 0, 0, gp, nullptr); });
+    setEventBits(cdEvents_, 0x29);
+    auto call = [this](uint32_t f, uint32_t gp, uint32_t arg) {
+        if (f) deferredCalls_.push_back([this, f, gp, arg] { callInInterrupt(f, arg, 0, 0, gp, nullptr); });
+    };
+    if (cdStreamFlag_ == 1 || cdStreamFlag_ == 2) call(cdStreamCb_[cdStreamFlag_ - 1], cdStreamCbGp_[cdStreamFlag_ - 1], 0);
+    else if (reason != kCdNop) call(cdCallback_, cdCallbackGp_, static_cast<uint32_t>(reason));
+}
+
+void IopKernel::setEventBits(int id, uint32_t bits) {
+    auto it = events_.find(id);
+    if (it == events_.end()) return;
+    it->second.bits |= bits;
+    checkEventWaiters(id);
+}
+
+// sceCdRead and its variants: `mode` points at { tries, spin, sector layout }.
+bool IopKernel::cdRead(uint32_t lsn, uint32_t n, uint32_t buf, uint32_t mode) {
+    if (cdReason_) return false;                                // still busy: drivers ask again
+    ++cdReads_;
+    if (log && cdReads_ <= 12) {
+        char b[160];
+        std::snprintf(b, sizeof b, "[iop] sceCdRead(lsn %u, %u sectors) into IOP 0x%05X\n", lsn, n, buf & 0x1FFFFF);
+        log(b);
+    }
+    const uint32_t layout = mode > 0x1000 && discType != 0x14 ? cpu.read8(mode + 2) : 0;
+    bool ok = true;
+    if ((layout == 1 || layout == 2) && readSectorAs) {
+        const uint32_t bytes = layout == 1 ? 2328 : 2340;
+        std::vector<uint8_t> one(bytes);
+        for (uint32_t i = 0; i < n && ok; ++i) {
+            ok = readSectorAs(lsn + i, bytes, one.data());
+            for (uint32_t k = 0; k < bytes && ok; ++k) cpu.write8(buf + i * bytes + k, one[k]);
+        }
+    } else if (n) ok = readDisc(lsn, n, buf);
+    cdError_ = ok ? 0 : 0x30;
+    cdReadBytes_ = ok ? n * 2048 : 0;
+    cdStart(1, drive.seconds(lsn, std::min(n, 0x8000u), discType == 0x14));
+    return true;
+}
+
+// The drive library's back door, for Sony's own streaming and file modules (which games carry on
+// their discs: CDVDSTM.IRX).
+void IopKernel::libCdSC(uint32_t code, uint32_t param) {
+    auto block = [&] { if (!cdBlock_) cdBlock_ = alloc(1024); return cdBlock_; };
+    auto put = [&](uint32_t v) { if (param) cpu.write32(param, v); };
+    switch (code) {
+    case 0xFFFFFFFFu: put(cdError_); ret(cdStreamFlag_); break;                 // the last error; who streams
+    case 0: case 1: case 2: put(cdError_); cdStreamFlag_ = code; ret(code); break;  // nobody / an IOP module / the EE streams
+    case 0xFFFFFFFEu: if (param) cdError_ = cpu.read32(param) & 0xFF; ret(cdError_); break;
+    case 0xFFFFFFFDu: case 0xFFFFFFFCu: ret(0); break;                          // no second read, no key
+    case 0xFFFFFFF8u: ret(1); break;                                            // spin speed
+    case 0xFFFFFFF7u: ret(0x0230); break;                                       // library version
+    case 0xFFFFFFF6u: ret(param ? cpu.read32(param) : 0); break;                // the EE is at work
+    case 0xFFFFFFE7u: case 0xFFFFFFF5u:                                         // the event flag set when a command is through
+        if (!events_.count(cdEvents_)) { cdEvents_ = nextId_++; events_[cdEvents_] = EventFlag{cdReason_ ? 0x28u : 0x29u, 2, 0, {}}; }
+        ret(static_cast<uint32_t>(cdEvents_)); break;
+    case 0xFFFFFFF4u: case 0xFFFFFFF3u: ret(1); break;                          // the right kind of disc
+    case 0xFFFFFFF2u: put(block()); ret(0xFF); break;
+    case 0xFFFFFFF1u: ret(15000); break;                                        // time-outs, in ms
+    case 0xFFFFFFF0u: put(block() + 1020); ret(0xFF); break;
+    case 0xFFFFFFEFu: ret(5000); break;
+    case 0xFFFFFFEEu: ret(0); break;
+    case 0xFFFFFFEAu: ret(dualLayer ? 1 : 0); break;
+    case 0xFFFFFFE9u: ret(param ? cpu.read32(param) : 0); break;                // sector numbers are the same for both layers here
+    default: ret(0); break;
+    }
 }
 
 uint64_t IopKernel::nextTimedCall() const {
@@ -1451,6 +1572,10 @@ void IopKernel::rpcCall(uint32_t sid, uint32_t fn, const std::vector<uint8_t>& p
     if (t == threads_.end()) return;
     if (t->second.state == TS::Waiting && t->second.wait == Wait::Rpc && serving_.find(t->first) == serving_.end())
         serveRpc(s->queue, t->second, t->second.ctx, false);
+    else if (std::find(loopQueues_.begin(), loopQueues_.end(), s->queue) == loopQueues_.end()) {      // it fetches its requests itself
+        if (t->second.state == TS::Waiting && t->second.wait == Wait::Sleep) makeReady(t->second, 0);
+        else ++t->second.wakeups;
+    }
 }
 
 // Starts the server function `func(fn, buf, size)` on the queue's thread; it

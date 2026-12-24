@@ -18,6 +18,8 @@
     fn CreateThread, 4
     fn StartThread, 6
     fn DelayThread, 33
+    fn GetThreadId, 20
+    fn SleepThread, 24
     fn GetThreadCurrentPriority, 42
     fn SetAlarm, 35
     fn CancelAlarm, 37
@@ -62,6 +64,13 @@
     lib cdvdman
     fn sceCdRead, 6
     fn sceCdSync, 11
+    fn sceCdGetError, 8
+    fn sceCdGetToc, 9
+    fn sceCdDiskReady, 13
+    fn sceCdNop, 46
+    fn sceCdstm0Cb, 48
+    fn sceCdSC, 50
+    fn sceCdRE, 114
     fn sceCdCallback, 37
     fn sceCdReadClock, 24
     fn sceCdStInit, 56
@@ -106,4 +115,15 @@
     lib modload
     fn GetModuleIdList, 16
     fn ReferModuleStatus, 17
+    end
+    lib thevent
+    fn CreateEventFlag, 4
+    fn WaitEventFlag, 10
+    fn PollEventFlag, 11
+    end
+    lib sifcmd
+    fn sceSifRegisterRpc, 17
+    fn sceSifSetRpcQueue, 19
+    fn sceSifGetNextRequest, 20
+    fn sceSifExecRequest, 21
     end

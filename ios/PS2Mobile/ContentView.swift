@@ -15,6 +15,7 @@ struct ContentView: View {
     @AppStorage("eeCycleRate") private var eeCycleRate = 2.0
     @AppStorage("autoSkip") private var autoSkip = true
     @AppStorage("eeFast") private var eeBlocks = true
+    @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
     @AppStorage("vuLag") private var vuLag = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
@@ -57,7 +58,7 @@ struct ContentView: View {
         } message: { _ in
             Text("This game is paused. Continue where you left off, or start it over? Starting over loses anything you haven't saved in the game.")
         }
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
+        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setOriginalDiscSpeed(originalDiscSpeed) }
     }
 
     /// Shown over the menu while a compressed game is unpacked.

@@ -332,10 +332,11 @@ using ps2::AudioRing;
             }
             {
                 // Record each settings change in the session log.
-                char cfg[240];
-                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | picture %s%s\n",
+                char cfg[280];
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | picture %s%s\n",
                          self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.autoSkip ? "auto" : "off",
                          self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.gpuRaster ? " (3D hardware)" : "", self.vuLag ? "on" : "off",
+                         self.originalDiscSpeed ? "as on the console" : "quick",
                          _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "");
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
@@ -344,6 +345,7 @@ using ps2::AudioRing;
             if (_sys->eeBlocks() != (bool)self.eeBlocks) _sys->setEeBlocks(self.eeBlocks);
             if (_sys->vuLag() != (bool)self.vuLag) _sys->setVuLag(self.vuLag);
             _sys->setGpuRaster(self.gpuRaster);
+            _sys->setDiscSpeedLikeConsole(self.originalDiscSpeed);
             if (self.gpuRenderer && !_sys->gpuOn() && !_gpuFailed) {
                 std::string why;
                 if (!_sys->setGpu(true, &why)) {

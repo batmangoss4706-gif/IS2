@@ -379,6 +379,10 @@ private:
     std::vector<std::vector<uint32_t>> iopReplies_;
     void queueIopReply(uint32_t cid, const std::vector<uint32_t>& payload);
     void processIopReplies();
+public:
+    // Original drive speed instead of a quick one (some games only work with it).
+    void setDiscSpeedLikeConsole(bool on) { drive_.likeConsole = on; if (iopk_) iopk_->drive.likeConsole = on; }
+private:
     uint32_t dmacStat_ = 0;           // D_STAT channel status bits
     uint32_t waitingOnSema_ = 0;      // last semaphore the main thread blocked on (diagnostics)
     uint64_t iopRebootDoneAt_ = 0;    // cycle when a requested IOP reboot "finishes" (0 = none)
@@ -512,6 +516,12 @@ private:
     uint32_t iopHeapNext_ = 0;
     uint32_t nextModuleId_ = 0;
     uint32_t cdLastError_ = 0;
+    // Drive commands from the EE that take time: done, and answered, when they are due, in order.
+    struct CdJob { uint64_t due; uint32_t sid, fn, recv, recvSize, server; std::vector<uint32_t> head; std::vector<uint8_t> payload; size_t note; bool aborted; };
+    std::deque<CdJob> cdJobs_;
+    DriveTiming drive_;
+    double cdCommandSeconds(uint32_t sid, uint32_t fn);      // of the call in lastRpcPayload_; below 0: answered at once
+    void finishCdJobs();
     uint64_t cdReads_ = 0;
     std::vector<std::string> loadedModules_;
     // Fills the reply buffer for calls to services we implement. Returns true if handled.
@@ -550,7 +560,7 @@ private:
 
     // ---- HLE kernel state
     struct Sema { bool used = false; int32_t count = 0, max = 0, init = 0; uint32_t attr = 0, option = 0; };
-    struct Handler { uint32_t id, fn, arg, gp; };
+    struct Handler { uint32_t id, fn, arg, gp; bool enabled = true; };
     std::vector<Sema> semas_;
     std::vector<Handler> intcHandlers_[16];
     std::vector<Handler> dmacHandlers_[16];

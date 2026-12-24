@@ -327,6 +327,60 @@ bool Iso9660::mount(std::string* error) {
     return false;
 }
 
+bool Disc::readRaw(uint32_t lba, uint8_t* out) {
+    if (lba >= sectors_) return false;
+    if (rawSectorSize_ >= 2352 && dataOffset_ >= 16) {
+        std::vector<uint8_t> whole(rawSectorSize_);
+        if (!readAt(static_cast<uint64_t>(lba) * rawSectorSize_, whole.data(), rawSectorSize_)) return false;
+        std::memcpy(out, whole.data(), 2352);
+        return true;
+    }
+    static const uint8_t sync[12] = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0};
+    auto bcd = [](uint32_t v) { return static_cast<uint8_t>((v / 10) << 4 | v % 10); };
+    const uint32_t at = lba + 150;
+    std::memset(out, 0, 2352);
+    std::memcpy(out, sync, 12);
+    out[12] = bcd(at / 4500); out[13] = bcd(at / 75 % 60); out[14] = bcd(at % 75); out[15] = 2;    // address, mode 2
+    out[18] = out[22] = 8;                                      // form 1 data
+    return readSectors(lba, 1, out + 24);
+}
+
+bool Disc::readAs(uint32_t lba, uint32_t size, uint8_t* out) {
+    if (size <= kSectorSize) return readSectors(lba, 1, out);
+    uint8_t raw[2352];
+    if (!readRaw(lba, raw)) return false;
+    const uint32_t from = size == 2328 ? 24 : size == 2340 ? 12 : 0, n = std::min(size, 2352 - from);
+    std::memcpy(out, raw + from, n);
+    std::memset(out + n, 0, size - n);
+    return true;
+}
+
+std::vector<uint8_t> Disc::tableOfContents(bool dualLayer, uint32_t layer1Start) const {
+    std::vector<uint8_t> t(2064);
+    auto be32 = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) t[at + i] = static_cast<uint8_t>(v >> (24 - 8 * i)); };
+    if (isDvd()) {                                              // the disc's description: layers, first and last sector
+        const uint8_t kind[6] = {static_cast<uint8_t>(dualLayer ? 0x24 : 0x04), 0x02, 0xF2, 0x00, static_cast<uint8_t>(dualLayer ? 0x41 : 0x86),
+                                 static_cast<uint8_t>(dualLayer ? 0x95 : 0x72)};
+        std::memcpy(t.data(), kind, 6);
+        if (dualLayer) { t[14] = 0x71; be32(24, layer1Start + 0x30000 - 1); }
+        be32(16, 0x30000);
+        be32(20, sectors_ + 0x30000 - 1);
+        return t;
+    }
+    // CD: first track, last track, end of the disc, then every track (one, of data).
+    auto bcd = [](uint32_t v) { return static_cast<uint8_t>((v / 10) << 4 | v % 10); };
+    auto entry = [&](int i, uint8_t point, uint8_t m, uint8_t s2, uint8_t f) {
+        uint8_t* e = &t[static_cast<size_t>(i) * 10];
+        e[0] = 0x41; e[2] = point; e[7] = m; e[8] = s2; e[9] = f;
+    };
+    const uint32_t end = sectors_ + 150;
+    entry(0, 0xA0, 1, 0x20, 0);
+    entry(1, 0xA1, 1, 0, 0);
+    entry(2, 0xA2, bcd(end / 4500), bcd(end / 75 % 60), bcd(end % 75));
+    entry(3, 1, 0, 2, 0);
+    return t;
+}
+
 std::vector<DiscFile> Iso9660::list(const DiscFile& dir) {
     return list(dir, layer1_ && dir.lba >= layer1Start_ && dir.lba >= root1_.lba ? layer1Start_ : 0);
 }

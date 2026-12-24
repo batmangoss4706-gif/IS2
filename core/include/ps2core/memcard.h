@@ -31,7 +31,9 @@ public:
     std::function<void(const std::string&)> log;
 
     void reset();
-    // Handles one MCSERV RPC (XMCSERV numbering). `payload` is what the EE sent;
+    // Games built with early libraries number the commands differently (0x70 to 0x80).
+    static uint32_t commandNumber(uint32_t fn);
+    // Handles one MCSERV RPC (either numbering). `payload` is what the EE sent;
     // the reply goes to `reply` (recvSize bytes). Returns false for unknown calls.
     bool call(uint32_t fn, const std::vector<uint8_t>& payload, std::vector<uint8_t>& reply);
 

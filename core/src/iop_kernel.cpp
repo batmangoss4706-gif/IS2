@@ -35,7 +35,10 @@ void IopKernel::reset() {
     blocks_.push_back({kHeapStart, kRamSize - kHeapStart, false});
     threads_.clear(); current_ = -1; nextId_ = 1; readySeq_ = 0; needResched_ = false;
     semas_.clear(); events_.clear(); boxes_.clear(); pools_.clear(); alarms_.clear(); vblankHandlers_.clear(); nextVblank_ = 0;
-    cdBusyUntil_ = 0; cdReason_ = 0; cdCallback_ = stLsn_ = stSize_ = strtokNext_ = 0;
+    cdBusyUntil_ = 0; cdReason_ = 0; cdError_ = cdStreamFlag_ = cdReadBytes_ = 0; cdEvents_ = 0; cdBlock_ = 0; drive.head = 0;
+    for (int i = 0; i < 2; ++i) cdStreamCb_[i] = cdStreamCbGp_[i] = 0;
+    loopQueues_.clear();
+    cdCallback_ = stLsn_ = stSize_ = strtokNext_ = 0;
     handlers_.clear(); irqEnabled_ = 0; pendingIrqs_ = 0; intrEnabled_ = true; inInterrupt_ = false; intrStack_.clear();
     deferredCalls_.clear();
     for (HwTimer& t : timers_) t = HwTimer{};

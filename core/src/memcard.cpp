@@ -107,28 +107,39 @@ std::string MemoryCards::hostPath(int port, const std::string& psPath) const {
     return (fs::path(root) / (folder.empty() ? (port ? "slot2" : "slot1") : folder)).string() + psPath;
 }
 
+uint32_t MemoryCards::commandNumber(uint32_t fn) {
+    if (fn < 0x70 || fn > 0x80) return fn;
+    static constexpr uint8_t newer[17] = {0xFE, 0x02, 0x03, 0x05, 0x06, 0x04, 0x0D, 0x10, 0x01, 0x0F, 0x0A, 0x0C, 0x0E, 0x34, 0x35, 0x36, 0x11};
+    return newer[fn - 0x70];
+}
+
 bool MemoryCards::call(uint32_t fn, const std::vector<uint8_t>& in, std::vector<uint8_t>& reply) {
     // mcDescParam_t: { fd, port, slot, size, offset, origin, buffer, param, data[16] }
     // name params:   { port, slot, flags, maxent, table/curdir, name[1024] }
     auto result = [&](int32_t v) { put32(reply, 0, static_cast<uint32_t>(v)); };
+    const uint32_t endBytes = fn >= 0x70 && fn <= 0x80 ? 48 : 192;      // the early libraries' block for extra answers is smaller
+    fn = commandNumber(fn);
     const bool haveRoot = !root.empty();
     auto cardIn = [&](int port) { return haveRoot && port >= 0 && port < 2 && slotPresent[port] && !cardFolder[port].empty(); };
     switch (fn) {
     case 0xFE:                                                  // init
         result(kOk); put32(reply, 4, 0x0210); put32(reply, 8, 0x0210);
         return true;
-    case 0x14: case 0x0A: case 0x0E: case 0x10: case 0x11:      // priority / flush / set info / format / unformat
+    case 0x0A:                                                  // flush(fd)
+        result(handles_.count(static_cast<int>(rd32(in, 0))) ? kOk : kDenied);
+        return true;
+    case 0x14: case 0x0E: case 0x10: case 0x11: case 0x33:      // priority / set info / format / unformat / check
         result(kOk);
         return true;
     case 0x01: {                                                // get info
         const int port = static_cast<int>(rd32(in, 4)) & 1;
         const uint32_t param = rd32(in, 28);
         uint8_t ep[192] = {};
-        if (!cardIn(port)) { if (param) writeEe(param, ep, sizeof ep); result(kNoCard); return true; }
+        if (!cardIn(port)) { if (param) writeEe(param, ep, endBytes); result(kNoCard); return true; }
         fs::create_directories(hostPath(port, ""));
         const int32_t type = 2, freeClusters = 0x1F00, formatted = 1;   // a PS2 card, ~7.75 MB free
-        std::memcpy(ep + 0, &type, 4); std::memcpy(ep + 4, &freeClusters, 4); std::memcpy(ep + 144, &formatted, 4);
-        if (param) writeEe(param, ep, sizeof ep);
+        std::memcpy(ep + 0, &type, 4); std::memcpy(ep + 4, &freeClusters, 4); if (endBytes > 144) std::memcpy(ep + 144, &formatted, 4);
+        if (param) writeEe(param, ep, endBytes);
         result(infoSeen_[port] ? kOk : kChangedCard);           // first look: "a new card was inserted"
         infoSeen_[port] = true;
         return true; }
@@ -185,7 +196,7 @@ bool MemoryCards::call(uint32_t fn, const std::vector<uint8_t>& in, std::vector<
         writeEe(buffer, data.data(), got);
         it->second.pos += got;
         uint8_t ep[192] = {};                                   // nothing left to fix up for alignment
-        if (param) writeEe(param, ep, sizeof ep);
+        if (param) writeEe(param, ep, endBytes);
         result(static_cast<int32_t>(got));
         return true; }
     case 0x06: {                                                // write(fd, size, origin=head bytes, buffer, data[16])

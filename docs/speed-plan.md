@@ -330,3 +330,22 @@ From logs of five games that stopped at a still picture or said no controller wa
   that, never while interrupts are off. It used to be able to arrive before the driver had noted that it
   was reading, after which a streaming driver waits forever. A suspect for Vice City's freeze (no log yet).
 - A stopped game's report now ends with the last calls to the IOP and their answers.
+
+## The disc drive (24 Dec)
+
+One model of the drive for both processors (`DriveTiming` in `disc.h`), checked with the ps2sdk's own
+libcdvd on the EE side and `tests/iop/libs.c` on the IOP side:
+
+- Reads, seeks and the rest take time and are answered in order (`System::cdCommandSeconds`, `finishCdJobs`):
+  quick by default (0.3 ms, 0.03 ms a sector), or at the console's speed (Settings, "Original disc speed").
+  Until then the drive says it is reading, `sceCdSync` is busy, and a second read has to wait.
+- Reading past the end gives the console's read error; `sceCdBreak` ends a command as aborted; read
+  progress, table of contents, tray state.
+- CDs: 2328 and 2340 byte sectors with their headers, and CD audio from a raw image.
+- The second "is the drive ready" service (0x8000059C) said no. Vice City and Ratchet use it.
+- What Sony's streaming driver (CDVDSTM.IRX, on Vice City's and Dragon Ball's discs) needs from the
+  drive library: `sceCdSC`, `sceCdRE`, `sceCdNop`, its own callbacks and the event flag.
+
+Also: the memory card commands of early libraries (0x70 to 0x80), multitap services, IOP servers that
+fetch their own requests (`sceSifGetNextRequest` / `ExecRequest`), calls from module to module, and
+`Enable/DisableIntcHandler` and `...DmacHandler`.

@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "ps2core/disc.h"
 #include "ps2core/iop.h"
 #include "ps2core/sio2.h"
 #include "ps2core/spu2.h"
@@ -37,6 +38,9 @@ public:
     std::function<void(const std::string&)> log;
     std::function<uint8_t*(uint32_t eeAddr, uint32_t bytes)> eeMemory;     // EE RAM pointer
     std::function<bool(uint32_t lsn, uint32_t count, uint8_t* out)> readSectors;
+    std::function<bool(uint32_t lsn, uint32_t bytes, uint8_t* out)> readSectorAs;       // one sector in another layout (CDs)
+    std::function<std::vector<uint8_t>()> tableOfContents;
+    DriveTiming drive;
     std::function<bool(const std::string& path, uint32_t& lsn, uint32_t& size)> findFile;
     bool dualLayer = false; uint32_t layer1Start = 0;    // disc layout, for sceCdReadDvdDualInfo
     int admaLogged_ = 0;
@@ -164,8 +168,15 @@ private:
     uint32_t cdCallback_ = 0, cdCallbackGp_ = 0, stLsn_ = 0, stSize_ = 0;
     // The drive takes its time: a command is under way until cdBusyUntil_, then the callback runs.
     uint64_t cdBusyUntil_ = 0;
-    int cdReason_ = 0;
-    void cdStart(int reason, uint32_t sectors);
+    static constexpr int kCdNop = 100;
+    int cdReason_ = 0;                                          // SCECdFuncRead (1) and so on; 0: idle
+    uint32_t cdError_ = 0, cdStreamFlag_ = 0, cdReadBytes_ = 0;
+    uint32_t cdStreamCb_[2] = {}, cdStreamCbGp_[2] = {};        // the streaming driver's own callbacks
+    int cdEvents_ = 0; uint32_t cdBlock_ = 0;                   // event flag and memory handed out through sceCdSC
+    void cdStart(int reason, double seconds);
+    bool cdRead(uint32_t lsn, uint32_t n, uint32_t buf, uint32_t mode);
+    void libCdSC(uint32_t code, uint32_t param);
+    void setEventBits(int id, uint32_t bits);
     void cdEvent();
     bool readDisc(uint32_t lsn, uint32_t n, uint32_t buf);
     uint32_t strtokNext_ = 0;
@@ -226,6 +237,7 @@ private:
     std::map<uint32_t, int> queueThread_;                      // queue -> serving thread
     struct Serving { RpcRequest req; IopCpu::Context loop; };
     std::map<int, Serving> serving_;                           // thread -> request in progress
+    std::vector<uint32_t> loopQueues_;                         // served by sceSifRpcLoop; others fetch requests themselves
     void serveRpc(uint32_t queue, Thread& t, const IopCpu::Context& loop, bool running);
     uint32_t cmdPacketBuf_ = 0;
     struct EeCall { int thread; bool bind; uint32_t endFunc, endParam, gp; };

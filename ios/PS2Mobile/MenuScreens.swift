@@ -601,6 +601,7 @@ private struct SettingsScreen: View {
     @AppStorage("eeCycleRate") private var eeCycleRate = 2.0
     @AppStorage("autoSkip") private var autoSkip = true
     @AppStorage("eeFast") private var eeBlocks = true
+    @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
     @AppStorage("vuLag") private var vuLag = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
@@ -634,6 +635,11 @@ private struct SettingsScreen: View {
                     Text("Frames are only skipped when the graphics chip can't keep up.")
                 }
                 Section {
+                    Toggle("Original disc speed", isOn: $originalDiscSpeed)
+                } header: { Text("Disc") } footer: {
+                    Text("Loading takes as long as on the console. Try it for a game that freezes while loading.")
+                }
+                Section {
                     Toggle("Draw with the graphics chip", isOn: $gpuRenderer)
                     Toggle("Cool drawing (3D hardware)", isOn: $gpuRaster).disabled(!gpuRenderer)
                     Toggle("Fast processor engine", isOn: $eeBlocks)
@@ -661,6 +667,7 @@ private struct SettingsScreen: View {
         .onChange(of: gpuRenderer) { _, on in model.setGpuRenderer(on) }
         .onChange(of: gpuRaster) { _, on in model.setGpuRaster(on) }
         .onChange(of: eeBlocks) { _, on in model.setEeBlocks(on) }
+        .onChange(of: originalDiscSpeed) { _, on in model.setOriginalDiscSpeed(on) }
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }
     }
