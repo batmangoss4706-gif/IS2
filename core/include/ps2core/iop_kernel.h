@@ -180,8 +180,18 @@ private:
     std::function<void(uint32_t)> intrAfter_;
 
     // hardware timers (timrman)
-    struct HwTimer { bool used, running; uint32_t source, prescale, compare, handler, arg, gp; uint64_t next; };
+    struct HwTimer { bool used, running; uint32_t source, prescale, compare, handler, arg, gp; uint64_t next; uint32_t unit; };
     HwTimer timers_[6] = {};
+    // The six hardware counters themselves, for drivers that set them up by hand
+    // (SetTimerMode/SetTimerCompare with their own interrupt handler, or the registers).
+    struct RootCounter { uint32_t start = 0, mode = 0, target = 0; uint64_t since = 0, due = ~0ull; bool on = false; };
+    RootCounter counters_[6];
+    double counterRate(int i) const;                             // counts per IOP cycle
+    uint32_t counterValue(int i) const;
+    void counterSchedule(int i);
+    void counterWrite(int i, int reg, uint32_t v);
+    uint32_t counterRead(int i, int reg);
+    void counterEvents();
     void timerEvents();
 
     // libraries
@@ -194,7 +204,11 @@ private:
     // modules
     struct Module { int id; std::string name, internalName; uint32_t text, size, entry, gp, argBlock; };
     std::vector<Module> modules_;
-    int nextModuleId_ = 2;
+    int nextModuleId_ = 2, forcedModuleId_ = 0;
+    struct LoadedModule { std::string name; std::vector<uint8_t> image; };
+    std::map<int, LoadedModule> loadedModules_;                 // LoadModule done, StartModule still to come
+    bool moduleImage(const std::string& path, std::string& name, std::vector<uint8_t>& image);
+    void startModuleFor(const std::string& name, const std::vector<uint8_t>& image, const std::string& args, uint32_t result);
     std::map<int, std::function<void(int32_t, int32_t)>> pendingModuleDone_;   // start thread -> callback
 
     // SIF

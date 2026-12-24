@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "ps2core/iop_kernel.h"
 #include <algorithm>
+#include <utility>
 #include <cstdio>
 #include <cstring>
 
@@ -38,6 +39,8 @@ void IopKernel::reset() {
     handlers_.clear(); irqEnabled_ = 0; pendingIrqs_ = 0; intrEnabled_ = true; inInterrupt_ = false; intrStack_.clear();
     deferredCalls_.clear();
     for (HwTimer& t : timers_) t = HwTimer{};
+    for (RootCounter& c : counters_) c = RootCounter{};
+    loadedModules_.clear(); forcedModuleId_ = 0;
     libs_.clear();
     for (int i = 0; i < kNumHostLibs; ++i) libs_.push_back({kHostLibs[i], {}, true});
     modules_.clear(); nextModuleId_ = 2;
@@ -203,6 +206,7 @@ void IopKernel::run(uint64_t cycles) {
     const uint64_t end = cycles_ + cycles;
     while (cycles_ < end) {
         timerEvents();
+        counterEvents();
         hardwareEvents();
         while (cycles_ - spuCycles_ >= 768) { spu.tick(); spuCycles_ += 768; }   // 36.864 MHz / 48 kHz
         sdEvents();
@@ -222,6 +226,7 @@ void IopKernel::run(uint64_t cycles) {
             for (const auto& [id, t] : threads_)
                 if (t.state == TS::Waiting && t.wait == Wait::Delay) next = std::min(next, t.wakeAt);
             for (const HwTimer& t : timers_) if (t.used && t.running) next = std::min(next, t.next);
+            for (const RootCounter& c : counters_) next = std::min(next, c.due);
             for (uint64_t d : dmaDoneAt_) if (d) next = std::min(next, d);
             next = std::min(next, spuCycles_ + 768);
             if (intrEnabled_ && (!alarms_.empty() || !vblankHandlers_.empty())) next = std::min(next, nextTimedCall());
@@ -230,6 +235,7 @@ void IopKernel::run(uint64_t cycles) {
         }
         uint64_t slice = std::min<uint64_t>(end - cycles_, 2000);
         for (const HwTimer& t : timers_) if (t.used && t.running && t.next > cycles_) slice = std::min(slice, t.next - cycles_);
+        for (const RootCounter& c : counters_) if (c.due > cycles_) slice = std::min(slice, c.due - cycles_);
         if (!slice) slice = 1;
         const uint64_t n = cpu.run(slice);
         cycles_ += n ? n : 1;
@@ -299,6 +305,77 @@ void IopKernel::timerEvents() {
             else { tp->running = false; (void)period; }
         });
         return;
+    }
+}
+
+// Hardware counters 0-5 (0-2: 16 bits at 0x1F801100, 3-5: 32 bits at 0x1F801480).
+double IopKernel::counterRate(int i) const {
+    const uint32_t m = counters_[i].mode;
+    switch (i) {
+    case 0: return m & 0x100 ? 13500000.0 / 36864000.0 : 1.0;   // the pixel clock
+    case 1: case 3: return m & 0x100 ? 15734.0 / 36864000.0 : 1.0;   // lines of the picture
+    case 2: return m & 0x200 ? 1.0 / 8 : 1.0;
+    default: { static const double d[4] = {1.0, 1.0 / 8, 1.0 / 16, 1.0 / 256}; return d[(m >> 13) & 3]; }
+    }
+}
+
+uint32_t IopKernel::counterValue(int i) const {
+    const RootCounter& c = counters_[i];
+    if (!c.on) return 0;
+    const uint64_t v = c.start + static_cast<uint64_t>(static_cast<double>(cycles_ - c.since) * counterRate(i));
+    return i < 3 ? static_cast<uint32_t>(v & 0xFFFF) : static_cast<uint32_t>(v);
+}
+
+// When it next reaches its target or runs over (only if somebody could notice).
+void IopKernel::counterSchedule(int i) {
+    RootCounter& c = counters_[i];
+    c.due = ~0ull;
+    if (!c.on || !(c.mode & 0x38)) return;
+    const uint64_t full = i < 3 ? 0x10000ull : 0x100000000ull, v = counterValue(i);
+    const uint64_t target = c.target ? c.target : full;
+    uint64_t to = full;
+    if ((c.mode & 0x18) && v < target) to = std::min(full, target);
+    c.due = cycles_ + std::max<uint64_t>(1, static_cast<uint64_t>(static_cast<double>(to - v) / counterRate(i) + 0.999));
+}
+
+void IopKernel::counterWrite(int i, int reg, uint32_t v) {
+    RootCounter& c = counters_[i];
+    if (i < 3) v &= 0xFFFF;
+    if (reg == 0) { c.start = v; c.since = cycles_; }
+    else if (reg == 1) { c.mode = (v & 0x63FF) | 0x400; c.start = 0; c.since = cycles_; c.on = true; }   // starts from 0
+    else if (reg == 2) { c.start = counterValue(i); c.since = cycles_; c.target = v; }
+    counterSchedule(i);
+    cpu.stop();                                                 // the run loop plans around it
+}
+
+uint32_t IopKernel::counterRead(int i, int reg) {
+    RootCounter& c = counters_[i];
+    if (reg == 0) { notePoll(); return counterValue(i); }
+    if (reg == 2) return c.target;
+    const uint32_t m = c.mode;
+    c.mode &= ~0x1800u;                                         // reading clears "reached" and "ran over"
+    return m;
+}
+
+void IopKernel::counterEvents() {
+    static constexpr int irq[6] = {4, 5, 6, 14, 15, 16};
+    for (int i = 0; i < 6; ++i) {
+        RootCounter& c = counters_[i];
+        if (cycles_ < c.due) continue;
+        const uint64_t full = i < 3 ? 0x10000ull : 0x100000000ull, target = c.target ? c.target : full;
+        const uint64_t v = c.start + static_cast<uint64_t>(static_cast<double>(cycles_ - c.since) * counterRate(i) + 1e-6);
+        const bool hit = v >= target && v < target + full / 2 && !(c.start >= target), over = v >= full;
+        bool ask = false;
+        if (hit) { c.mode |= 0x800; ask |= (c.mode & 0x10) != 0; }
+        if (over) { c.mode |= 0x1000; ask |= (c.mode & 0x20) != 0; }
+        if (hit && (c.mode & 8)) c.start = static_cast<uint32_t>(v - target < target ? v - target : 0);   // back to 0 at the target
+        else c.start = static_cast<uint32_t>(over ? v - full : v);
+        c.since = cycles_;
+        if (ask) {
+            raiseIrq(irq[i]);
+            if (!(c.mode & 0x40)) c.mode &= ~0x30u;             // once only
+        }
+        counterSchedule(i);
     }
 }
 
@@ -384,7 +461,7 @@ bool IopKernel::loadModule(const std::string& name, const std::vector<uint8_t>& 
     std::string lower = internal;
     for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (hostProvides && hostProvides(lower)) {                  // a driver for hardware we stand in for
-        const int id = nextModuleId_++;
+        const int id = forcedModuleId_ ? std::exchange(forcedModuleId_, 0) : nextModuleId_++;
         modules_.push_back({id, name, internal, 0, 0, 0, 0, 0});
         if (log) log("[iop] " + name + " (" + internal + ") is built in\n");
         if (done) done(id, 0);
@@ -435,7 +512,7 @@ bool IopKernel::loadModule(const std::string& name, const std::vector<uint8_t>& 
             cpu.write32(at, w);
         }
     }
-    const int id = nextModuleId_++;
+    const int id = forcedModuleId_ ? std::exchange(forcedModuleId_, 0) : nextModuleId_++;
     linkImports(base, textSize, name);
     if (log) {
         char buf[200];

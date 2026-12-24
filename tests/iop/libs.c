@@ -16,6 +16,12 @@ static unsigned onAlarm(void* a) { alarms += (int)a; return alarms < 30 ? 36864 
 static int onVblank(void* a) { vblanks += (int)a; return 1; }
 static void onCd(int reason) { cdDone = reason; }
 static unsigned buf[1024];
+int setjmp(unsigned*) __attribute__((returns_twice)); void longjmp(unsigned*, int) __attribute__((noreturn));
+int AllocHardTimer(), FreeHardTimer(), SetTimerMode(), GetTimerStatus(), SetTimerCompare(), GetTimerCounter(), GetHardTimerIntrCode();
+int RegisterIntrHandler(), EnableIntr(), DisableIntr(), CpuInvokeInKmode(), GetThreadCurrentPriority(), sceCdReadClock(), dmac_ch_set_madr(), dmac_ch_get_madr();
+static unsigned jump[12]; static volatile int ticks;
+static int onTick(void* a) { ticks += *(int*)a; return 1; }
+static int add3(int a, int b, int c) { return a * 100 + b * 10 + c; }
 int open(const char*, int); int close(int); int read(int, void*, int); int lseek(int, int, int); int AddDrv(void*); int DelDrv(const char*);
 // A device driver: reading gives its unit number, and the read sleeps to check that it may block.
 struct DevFile { int mode, unit; void* device; void* priv; };
@@ -62,6 +68,14 @@ int _start(int argc, char** argv) {
     a = open("testdev7:/file", 1); CHECK(a > 0 && devPath == '/' && open("testdev:x", 1) == -2);
     CHECK(read(a, buf, 8) == 8 && buf[0] == 7 && buf[1] == 2 && lseek(a, 0, 0) == -48 && close(a) == 0 && read(a, buf, 8) == -9);
     CHECK(DelDrv("testdev") == 0 && !devOn && open("testdev:/file", 1) < 0);
+    { volatile int tries = 0; int j = setjmp(jump); if (j < 3) { ++tries; longjmp(jump, j + 1); } CHECK(j == 3 && tries == 3); }
+    CHECK(CpuInvokeInKmode(add3, 1, 2, 3) == 123 && GetThreadCurrentPriority() == 8);
+    // A counter set up by hand: 1/16 of the clock, back to 0 at 2304 (1 ms), an interrupt each time.
+    { static int one = 1; int t2 = AllocHardTimer(1, 32, 16), irq = GetHardTimerIntrCode(t2);
+      CHECK(t2 > 0 && irq == 16); RegisterIntrHandler(irq, 1, onTick, &one); EnableIntr(irq);
+      SetTimerCompare(t2, 2304); SetTimerMode(t2, 0x4058); DelayThread(20500); CHECK(ticks >= 19 && ticks <= 21);
+      CHECK((unsigned)GetTimerCounter(t2) < 2304); SetTimerMode(t2, 0); DisableIntr(irq, 0); a = ticks; DelayThread(5000); CHECK(ticks == a); FreeHardTimer(t2); }
+    dmac_ch_set_madr(4, 0x1234); CHECK(dmac_ch_get_madr(4) == 0x1234); CHECK(sceCdReadClock(buf) == 1 && (buf[1] >> 16 & 0xFF) >= 1);
     printf(ok ? "libraries ok\n" : "libraries FAILED\n");
     return ok ? 0 : 2;
 }

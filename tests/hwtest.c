@@ -1,0 +1,94 @@
+// Hardware that games lean on in different ways: waiting for DMA with BC0F/BC0T, VIF marks and
+// interrupts, PATH3 masking, pictures read back from the GS and interleaved DMA. Build: sdk/build.sh tests/bin/hwtest.elf tests/hwtest.c -mabi=n32
+#include "ps2host.h"
+typedef unsigned long long u64;
+#define REG64(a) (*(volatile u64*)(a))
+#define REG32(a) (*(volatile unsigned*)(a))
+#define SHOW(label, v) do { ps2_print(label ": "); ps2_print_int(v); ps2_print("\n"); } while (0)
+
+static u64 pkt[256] __attribute__((aligned(16))), tex[256] __attribute__((aligned(16)));
+static unsigned vif[256] __attribute__((aligned(16))), back[256] __attribute__((aligned(16)));
+static int n, t;
+static void ad(u64* p, int* i, unsigned reg, u64 v) { p[(*i)++] = v; p[(*i)++] = reg; }
+static void tag(u64* p, int* i, unsigned nloop, unsigned flg, u64 regs) {
+    p[(*i)++] = nloop | (1ull << 15) | ((u64)flg << 58) | (1ull << 60); p[(*i)++] = regs;
+}
+static void dma(unsigned base, void* p, unsigned qwc, unsigned chcr) {
+    REG32(base + 0x10) = (unsigned)(unsigned long)p; REG32(base + 0x20) = qwc; REG32(base) = chcr;
+}
+static int bc0(int which) {                                       // was the branch taken?
+    int r = 0;
+    if (which == 0) __asm__ volatile(".set push\n.set noreorder\n.word 0x41000002\nli %0, 2\nli %0, 1\n.set pop" : "=r"(r));   // bc0f +2
+    else __asm__ volatile(".set push\n.set noreorder\n.word 0x41010002\nli %0, 2\nli %0, 1\n.set pop" : "=r"(r));               // bc0t +2
+    return r == 2;                                                // skipped the last one
+}
+// One 8x8 picture in one colour to block 0x1000, as one GIF packet each for setup and data.
+static void upload(unsigned colour) {
+    tag(tex, &t, 4, 0, 0xE);
+    ad(tex, &t, 0x50, (0x1000ull << 32) | (1ull << 48)); ad(tex, &t, 0x51, 0); ad(tex, &t, 0x52, 8 | (8ull << 32)); ad(tex, &t, 0x53, 0);
+    tex[t - 10] &= ~(1ull << 15);                                 // setup and picture are one packet
+    tag(tex, &t, 32, 2, 0);
+    for (int i = 0; i < 64; ++i) tex[t++] = colour | ((u64)colour << 32);
+}
+// Copies block 0x1000 to `to` inside the GS (through VIF1 DIRECT).
+static void copyTo(unsigned to) {
+    if (n & 3) while ((n & 3) != 3) vif[n++] = 0;
+    else { vif[n++] = 0; vif[n++] = 0; vif[n++] = 0; }
+    vif[n++] = 0x50000005;
+    u64* p = (u64*)&vif[n]; int i = 0;
+    tag(p, &i, 4, 0, 0xE);
+    ad(p, &i, 0x50, 0x1000 | (1 << 16) | ((u64)to << 32) | (1ull << 48)); ad(p, &i, 0x51, 0); ad(p, &i, 0x52, 8 | (8ull << 32)); ad(p, &i, 0x53, 2);
+    n += i * 2;
+}
+static unsigned readBack(unsigned from) {
+    int i = 0;
+    tag(pkt, &i, 4, 0, 0xE);
+    ad(pkt, &i, 0x50, from | (1 << 16)); ad(pkt, &i, 0x51, 0); ad(pkt, &i, 0x52, 8 | (8ull << 32)); ad(pkt, &i, 0x53, 1);
+    dma(0x1000A000, pkt, i / 2, 0x101); while (REG32(0x1000A000) & 0x100) {}
+    dma(0x10009000, back, 16, 0x100); while (REG32(0x10009000) & 0x100) {}
+    for (int k = 1; k < 64; ++k) if (back[k] != back[0]) return 0xBAD;
+    return back[0];
+}
+
+int main(void) {
+    REG32(0x1000E020) = 1 << 2; REG32(0x1000E010) = 1 << 2;       // D_PCR: GIF; its status cleared
+    SHOW("GIF DMA not done: bc0f taken", bc0(0));
+    SHOW("GIF DMA not done: bc0t taken", bc0(1));
+    { int i = 0; tag(pkt, &i, 1, 0, 0xE); ad(pkt, &i, 0x3D, 0); dma(0x1000A000, pkt, i / 2, 0x101); }
+    SHOW("GIF DMA done: bc0f taken", bc0(0));
+    SHOW("GIF DMA done: bc0t taken", bc0(1));
+
+    // Two textures go to the same place; each has to be used before the next one arrives.
+    REG64(0x10005000) = 0x06008000ull; REG64(0x10005008) = 0;     // MSKPATH3 on, through the FIFO
+    t = 0; upload(0x11223344); upload(0x55667788);
+    dma(0x1000A000, tex, t / 2, 0x101);
+    n = 0;
+    vif[n++] = 0x06000000; vif[n++] = 0; vif[n++] = 0x06008000; vif[n++] = 0x13000000;    // one packet through, FLUSHA
+    copyTo(0x1100);
+    vif[n++] = 0x06000000; vif[n++] = 0; vif[n++] = 0x06008000; vif[n++] = 0x13000000;
+    copyTo(0x1200);
+    vif[n++] = 0x07001234; vif[n++] = 0x06000000; while (n & 3) vif[n++] = 0;             // MARK, PATH3 open again
+    dma(0x10009000, vif, n / 4, 0x101);
+    while (REG32(0x10003C30) != 0x1234) {}
+    SHOW("VIF1 mark arrived", (REG32(0x10003C00) >> 6) & 1);
+    SHOW("first texture", readBack(0x1100) == 0x11223344);
+    SHOW("second texture", readBack(0x1200) == 0x55667788);
+
+    REG64(0x10005000) = 0x80000000ull | 0x42; REG64(0x10005008) = 0;                      // NOP with an interrupt
+    while (!(REG32(0x1000F000) & 32)) {}
+    SHOW("VIF1 interrupt code", REG32(0x10003C80));
+    REG32(0x10003C10) = 8;                                        // go on
+    SHOW("interrupt flag cleared", ((REG32(0x10003C00) >> 11) & 1) == 0);
+
+    for (int i = 0; i < 64; ++i) back[i] = i;                     // take 1 quadword, leave out 3, take 1...
+    REG32(0x1000E030) = 3 | (1 << 16);
+    REG32(0x1000D480) = 0x100; dma(0x1000D400, back, 4, 0x108);
+    volatile unsigned* spr = (volatile unsigned*)0x70000100;
+    SHOW("interleaved to scratchpad", spr[0] == 0 && spr[4] == 16 && spr[8] == 32 && spr[12] == 48);
+    for (int i = 0; i < 64; ++i) back[i] = 0;
+    REG32(0x1000D080) = 0x100; dma(0x1000D000, back, 4, 0x108);
+    SHOW("interleaved back", back[16] == 16 && back[32] == 32 && back[48] == 48 && back[4] == 0);
+
+    ps2_print("done\n");
+    return 0;
+}

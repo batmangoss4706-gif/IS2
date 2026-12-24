@@ -2,6 +2,7 @@
 // import-table slots used by Sony's libraries (and PS2SDK).
 #include "ps2core/iop_kernel.h"
 #include <algorithm>
+#include <ctime>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -241,6 +242,19 @@ void IopKernel::libThbase(int fn) {
         cpu.write32(arg(1), static_cast<uint32_t>(us / 1000000)); cpu.write32(arg(2), static_cast<uint32_t>(us % 1000000));
         ret(KE_OK); break; }
     case 41: ret(0); break;
+    case 42: ret(c ? static_cast<uint32_t>(c->prio) : 0); break;    // GetThreadCurrentPriority
+    case 43: notePoll(); ret(static_cast<uint32_t>(cycles_)); break;   // GetSystemTimeLow
+    case 44: ret(KE_OK); break;                                 // ReferSystemStatus
+    case 46: ret(0x800); break;                                 // GetThreadStackFreeSize
+    case 47: {                                                  // GetThreadmanIdList(type, list, size, *count): threads
+        uint32_t n = 0;
+        if (arg(0) == 1) for (const auto& [id, t] : threads_) {
+            if (t.state == TS::Dead) continue;
+            if (n < arg(2)) cpu.write32(arg(1) + n * 4, static_cast<uint32_t>(id));
+            ++n;
+        }
+        if (arg(3)) cpu.write32(arg(3), n);
+        ret(std::min(n, arg(2))); break; }
     default: unknownCalls_.push_back(0x200 | fn); ret(0); break;
     }
 }
@@ -385,6 +399,11 @@ void IopKernel::libIntrman(int fn) {
     case 18: intrEnabled_ = arg(0) != 0; ret(KE_OK); break;     // CpuResumeIntr(state)
     case 23: ret(inInterrupt_ ? 1 : 0); break;                  // QueryIntrContext
     case 24: ret(intrStackTop_); break;
+    case 14: {                                                  // CpuInvokeInKmode(function, args...)
+        const uint32_t a[4] = {arg(1), arg(2), arg(3), arg(4)};
+        callOnThread(arg(0), a, cpu.gpr[28], nullptr);
+        break; }
+    case 15: case 16: ret(KE_OK); break;                        // Disable/EnableDispatchIntr
     default: unknownCalls_.push_back(0x500 | fn); ret(0); break;
     }
 }
@@ -484,6 +503,18 @@ void IopKernel::libSysclib(int fn) {
         ret(static_cast<uint32_t>(v)); break; }
     case 41: for (uint32_t i = 0; i < a2 / 4; ++i) cpu.write32(a0 + i * 4, a1); ret(a0); break;  // _wmemset
     case 40: for (uint32_t i = 0; i < a2 / 4; ++i) cpu.write32(a0 + i * 4, cpu.read32(a1 + i * 4)); ret(a0); break;
+    case 4: {                                                   // setjmp(buffer)
+        static constexpr int kept[12] = {31, 29, 30, 16, 17, 18, 19, 20, 21, 22, 23, 28};
+        for (uint32_t i = 0; i < 12; ++i) cpu.write32(a0 + i * 4, cpu.gpr[kept[i]]);
+        ret(0); break; }
+    case 5: {                                                   // longjmp(buffer, value): goes on where setjmp returned
+        static constexpr int kept[12] = {31, 29, 30, 16, 17, 18, 19, 20, 21, 22, 23, 28};
+        const uint32_t value = a1;
+        for (uint32_t i = 0; i < 12; ++i) cpu.gpr[kept[i]] = cpu.read32(a0 + i * 4);
+        IopCpu::Context x = cpu.save();
+        x.pc = x.gpr[31]; x.nextPc = x.pc + 4;
+        cpu.restore(x);
+        ret(value); break; }
     default: unknownCalls_.push_back(0x600 | fn); ret(0); break;
     }
 }
@@ -491,8 +522,16 @@ void IopKernel::libSysclib(int fn) {
 void IopKernel::libSifman(int fn) {
     switch (fn) {
     case 4: case 5: ret(0); break;                              // sceSifDma2Init / sceSifInit
-    case 7: {                                                   // sceSifSetDma(SifDmaTransfer_t*, count)
+    case 9: {                                                   // sceSifSetOneDma(source, destination, size, attributes)
+        const uint32_t src = arg(0), size = (arg(2) + 3) & ~3u;
+        if (uint8_t* ee = eeMemory ? eeMemory(arg(1), size) : nullptr) for (uint32_t b = 0; b < size; ++b) ee[b] = cpu.read8(src + b);
+        ret(1); break; }
+    case 7: case 32: {                                          // sceSifSetDma(SifDmaTransfer_t*, count[, called when done, argument])
         const uint32_t p = arg(0), n = arg(1);
+        if (fn == 32 && arg(2)) {
+            const uint32_t func = arg(2), data = arg(3), gp = cpu.gpr[28];
+            deferredCalls_.push_back([this, func, data, gp] { callInInterrupt(func, data, 0, 0, gp, nullptr); });
+        }
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t src = cpu.read32(p + i * 16), dst = cpu.read32(p + i * 16 + 4);
             const uint32_t size = (cpu.read32(p + i * 16 + 8) + 3) & ~3u;
@@ -506,7 +545,8 @@ void IopKernel::libSifman(int fn) {
     case 21: case 23: ret(0x10000); break;                      // MS / SM flags
     case 22: case 24: ret(0); break;
     case 29: ret(1); break;                                     // sceSifCheckInit
-    case 30: case 31: case 32: ret(0); break;
+    case 13: case 14: case 16: case 17: case 19: case 20: ret(0); break;   // nothing under way
+    case 30: case 31: ret(0); break;
     default: unknownCalls_.push_back(0x800 | fn); ret(0); break;
     }
 }
@@ -693,6 +733,33 @@ void IopKernel::libCdvdman(int fn) {
         const uint32_t fp = arg(0);
         cpu.write32(fp, lsn); cpu.write32(fp + 4, size);
         ret(1); break; }
+    case 24: {                                                  // sceCdReadClock(sceCdCLOCK*): Japan's time, two decimal digits per byte
+        const std::time_t now = std::time(nullptr) + 9 * 3600;
+        const std::tm* t = std::gmtime(&now);
+        auto bcd = [](int v) { return static_cast<uint8_t>((v / 10) << 4 | v % 10); };
+        const uint8_t out[8] = {0, bcd(t->tm_sec), bcd(t->tm_min), bcd(t->tm_hour), 0, bcd(t->tm_mday), bcd(t->tm_mon + 1), bcd(t->tm_year % 100)};
+        for (uint32_t i = 0; i < 8; ++i) cpu.write8(arg(0) + i, out[i]);
+        ret(1); break; }
+    case 66: {                                                  // sceCdReadChain({ lsn, sectors, address }[], mode)
+        bool ok = true;
+        const uint32_t p = arg(0);
+        for (uint32_t i = 0; i < 65 && ok; ++i) {
+            const uint32_t lsn = cpu.read32(p + i * 12), n = cpu.read32(p + i * 12 + 4), to = cpu.read32(p + i * 12 + 8);
+            if (lsn == 0xFFFFFFFFu || n == 0xFFFFFFFFu || to == 0xFFFFFFFFu) break;
+            ok = readDisc(lsn, n, to & ~1u);
+        }
+        ret(ok ? 1 : 0);
+        if (ok) cdDone(1);
+        break; }
+    case 73: case 78: ret(0); break;                            // power-off callbacks: none before
+    case 20: case 40: ret(0); break;                            // video discs, CD audio: can't be read
+    case 90: ret(0x0A); break;                                  // sceCdStatus2
+    // Settings, tray, power and drive tricks: done. (Drivers try again until these say so.)
+    case 22: case 23: case 25: case 26: case 27: case 29: case 30: case 31: case 32: case 33: case 34: case 41: case 43:
+    case 45: case 46: case 50: case 51: case 52: case 54: case 55: case 63: case 64: case 65: case 69: case 71: case 72:
+    case 74: case 79: case 80: case 81: case 82:
+        for (int i = 0; i < 4; ++i) if (((fn == 41 || fn == 45 || fn == 52 || fn == 72 || fn == 74) && i == (fn == 74 || fn == 52 ? 0 : 1)) && arg(i) > 0x1000 && arg(i) < 0x200000) cpu.write32(arg(i), 0);
+        ret(1); break;
     default: unknownCalls_.push_back(0xA00 | fn); ret(0); break;
     }
 }
@@ -826,6 +893,14 @@ void IopKernel::libIoman(int fn) {
         int64_t p = arg(2) == 0 ? off : arg(2) == 1 ? static_cast<int64_t>(f.pos) + off : static_cast<int64_t>(f.size) + off;
         f.pos = static_cast<uint32_t>(std::clamp<int64_t>(p, 0, f.size));
         ret(f.pos); break; }
+    case 16: {                                                  // getstat(name, { mode, attributes, size, times, size's upper half })
+        uint32_t lsn = 0, size = 0;
+        std::string path = readString(arg(0), 256);
+        if (const size_t colon = path.find(':'); colon != std::string::npos) path = path.substr(colon + 1);
+        if (!findFile || !findFile(path, lsn, size)) { ret(static_cast<uint32_t>(-2)); break; }
+        for (uint32_t i = 0; i < 40; i += 4) cpu.write32(arg(1) + i, 0);
+        cpu.write32(arg(1), 0x2000 | 0x124); cpu.write32(arg(1) + 8, size);
+        ret(0); break; }
     default: unknownCalls_.push_back(0xB00 | fn); ret(static_cast<uint32_t>(-1)); break;
     }
 }
@@ -834,17 +909,34 @@ void IopKernel::libTimrman(int fn) {
     auto timer = [&](uint32_t id) -> HwTimer* { return id >= 1 && id <= 6 && timers_[id - 1].used ? &timers_[id - 1] : nullptr; };
     switch (fn) {
     case 4: {                                                   // AllocHardTimer(source, size, prescale)
+        // The console's own choice: the first free counter with that clock, size and prescaler.
+        static constexpr struct { uint32_t sources, size, prescale; } kinds[6] = {{0xB, 16, 1}, {0xD, 16, 1}, {1, 16, 8}, {5, 32, 1}, {1, 32, 256}, {1, 32, 256}};
         int found = -1;
-        for (int i = 0; i < 6; ++i) if (!timers_[i].used) { found = i; break; }
+        for (int i : {2, 5, 4, 3, 0, 1})
+            if (found < 0 && !timers_[i].used && (kinds[i].sources & arg(0)) && kinds[i].size == arg(1) && kinds[i].prescale >= arg(2)) found = i;
+        for (int i = 0; i < 6 && found < 0; ++i) if (!timers_[i].used) found = i;
         if (found < 0) { ret(static_cast<uint32_t>(-150)); break; }
-        timers_[found] = HwTimer{true, false, arg(0), std::max<uint32_t>(arg(2), 1), 0, 0, 0, 0, 0};
+        timers_[found] = HwTimer{true, false, arg(0), std::max<uint32_t>(arg(2), 1), 0, 0, 0, 0, 0, 1};
+        counters_[found] = RootCounter{};
         ret(static_cast<uint32_t>(found + 1)); break; }
     case 5: ret(timer(arg(0)) ? 0 : static_cast<uint32_t>(-151)); break;
-    case 6: if (HwTimer* t = timer(arg(0))) *t = HwTimer{}; ret(0); break;
+    case 6: if (HwTimer* t = timer(arg(0))) *t = HwTimer{}; if (arg(0) >= 1 && arg(0) <= 6) counters_[arg(0) - 1] = RootCounter{}; ret(0); break;
+    // The counter's registers: SetTimerMode, GetTimerStatus, SetTimerCounter, SetTimerCompare, GetTimerCompare.
+    case 7: if (timer(arg(0))) counterWrite(static_cast<int>(arg(0)) - 1, 1, arg(1)); ret(0); break;
+    case 8: ret(timer(arg(0)) ? counterRead(static_cast<int>(arg(0)) - 1, 1) : 0); break;
+    case 9: if (timer(arg(0))) counterWrite(static_cast<int>(arg(0)) - 1, 0, arg(1)); ret(0); break;
+    case 11: if (timer(arg(0))) counterWrite(static_cast<int>(arg(0)) - 1, 2, arg(1)); ret(0); break;
+    case 12: ret(timer(arg(0)) ? counters_[arg(0) - 1].target : 0); break;
+    case 13: case 14: case 15: ret(0); break;                   // hold registers
+    case 17: ret(timer(arg(0)) ? counters_[arg(0) - 1].mode : static_cast<uint32_t>(-151)); break;
+    case 21: ret(0); break;                                     // SetOverflowHandler: 32 bits don't run over
     case 10: {                                                  // GetTimerCounter
         HwTimer* t = timer(arg(0));
+        if (t && counters_[arg(0) - 1].on) { ret(counterRead(static_cast<int>(arg(0)) - 1, 0)); break; }
         ret(t ? static_cast<uint32_t>(cycles_ / t->prescale) : 0); break; }
-    case 16: ret(arg(0) + 64); break;                           // GetHardTimerIntrCode (unused path)
+    case 16: {                                                  // GetHardTimerIntrCode
+        static constexpr uint32_t irq[6] = {4, 5, 6, 14, 15, 16};
+        ret(timer(arg(0)) ? irq[arg(0) - 1] : static_cast<uint32_t>(-151)); break; }
     case 20: {                                                  // SetTimerHandler(id, compare, handler, arg)
         HwTimer* t = timer(arg(0));
         if (!t) { ret(static_cast<uint32_t>(-151)); break; }
@@ -853,7 +945,7 @@ void IopKernel::libTimrman(int fn) {
     case 22: {                                                  // SetupHardTimer(id, source, mode, prescale)
         HwTimer* t = timer(arg(0));
         if (!t) { ret(static_cast<uint32_t>(-151)); break; }
-        t->source = arg(1); t->prescale = std::max<uint32_t>(arg(3), 1);
+        t->source = arg(1); t->prescale = std::max<uint32_t>(arg(3), 1); t->unit = 1;
         ret(0); break; }
     case 23: {                                                  // StartHardTimer
         HwTimer* t = timer(arg(0));
@@ -861,7 +953,10 @@ void IopKernel::libTimrman(int fn) {
         t->running = true;
         // source 1 = system clock; HLINE (4) ticks at ~15.7 kHz
         const uint64_t unit = t->source == 4 ? 2350 : 1;
-        t->prescale = static_cast<uint32_t>(std::max<uint64_t>(t->prescale, 1) * unit);
+        if (t->unit != unit) {                                  // (once, however often it is started)
+            t->prescale = static_cast<uint32_t>(std::max<uint64_t>(t->prescale / std::max<uint32_t>(t->unit, 1), 1) * unit);
+            t->unit = static_cast<uint32_t>(unit);
+        }
         t->next = cycles_ + static_cast<uint64_t>(std::max<uint32_t>(t->compare, 1)) * t->prescale;
         ret(0); break; }
     case 24: if (HwTimer* t = timer(arg(0))) t->running = false; ret(0); break;
@@ -1115,26 +1210,24 @@ bool IopKernel::timedCalls() {
     return false;
 }
 
-// Loading modules from a module. LoadStartModule(path, arg bytes, args, result*) waits for the start.
-void IopKernel::libModload(int fn) {
-    if (fn != 7) { unknownCalls_.push_back(0xF00 | static_cast<uint64_t>(fn)); ret(static_cast<uint32_t>(-1)); return; }
-    const std::string path = readString(arg(0), 256);
-    std::string args;
-    for (uint32_t i = 0; arg(2) && i < std::min<uint32_t>(arg(1), 252); ++i) args += static_cast<char>(cpu.read8(arg(2) + i));
-    const uint32_t result = arg(3);
+// A module file on the disc: its name without the folders, and its contents.
+bool IopKernel::moduleImage(const std::string& path, std::string& name, std::vector<uint8_t>& image) {
     const size_t colon = path.find(':'), slash = path.find_last_of("\\/:");
-    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    name = slash == std::string::npos ? path : path.substr(slash + 1);
     if (const size_t semi = name.find(';'); semi != std::string::npos) name.resize(semi);
     uint32_t lsn = 0, size = 0;
-    Thread* c = cur();
-    std::vector<uint8_t> image;
-    if (path.rfind("rom", 0) == 0) { if (result) cpu.write32(result, 0); ret(static_cast<uint32_t>(nextModuleId_++)); return; }
-    if (c && findFile && readSectors && findFile(colon == std::string::npos ? path : path.substr(colon + 1), lsn, size) && size) {
+    if (findFile && readSectors && findFile(colon == std::string::npos ? path : path.substr(colon + 1), lsn, size) && size) {
         image.resize((size + 2047) / 2048 * 2048);
         if (!readSectors(lsn, static_cast<uint32_t>(image.size() / 2048), image.data())) image.clear();
     }
-    if (image.empty()) { if (log) log("[iop] couldn't load " + path + "\n"); ret(static_cast<uint32_t>(-203)); return; }   // KE_NOFILE
-    const int thread = c->id;
+    if (image.empty() && log) log("[iop] couldn't load " + path + "\n");
+    return !image.empty();
+}
+
+// Starts a module for the calling thread, which waits until its start function is through.
+void IopKernel::startModuleFor(const std::string& name, const std::vector<uint8_t>& image, const std::string& args, uint32_t result) {
+    Thread* c = cur();
+    const int thread = c ? c->id : -1;
     auto finished = std::make_shared<std::pair<bool, uint32_t>>(false, 0);
     const bool ok = loadModule(name, image, args, [this, thread, result, finished](int32_t id, int32_t r) {
         if (result) cpu.write32(result, static_cast<uint32_t>(r));
@@ -1147,7 +1240,85 @@ void IopKernel::libModload(int fn) {
     ret(finished->second);
     if (!finished->first) block(Wait::EeRpc, -7);
 }
-void IopKernel::libDmacman(int fn) { unknownCalls_.push_back(0x1000 | fn); ret(0); }
+
+// Loading modules from a module: in one go (LoadStartModule) or in two steps.
+void IopKernel::libModload(int fn) {
+    auto bytes = [&](uint32_t n, uint32_t at) { std::string a; for (uint32_t i = 0; at && i < std::min<uint32_t>(n, 252); ++i) a += static_cast<char>(cpu.read8(at + i)); return a; };
+    std::string name;
+    std::vector<uint8_t> image;
+    switch (fn) {
+    case 5: case 6: {                                           // LoadModuleAddress / LoadModule(path): started later
+        const std::string path = readString(arg(0), 256);
+        const int id = nextModuleId_;
+        if (path.rfind("rom", 0) != 0 && !moduleImage(path, name, image)) { ret(static_cast<uint32_t>(-203)); break; }   // KE_NOFILE
+        ++nextModuleId_;
+        loadedModules_[id] = LoadedModule{name, std::move(image)};
+        ret(static_cast<uint32_t>(id)); break; }
+    case 9: case 10: {                                          // LoadModuleBufferAddress / LoadModuleBuffer(file in memory)
+        const uint32_t at = arg(0) & 0x1FFFFF;
+        const uint32_t n = std::min<uint32_t>(0x200000 - at, 512 * 1024);
+        const uint8_t* p = cpu.hostPointer(at, n);
+        if (!p || std::memcmp(p, "\x7F" "ELF", 4) != 0) { ret(static_cast<uint32_t>(-201)); break; }
+        const int id = nextModuleId_++;
+        loadedModules_[id] = LoadedModule{"module in memory", std::vector<uint8_t>(p, p + n)};
+        ret(static_cast<uint32_t>(id)); break; }
+    case 7: {                                                   // LoadStartModule(path, argument bytes, arguments, result*)
+        const std::string path = readString(arg(0), 256), args = bytes(arg(1), arg(2));
+        const uint32_t result = arg(3);
+        if (path.rfind("rom", 0) == 0) { if (result) cpu.write32(result, 0); ret(static_cast<uint32_t>(nextModuleId_++)); break; }
+        if (!cur() || !moduleImage(path, name, image)) { ret(static_cast<uint32_t>(-203)); break; }
+        startModuleFor(name, image, args, result);
+        break; }
+    case 8: {                                                   // StartModule(id, name, argument bytes, arguments, result*)
+        const int id = static_cast<int>(arg(0));
+        auto it = loadedModules_.find(id);
+        const std::string args = bytes(arg(2), arg(3));
+        const uint32_t result = arg(4);
+        if (it == loadedModules_.end()) { ret(static_cast<uint32_t>(-202)); break; }   // KE_UNKNOWN_MODULE
+        const LoadedModule m = std::move(it->second);
+        loadedModules_.erase(it);
+        if (m.image.empty()) { if (result) cpu.write32(result, 0); ret(static_cast<uint32_t>(id)); break; }   // the console's own: built in
+        forcedModuleId_ = id;
+        startModuleFor(m.name, m.image, args, result);
+        forcedModuleId_ = 0;
+        break; }
+    case 15: ret(0); break;                                     // IsIllegalBootDevice
+    case 22: { const int id = findModule(readString(arg(0), 64)); ret(id < 0 ? static_cast<uint32_t>(-202) : static_cast<uint32_t>(id)); break; }
+    case 28: ret(alloc(arg(1), static_cast<int>(arg(0)), arg(2) & 0x1FFFFF)); break;   // AllocLoadMemory
+    case 29: freeMem(arg(0)); ret(0); break;
+    default: unknownCalls_.push_back(0xF00 | static_cast<uint64_t>(fn)); ret(static_cast<uint32_t>(-1)); break;
+    }
+}
+// The DMA controller's registers, by channel (0-6 at 0x1F801080, 7-14 at 0x1F801500).
+void IopKernel::libDmacman(int fn) {
+    const uint32_t ch = arg(0), at = (ch < 7 ? 0x1F801080u + ch * 16 : 0x1F801500u + (ch - 7) * 16);
+    auto start = [&] { hwWrite32(at + 8, hwRead32(at + 8, 4) | 0x01000000u, 4); };
+    if (fn >= 4 && fn <= 11) {                                  // set/get MADR, BCR, CHCR, TADR
+        const uint32_t reg = at + static_cast<uint32_t>((fn - 4) / 2) * 4;
+        if (ch > 14) { ret(0); return; }
+        if (fn & 1) ret(hwRead32(reg, 4)); else { hwWrite32(reg, arg(1), 4); ret(0); }
+        return;
+    }
+    switch (fn) {
+    case 14: hwWrite32(0x1F8010F0, arg(0), 4); ret(0); break;
+    case 15: ret(hwRead32(0x1F8010F0, 4)); break;
+    case 16: hwWrite32(0x1F801570, arg(0), 4); ret(0); break;
+    case 17: ret(hwRead32(0x1F801570, 4)); break;
+    case 20: hwWrite32(0x1F8010F4, arg(0), 4); ret(0); break;
+    case 21: ret(hwRead32(0x1F8010F4, 4)); break;
+    case 22: hwWrite32(0x1F801574, arg(0), 4); ret(0); break;
+    case 23: ret(hwRead32(0x1F801574, 4)); break;
+    case 28:                                                    // sceSetSliceDMA(channel, address, block words, blocks, direction)
+        if (ch > 12) { ret(0); break; }
+        hwWrite32(at, arg(1) & 0xFFFFFF, 4);
+        hwWrite32(at + 4, (arg(2) & 0xFFFF) | arg(3) << 16, 4);
+        hwWrite32(at + 8, (arg(4) & 1) | 0x200 | (arg(4) & 1 ? 0 : 0x40000000u), 4);
+        ret(1); break;
+    case 32: if (ch < 15) start(); ret(0); break;               // sceStartDMA
+    case 33: case 34: case 35: ret(0); break;                   // priority, enable, disable: always enabled
+    default: unknownCalls_.push_back(0x1000 | fn); ret(0); break;
+    }
+}
 
 // ---------------------------------------------------------------- SIF RPC
 
@@ -1265,6 +1436,8 @@ uint32_t IopKernel::hwRead32(uint32_t addr, int size) {
     if (addr == 0x1F801570) return dpcr2_;
     if (addr == 0x1F801574) return dicr2_;
     if (addr == 0x1F801450) return 0;                           // IOP config
+    if ((addr >= 0x1F801100 && addr < 0x1F801130) || (addr >= 0x1F801480 && addr < 0x1F8014B0))
+        return counterRead(addr < 0x1F801400 ? (addr >> 4) & 3 : 3 + ((addr >> 4) & 3), (addr >> 2) & 3);
     if (std::find(unknownHw_.begin(), unknownHw_.end(), addr) == unknownHw_.end() && unknownHw_.size() < 64) {
         unknownHw_.push_back(addr);
         if (log) { char buf[96]; std::snprintf(buf, sizeof buf, "[iop] read of hardware 0x%08X\n", addr); log(buf); }
@@ -1289,6 +1462,10 @@ void IopKernel::hwWrite32(uint32_t addr, uint32_t value, int size) {
         const uint32_t mask = size >= 4 ? 0xFFFFFFFFu : (size == 2 ? 0xFFFFu : 0xFFu) << shift;
         dmaRegs_[ch][r] = (dmaRegs_[ch][r] & ~mask) | ((value << shift) & mask);
         if (r == 2 && (dmaRegs_[ch][2] & 0x01000000)) startSpuDma(ch);
+        return;
+    }
+    if ((addr >= 0x1F801100 && addr < 0x1F801130) || (addr >= 0x1F801480 && addr < 0x1F8014B0)) {
+        counterWrite(addr < 0x1F801400 ? (addr >> 4) & 3 : 3 + ((addr >> 4) & 3), (addr >> 2) & 3, value);
         return;
     }
     if (addr == 0x1F8010F0) { dpcr_ = value; return; }

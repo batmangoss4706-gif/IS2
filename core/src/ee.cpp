@@ -561,6 +561,16 @@ void EE::execCop0(uint32_t op) {
         cop0[RD(op)] = static_cast<uint32_t>(gpr[RT(op)].lo);
         if (RD(op) == 12 && onInterruptEnable) onInterruptEnable();
         break;
+    case 0x08: {                                                                             // BC0F / BC0T / BC0FL / BC0TL
+        const bool done = !dmaCondition || dmaCondition();
+        switch (RT(op)) {
+        case 0: branch(!done, op, false); break;
+        case 1: branch(done, op, false); break;
+        case 2: branch(!done, op, true); break;
+        case 3: branch(done, op, true); break;
+        default: fail("unknown BC0 instruction", op); break;
+        }
+        break; }
     case 0x10:                                                                               // CO: TLB ops, ERET, EI, DI
         switch (op & 0x3F) {
         case 0x18: {                                                                         // ERET

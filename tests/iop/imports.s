@@ -18,6 +18,7 @@
     fn CreateThread, 4
     fn StartThread, 6
     fn DelayThread, 33
+    fn GetThreadCurrentPriority, 42
     fn SetAlarm, 35
     fn CancelAlarm, 37
     end
@@ -51,6 +52,8 @@
     end
     lib sysclib
     fn strtok, 35
+    fn setjmp, 4
+    fn longjmp, 5
     end
     lib vblank
     fn RegisterVblankHandler, 8
@@ -59,6 +62,7 @@
     lib cdvdman
     fn sceCdRead, 6
     fn sceCdCallback, 37
+    fn sceCdReadClock, 24
     fn sceCdStInit, 56
     fn sceCdStRead, 57
     fn sceCdStStart, 59
@@ -70,4 +74,23 @@
     fn lseek, 8
     fn AddDrv, 20
     fn DelDrv, 21
+    end
+    lib timrman
+    fn AllocHardTimer, 4
+    fn FreeHardTimer, 6
+    fn SetTimerMode, 7
+    fn GetTimerStatus, 8
+    fn GetTimerCounter, 10
+    fn SetTimerCompare, 11
+    fn GetHardTimerIntrCode, 16
+    end
+    lib intrman
+    fn RegisterIntrHandler, 4
+    fn EnableIntr, 6
+    fn DisableIntr, 7
+    fn CpuInvokeInKmode, 14
+    end
+    lib dmacman
+    fn dmac_ch_set_madr, 4
+    fn dmac_ch_get_madr, 5
     end

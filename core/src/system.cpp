@@ -20,6 +20,8 @@ System::System() : cpu_(bus_) {
     cpu_.onInterruptEnable = [this]() { deliverPendingIntc(); };
     cpu_.onNotice = [this](const std::string& s) { emit(s); };
     cpu_.onVu0Micro = [this](uint32_t pc) { runVu0Micro(pc); };
+    cpu_.onVu1Micro = [this](uint32_t pc) { startVu1(pc); };
+    cpu_.dmaCondition = [this] { return ((~dmaPcr_ | dmacStat_) & 0x3FF) == 0x3FF; };
     bus_.log = [this](const std::string& s) { emit("[hw] " + s + "\n"); };
     bus_.ioRead = [this](uint32_t a, uint64_t& v) { return ioRead(a, v); };
     bus_.ioWrite = [this](uint32_t a, uint64_t v) { return ioWrite(a, v); };

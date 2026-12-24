@@ -95,7 +95,9 @@ void EE::execCop2(uint32_t op) {
             case 22: v.q = bitsf(val); break;
             case 27: v.cmsar0 = val & 0xFFFF; break;
             case 28: v.fbrst = val & 0x0C0C; break;     // reset bits act immediately; nothing to reset yet
-            case 31: vuNotice(1, "[vu] game started a VU1 microprogram (VU1 isn't emulated yet)\n"); break;
+            case 31:                                    // CMSAR1: starts VU1
+                if (onVu1Micro) onVu1Micro((val & 0xFFFF) * 8);
+                break;
             default: break;
         }
         break; }

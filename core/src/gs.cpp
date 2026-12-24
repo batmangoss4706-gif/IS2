@@ -138,7 +138,7 @@ void GS::reset() {
     prmodecont_ = 1; q_ = 1.0f;
     for (Ctx& c : ctx_) c = Ctx{};
     texclut_ = texa_ = fogcol_ = dimx_ = dthe_ = pabe_ = 0; colclamp_ = 1;
-    bitbltbuf_ = trxpos_ = trxreg_ = 0; trxdir_ = 3; trxActive_ = false;
+    bitbltbuf_ = trxpos_ = trxreg_ = 0; trxdir_ = 3; trxActive_ = false; rd_ = Trx{};
     trxPending_ = 0; trxPendingBits_ = 0;
     signal_ = finish_ = false; sigLblId_ = 0;
     vcount_ = 0;
@@ -359,6 +359,10 @@ void GS::writeReg(uint8_t reg, uint64_t v) {
         if (trxdir_ == 0) startTransfer();
         else if (trxdir_ == 2) localToLocal();
         else trxActive_ = false;
+        if (trxdir_ == 1) {
+            rd_ = Trx{bitbltbuf_, trxpos_, trxreg_, bits(trxpos_, 0, 11), bits(trxpos_, 16, 11), bits(trxreg_, 0, 12) != 0 && bits(trxreg_, 32, 12) != 0, 0, 0};
+            rdFlushed_ = false;
+        }
         break;
     case 0x54: transferWords(&v, 1); break;
     case 0x60: {                                                    // SIGNAL: ID bits under mask
@@ -633,6 +637,36 @@ void GS::transferWords(const uint64_t* data, size_t n) {
     trxWords(t, data, n, !trxDeferred_);
     trxX_ = t.x; trxY_ = t.y; trxActive_ = t.active; trxPending_ = t.pending; trxPendingBits_ = t.pendingBits;
     if (!trxActive_) trxDeferred_ = false;
+}
+
+// Local -> host (TRXDIR 1): the next quadwords of the rectangle, packed as the source format has them.
+void GS::readTransfer(uint32_t* out, size_t qwords) {
+    std::memset(out, 0, qwords * 16);
+    Trx& t = rd_;
+    if (!t.active) return;
+    if (!rdFlushed_) { flush(kSyncReadback); rdFlushed_ = true; }
+    const uint32_t sbp = bits(t.bitbltbuf, 0, 14), sbw = bits(t.bitbltbuf, 16, 6), psm = bits(t.bitbltbuf, 24, 6);
+    const uint32_t x0 = bits(t.trxpos, 0, 11), y0 = bits(t.trxpos, 16, 11), w = bits(t.trxreg, 0, 12), h = bits(t.trxreg, 32, 12);
+    int bpp;
+    switch (psm) {
+    case PSMCT32: case PSMZ32: bpp = 32; break;
+    case PSMCT24: case PSMZ24: bpp = 24; break;
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: bpp = 16; break;
+    case PSMT8: case PSMT8H: bpp = 8; break;
+    default: bpp = 4; break;
+    }
+    const uint32_t mask = bpp == 32 ? 0xFFFFFFFFu : (1u << bpp) - 1;
+    uint64_t acc = t.pending; int have = t.pendingBits;
+    for (size_t i = 0; i < qwords * 4; ++i) {
+        while (have < 32 && t.active) {
+            acc |= static_cast<uint64_t>(readPixel(psm, sbp, sbw, t.x & 2047, t.y & 2047) & mask) << have;
+            have += bpp;
+            if (++t.x >= x0 + w) { t.x = x0; if (++t.y >= y0 + h) t.active = false; }
+        }
+        out[i] = static_cast<uint32_t>(acc);
+        acc >>= 32; have = std::max(0, have - 32);
+    }
+    t.pending = acc; t.pendingBits = have;
 }
 
 void GS::localToLocal() {

@@ -61,6 +61,7 @@ public:
     // Feed 128-bit quadwords of GIF data (path 1, 2 or 3). Keeps state between calls,
     // so a packet may be split over several transfers.
     void gifData(const uint64_t* qwords, size_t count, int path);
+    void readTransfer(uint32_t* out, size_t qwords);     // local -> host, for VIF1 in the other direction
 
     void gifReset() { inPacket_ = false; }
     std::string describe() const;
@@ -188,6 +189,7 @@ private:
     void startTransfer();
     void transferWords(const uint64_t* data, size_t n);
     void transferPixel(uint32_t v);
+    Trx rd_{}; bool rdFlushed_ = false;           // local -> host transfer being read
     void localToLocal();
 
     // CLUT cache

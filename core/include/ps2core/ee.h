@@ -79,6 +79,8 @@ public:
     bool vu0FlagsRead = false;
     // Runs a VU0 microprogram (VCALLMS/VCALLMSR) starting at byte address pc, sharing vu0's registers.
     std::function<void(uint32_t pc)> onVu0Micro;
+    std::function<void(uint32_t pc)> onVu1Micro;     // the same for VU1, started by writing CMSAR1
+    std::function<bool()> dmaCondition;              // BC0T/BC0F: all DMA channels chosen in D_PCR are done
     // Reports things the emulator can't do yet (e.g. VU microprograms) without stopping.
     std::function<void(const std::string&)> onNotice;
 

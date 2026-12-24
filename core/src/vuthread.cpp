@@ -104,7 +104,7 @@ void System::vif1Data(const uint32_t* w, size_t count) {
 }
 
 void System::path3Data(const uint64_t* q, size_t count) {
-    if (!vuThreadOn_ || tOnVuThread) { gifPath(q, count, 3); return; }
+    if (!vuThreadOn_ || tOnVuThread) { path3Arrive(q, count); return; }
     vqPush(2, q, static_cast<uint32_t>(count), static_cast<uint32_t>(count * 16));
 }
 
@@ -226,9 +226,11 @@ void System::vuThreadLoop() {
             uint32_t count; std::memcpy(&count, &chunk[p + 1], 4);
             const uint8_t* d = &chunk[p + 5];
             if (kind == 1) { vifData(1, reinterpret_cast<const uint32_t*>(d), count); p += 5 + count * 4ull; }
-            else if (kind == 2) { gifPath(reinterpret_cast<const uint64_t*>(d), count, 3); p += 5 + count * 16ull; }
+            else if (kind == 2) { path3Arrive(reinterpret_cast<const uint64_t*>(d), count); p += 5 + count * 16ull; }
+            else if (kind == 4) { p3ModeMasked_ = count != 0; if (!count && !p3Masked_) path3Release(true); p += 5; }
             else {                                       // display marker: handled on the GS thread, in order
                 uint64_t priv[0x80]; std::memcpy(priv, d, sizeof priv);
+                if (!p3Held_.empty() && ++p3Age_ > 6) { ++dmaStats_.path3Late; path3Release(true); }
                 gqPush(kDisplayMarker, priv, sizeof priv / 16);
                 p += 5 + sizeof priv;
             }

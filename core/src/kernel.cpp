@@ -271,8 +271,7 @@ bool System::ioRead(uint32_t addr, uint64_t& v) {
     }
     if (addr >= 0x12000000 && addr < 0x12000800) { v = gsPriv_[(addr & 0x7F0) >> 4]; return true; }
     if ((addr >= 0x10003800 && addr < 0x10003A00) || (addr >= 0x10003C00 && addr < 0x10003E00)) {
-        v = vifRegs_[addr >= 0x10003C00][(addr & 0x1F0) >> 4];
-        return true;
+        return vifRead(addr >= 0x10003C00, addr & 0x1F0, v);
     }
     if (int ch = dmaChannelFor(addr); ch >= 0) return dmaRead(ch, addr & 0xF0, v);
     if ((addr & 0xFFFFFF00u) == 0x10002000) {                                              // IPU registers
@@ -286,6 +285,11 @@ bool System::ioRead(uint32_t addr, uint64_t& v) {
         if (addr == 0x10007000) { if (!ipu_.outputQword(ipuOutBuf_)) std::memset(ipuOutBuf_, 0, 16); ipuSync(); }
         v = addr == 0x10007000 ? (ipuOutBuf_[0] | (static_cast<uint64_t>(ipuOutBuf_[1]) << 32))
                                : (ipuOutBuf_[2] | (static_cast<uint64_t>(ipuOutBuf_[3]) << 32));
+        return true;
+    }
+    if (addr == 0x10005000 || addr == 0x10005008) {                                   // VIF1 FIFO: a picture read back from the GS
+        if (addr == 0x10005000) { vuSync(kVsGifReset); gs_.readTransfer(gsReadBuf_, 1); }
+        std::memcpy(&v, gsReadBuf_ + (addr & 8 ? 2 : 0), 8);
         return true;
     }
     if (addr >= 0x10004000 && addr < 0x10008000) { v = 0; return true; }   // FIFOs (no read-back)
@@ -341,7 +345,7 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
         return true;
     }
     if ((addr >= 0x10003800 && addr < 0x10003A00) || (addr >= 0x10003C00 && addr < 0x10003E00)) {
-        vifRegs_[addr >= 0x10003C00][(addr & 0x1F0) >> 4] = static_cast<uint32_t>(v);
+        vifWrite(addr >= 0x10003C00, addr & 0x1F0, static_cast<uint32_t>(v));
         return true;
     }
     if (int ch = dmaChannelFor(addr); ch >= 0) return dmaWrite(ch, addr & 0xF0, static_cast<uint32_t>(v));
@@ -374,7 +378,12 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
     case 0x1000E060: dmaStadr_ = static_cast<uint32_t>(v); return true;
     case 0x1000F590: dmaEnable_ = static_cast<uint32_t>(v); return true;   // D_ENABLEW
     case 0x10003000: if (v & 1) { vuSync(kVsGifReset); gs_.gifReset(); } return true;  // GIF_CTRL
-    case 0x10003010: return true;                                           // GIF_MODE
+    case 0x10003010:                                                        // GIF_MODE: bit 0 masks PATH3
+        if (gifMode_ == (v & 5)) return true;
+        gifMode_ = static_cast<uint32_t>(v & 5);
+        if (vuThreadOn_) vqPush(4, nullptr, gifMode_ & 1, 0);
+        else { p3ModeMasked_ = gifMode_ & 1; if (!p3ModeMasked_ && !p3Masked_) path3Release(true); }
+        return true;
     case 0x12001080: return true;
     case 0x1000E010:                                                        // D_STAT
         if (userCalls_.empty()) statPoll_[1].kept &= ~static_cast<uint32_t>(v);

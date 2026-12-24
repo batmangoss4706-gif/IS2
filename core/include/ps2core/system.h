@@ -299,9 +299,28 @@ private:
         bool dbf = false;
     };
     Vif vif_[2];
+    // What the EE sees of the VIFs while VIF1 runs on its own thread: MARK, the MARK and
+    // interrupt bits of STAT, and the VIF code that asked for the last interrupt.
+    std::atomic<uint32_t> vifMark_[2] = {}, vifStat_[2] = {}, vifIntCode_[2] = {};
+    bool vifRead(int n, uint32_t reg, uint64_t& v);
+    void vifWrite(int n, uint32_t reg, uint32_t v);
+    // PATH3 masking (MSKPATH3 in VIF1 data, or GIF_MODE): textures sent through the GIF channel
+    // wait and go in between the VIF1 packets, one GIF packet each time the mask is lifted.
+    // Lives where VIF1 data is processed.
+    void path3Arrive(const uint64_t* q, size_t count);
+    size_t path3Packet(const uint64_t* q, size_t count);     // quadwords up to the end of the current packet
+    void path3Release(bool all);
+    std::vector<uint64_t> p3Held_;
+    size_t p3At_ = 0;
+    uint32_t p3Left_ = 0; bool p3Eop_ = true;                 // the GIF packet being sent: data left, last tag had EOP
+    bool p3Masked_ = false, p3ModeMasked_ = false, p3Opened_ = false;
+    int p3Age_ = 0;
+    void vif1ToMemory();
+    uint32_t gsReadBuf_[4] = {}, gifMode_ = 0;
+    void startVu1(uint32_t pc);
     uint32_t fifoBuf_[3][4] = {};          // VIF0/VIF1/GIF FIFO quadword being assembled
     struct DmaStats {
-        uint64_t starts[10] = {}, qwords[10] = {}, fromSprChains = 0;
+        uint64_t starts[10] = {}, qwords[10] = {}, fromSprChains = 0, path3Held = 0, path3Late = 0, gsReads = 0, interleaved = 0;
         uint64_t vifCmds[2] = {}, unpacks[2] = {}, mpg[2] = {}, mscal[2] = {};
         bool mscalNoticed[2] = {false, false};
         bool badVif = false;

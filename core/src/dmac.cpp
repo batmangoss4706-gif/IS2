@@ -148,7 +148,12 @@ void System::dmaStart(int ch) {
         auto copyOut = [&](uint32_t n) {
             dmaStats_.qwords[8] += n;
             dmaWatch("fromSPR", c.madr, n * 16, c.sadr);
+            // Interleave mode: D_SQWC says how much to write and how much to leave out after it.
+            const uint32_t skip = mode == 2 ? dmaSqwc_ & 0xFF : 0, block = (dmaSqwc_ >> 16) & 0xFF;
+            uint32_t inBlock = 0;
+            if (skip) ++dmaStats_.interleaved;
             while (n--) {
+                if (skip && inBlock++ == block) { c.madr += skip * 16; inBlock = 1; }
                 if (ring) c.madr = ringAddr(c.madr);
                 if (uint8_t* dst = dmaPointer(c.madr, 16)) std::memcpy(dst, bus_.scratch.data() + (c.sadr & 0x3FF0), 16);
                 c.madr += 16; c.sadr = (c.sadr + 16) & 0x3FF0;
@@ -182,9 +187,24 @@ void System::dmaStart(int ch) {
         }
         return;
     }
-    if (!toDevice && (ch == 0 || ch == 1)) { c.qwc = 0; dmaFinish(ch); return; }   // VIF read-back: nothing to read
+    if (!toDevice && (ch == 0 || ch == 1)) {   // VIF read-back: VIF1 brings pictures back from the GS
+        if (ch == 1) vif1ToMemory();
+        c.qwc = 0; dmaFinish(ch); return;
+    }
 
-    if (mode == 0 || mode == 2) {                                  // normal (interleave treated as normal)
+    if (mode == 2 && ch == 9 && (dmaSqwc_ & 0xFF) && ((dmaSqwc_ >> 16) & 0xFF)) {   // interleave: leaves parts out
+        const uint32_t skip = dmaSqwc_ & 0xFF, block = (dmaSqwc_ >> 16) & 0xFF;
+        ++dmaStats_.interleaved;
+        while (c.qwc) {
+            const uint32_t n = std::min(c.qwc, block);
+            if (const uint8_t* p = dmaPointer(c.madr, n * 16)) dmaDeliver(ch, p, n);
+            c.madr += n * 16; c.qwc -= n;
+            if (c.qwc) c.madr += skip * 16;
+        }
+        dmaFinish(ch);
+        return;
+    }
+    if (mode == 0 || mode == 2) {                                  // normal
         if (const uint8_t* p = dmaPointer(c.madr, c.qwc * 16)) dmaDeliver(ch, p, c.qwc);
         c.madr += c.qwc * 16;
         c.qwc = 0;
@@ -305,7 +325,19 @@ bool System::ipuPull(uint8_t* qw) {
         case 1: c.madr = c.tadr + 16; c.tadr = c.madr + qwc * 16; break;              // cnt
         case 2: c.madr = c.tadr + 16; c.tadr = addr; break;                           // next
         case 3: case 4: c.madr = addr; c.tadr += 16; break;                           // ref / refs
-        default: c.madr = c.tadr + 16; ipuChainEnded_ = true; break;                  // end (call/ret unsupported)
+        case 5: case 6: {                                                             // call / ret
+            const uint32_t asp = (c.chcr >> 4) & 3;
+            c.madr = c.tadr + 16;
+            if (id == 5) {
+                if (asp < 2) c.asr[asp] = c.madr + qwc * 16;
+                c.chcr = (c.chcr & ~0x30u) | (std::min<uint32_t>(asp + 1, 2) << 4);
+                c.tadr = addr;
+            } else if (asp) {
+                c.tadr = c.asr[asp - 1];
+                c.chcr = (c.chcr & ~0x30u) | ((asp - 1) << 4);
+            } else ipuChainEnded_ = true;
+            break; }
+        default: c.madr = c.tadr + 16; ipuChainEnded_ = true; break;                  // end
         }
         c.qwc = qwc;
         if (((tag >> 31) & 1) && ((c.chcr >> 7) & 1)) ipuChainEnded_ = true;         // IRQ + TIE
@@ -440,9 +472,13 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
             const uint32_t code = w[i++];
             v.code = code;
             const uint32_t cmd = (code >> 24) & 0x7F, imm = code & 0xFFFF, num = (code >> 16) & 0xFF;
+            // PATH3 was let through and isn't masked again at once: the rest of it goes too.
+            if (__builtin_expect(p3Opened_, 0) && n == 1 && cmd != 0x00 && cmd != 0x06) { p3Opened_ = false; path3Release(true); }
             ++dmaStats_.vifCmds[n];
             if (n == 1 && gs_.tracing && vifTrace_.size() < 400) vifTrace_.push_back(code);
             if (code & 0x80000000u) {                               // IBT: VIF interrupt
+                vifIntCode_[n].store(code & 0x7FFFFFFFu, std::memory_order_relaxed);
+                vifStat_[n].fetch_or(1u << 11);
                 if (onVuThread()) vqIntc_.fetch_or(1u << 5);
                 else intcStat_ |= 1u << (4 + n);
             }
@@ -465,8 +501,18 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
             case 0x03: v.base = imm & 0x3FF; break;                // BASE
             case 0x04: v.itops = imm & 0x3FF; break;               // ITOP
             case 0x05: v.mode = imm & 3; break;                    // STMOD
-            case 0x06: break;                                      // MSKPATH3
-            case 0x07: v.mark = imm; break;                        // MARK
+            case 0x06:                                             // MSKPATH3
+                if (n == 1) {
+                    const bool mask = (imm >> 15) & 1;
+                    if (mask) { p3Opened_ = false; p3Masked_ = true; }
+                    else if (p3Masked_) { p3Masked_ = false; if (!p3ModeMasked_ && !p3Held_.empty()) { path3Release(false); p3Opened_ = true; } }
+                }
+                break;
+            case 0x07:                                             // MARK
+                v.mark = imm;
+                vifMark_[n].store(imm, std::memory_order_relaxed);
+                vifStat_[n].fetch_or(1u << 6);
+                break;
             case 0x10: case 0x11: case 0x13: break;                // FLUSHE / FLUSH / FLUSHA
             case 0x14: case 0x15: case 0x17:                       // MSCAL / MSCALF / MSCNT
                 vifMicroprogram(n, cmd == 0x17 ? ~0u : imm * 8);
@@ -651,6 +697,7 @@ void System::vifUnpack(int n, const uint32_t* src, size_t srcWords) {
 void System::vifMicroprogram(int n, uint32_t startAddr) {
     Vif& v = vif_[n];
     ++dmaStats_.mscal[n];
+    if (n == 0) v.itop = v.itops;
     if (n == 1) {                                                  // double buffering
         v.top = v.tops;
         v.itop = v.itops;
@@ -706,6 +753,7 @@ void System::vifMicroprogram(int n, uint32_t startAddr) {
 void System::runVu0Micro(uint32_t pc) {
     if (!vu0Micro_) {
         vu0Micro_ = std::make_unique<VU>(bus_.vu0Code.data(), 4096, bus_.vu0Data.data(), 4096);
+        vu0Micro_->readItop = [this]() { return vif_[0].itop; };
         emit("[vu0] first VU0 microprogram run\n");
     }
     ++vu0MicroRuns_;
@@ -735,6 +783,126 @@ void System::setupVu1() {
     vu1_->onXgkick = [this](uint32_t addr) { if (vuTraceKick_ >= 0 && addr / 16 == static_cast<uint32_t>(vuTraceKick_)) vuKickSeen_ = true; xgkick(addr); };
     vu1_->readTop = [this]() { return vif_[1].top; };
     vu1_->readItop = [this]() { return vif_[1].itop; };
+}
+
+// VU1 started by the EE itself (a write to CMSAR1) instead of by VIF1.
+void System::startVu1(uint32_t pc) {
+    vuSync();                                              // both worker threads are idle now
+    if (!vu1_) setupVu1();
+    vu1_->run(pc & 0x3FFF);
+    if (vuThreadOn_) gqPublish();
+}
+
+// ---------------------------------------------------------------- VIF registers
+
+bool System::vifRead(int n, uint32_t reg, uint64_t& v) {
+    if (n == 1 && vuThreadOn_ && !vqPending_.empty()) vqPublish();   // so that a loop waiting for a MARK gets there
+    switch (reg) {
+    case 0x00: v = vifStat_[n].load(std::memory_order_relaxed); return true;
+    case 0x30: v = vifMark_[n].load(std::memory_order_relaxed); return true;
+    case 0x80:                                             // CODE: after an interrupt, the code that asked for it
+        if (vifStat_[n].load(std::memory_order_relaxed) & (1u << 11)) { v = vifIntCode_[n].load(std::memory_order_relaxed); return true; }
+        break;
+    default: break;
+    }
+    if (n == 1) vuSync();
+    const Vif& f = vif_[n];
+    switch (reg) {
+    case 0x40: v = f.cycle; break;
+    case 0x50: v = f.mode; break;
+    case 0x60: v = 0; break;
+    case 0x70: v = f.mask; break;
+    case 0x80: v = f.code; break;
+    case 0x90: v = f.itops; break;
+    case 0xA0: v = f.base; break;
+    case 0xB0: v = f.offset; break;
+    case 0xC0: v = f.tops; break;
+    case 0xD0: v = f.itop; break;
+    case 0xE0: v = f.top; break;
+    case 0x100: case 0x110: case 0x120: case 0x130: v = f.row[(reg >> 4) & 3]; break;
+    case 0x140: case 0x150: case 0x160: case 0x170: v = f.col[(reg >> 4) & 3]; break;
+    default: v = vifRegs_[n][reg >> 4]; break;
+    }
+    return true;
+}
+
+void System::vifWrite(int n, uint32_t reg, uint32_t v) {
+    vifRegs_[n][reg >> 4] = v;
+    if (reg == 0x10) {                                     // FBRST
+        if (v & 1) {                                       // reset: drops the command it was in
+            if (n == 1) vuSync();
+            vif_[n].need = 0; vif_[n].buf.clear();
+            vifStat_[n] = 0; vifMark_[n] = 0;
+        }
+        if (v & 8) vifStat_[n].fetch_and(~0x3F00u);        // STC: go on after an interrupt
+    } else if (reg == 0x30) {                              // MARK: also clears its bit in STAT
+        vifMark_[n] = v & 0xFFFF;
+        vifStat_[n].fetch_and(~(1u << 6));
+    }
+}
+
+// GS memory -> RAM through VIF1 (screenshots, picture effects done by the EE).
+void System::vif1ToMemory() {
+    DmaChannel& c = dma_[1];
+    ++dmaStats_.gsReads;
+    vuSync(kVsGifReset);
+    std::vector<uint32_t> px(static_cast<size_t>(c.qwc) * 4);
+    gs_.readTransfer(px.data(), c.qwc);
+    if (uint8_t* p = dmaPointer(c.madr, c.qwc * 16)) std::memcpy(p, px.data(), px.size() * 4);
+    dmaWatch("fromGS", c.madr, c.qwc * 16, 0);
+    c.madr += c.qwc * 16;
+}
+
+// ---------------------------------------------------------------- PATH3 masking
+
+// Follows the GIF tags; returns how many quadwords belong to the packet under way (all, if it doesn't end here).
+size_t System::path3Packet(const uint64_t* q, size_t count) {
+    size_t i = 0;
+    while (i < count) {
+        if (p3Left_) {
+            const size_t n = std::min<size_t>(p3Left_, count - i);
+            i += n; p3Left_ -= static_cast<uint32_t>(n);
+        } else {
+            const uint64_t tag = q[i * 2];
+            const uint32_t nloop = tag & 0x7FFF, flg = (tag >> 58) & 3;
+            uint32_t nreg = (tag >> 60) & 0xF; if (!nreg) nreg = 16;
+            p3Eop_ = (tag >> 15) & 1;
+            p3Left_ = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            ++i;
+        }
+        if (!p3Left_ && p3Eop_) return i;
+    }
+    return count;
+}
+
+void System::path3Arrive(const uint64_t* q, size_t count) {
+    const bool masked = p3Masked_ || p3ModeMasked_;
+    if (!p3Held_.empty()) {
+        if (masked) { p3Held_.insert(p3Held_.end(), q, q + count * 2); return; }
+        path3Release(true);
+    }
+    size_t pass = count;
+    if (masked) {                                          // only the packet it is in the middle of
+        pass = p3Left_ || !p3Eop_ ? path3Packet(q, count) : 0;
+    } else {
+        for (size_t i = 0; i < count;) i += path3Packet(q + i * 2, count - i);
+    }
+    if (pass) gifPath(q, pass, 3);
+    if (pass < count) {
+        if (p3Held_.empty()) p3Age_ = 0;
+        ++dmaStats_.path3Held;
+        p3Held_.insert(p3Held_.end(), q + pass * 2, q + count * 2);
+    }
+}
+
+void System::path3Release(bool all) {
+    const size_t total = p3Held_.size() / 2;
+    size_t to = p3At_;
+    do { if (to < total) to += path3Packet(&p3Held_[to * 2], total - to); } while (all && to < total);
+    if (to > p3At_) gifPath(&p3Held_[p3At_ * 2], to - p3At_, 3);
+    p3At_ = to;
+    p3Age_ = 0;
+    if (p3At_ >= total) { p3Held_.clear(); p3At_ = 0; p3Opened_ = false; }
 }
 
 // Sends GIF packets from VU1 data memory (PATH1) until one has the EOP bit.
@@ -774,6 +942,8 @@ void System::resetDma() {
     dmaEnable_ = 0x1201;
     std::memset(fifoBuf_, 0, sizeof fifoBuf_);
     dmaStats_ = DmaStats{};
+    for (int i = 0; i < 2; ++i) { vifMark_[i] = 0; vifStat_[i] = 0; vifIntCode_[i] = 0; }
+    p3Held_.clear(); p3At_ = 0; p3Left_ = 0; p3Eop_ = true; p3Masked_ = p3ModeMasked_ = p3Opened_ = false; p3Age_ = 0; gifMode_ = 0;
     gsFramesShown_ = 0;
     gs_.reset();
     if (vu1_) vu1_->reset();
@@ -784,6 +954,7 @@ void System::resetDma() {
 // Copies the GS display area into the frame buffer the app shows.
 void System::showGsFrame() {
     vuSync();
+    if (!p3Held_.empty() && ++p3Age_ > 6) { ++dmaStats_.path3Late; path3Release(true); if (vuThreadOn_) gsSync(); }
     // The picture queued at the last vblank is shown now (it was drawn and read out
     // while the emulator went on); this one is queued behind the drawing for it.
     collectGsFrame(true);
@@ -828,7 +999,7 @@ std::string System::gsTimingSummary() const {
 std::string System::dmaSummary(bool exact) {
     if (exact) vuSync();                                     // (waits for all drawing: never while playing)
     std::string out = "dma:";
-    char buf[96];
+    char buf[200];
     if (disc_) {
         const auto& rs = disc_->readStats;
         std::snprintf(buf, sizeof buf, " disc[retried=%llu failed=%llu", (unsigned long long)rs.retried, (unsigned long long)rs.failed);
@@ -838,6 +1009,11 @@ std::string System::dmaSummary(bool exact) {
     }
     if (dmaStats_.fromSprChains) {
         std::snprintf(buf, sizeof buf, " fromSPR-chains=%llu", (unsigned long long)dmaStats_.fromSprChains);
+        out += buf;
+    }
+    if (dmaStats_.path3Held | dmaStats_.gsReads | dmaStats_.interleaved) {
+        std::snprintf(buf, sizeof buf, " path3-held=%llu late=%llu gs-reads=%llu interleaved=%llu", (unsigned long long)dmaStats_.path3Held,
+                      (unsigned long long)dmaStats_.path3Late, (unsigned long long)dmaStats_.gsReads, (unsigned long long)dmaStats_.interleaved);
         out += buf;
     }
     for (int i = 0; i < 10; ++i) {
