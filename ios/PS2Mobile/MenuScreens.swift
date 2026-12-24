@@ -630,7 +630,7 @@ private struct SettingsScreen: View {
                                 .overlay { Circle().strokeBorder(Color(hex: theme.current.light), lineWidth: 3) }
                         }
                     }
-                } footer: { Text("\(ConsoleTheme.all.count - 1) colors of the PS2 for the console, the controller and their lights.") }
+                } footer: { Text("\(ConsoleTheme.all.count - 1) more colors for the console, the controller and their lights.") }
                 Section("Game shelf") {
                     Picker("Boxes", selection: $shelfStyle) {
                         Text("Side by side").tag("spines")

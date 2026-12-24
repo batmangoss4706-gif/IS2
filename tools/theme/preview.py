@@ -17,9 +17,9 @@ def library():
 LIB = library(); KEEP = {}
 def themes():
     src = open(APP + 'Theme.swift').read(); share = {m[0]: tuple(float(v) for v in m[1].split(',')) for m in re.findall(r'case \.(\w+): share = \(([^)]*)\)', src)}; out = []
-    for m in re.finditer(r'ConsoleTheme\(id: "([^"]+)", name: "([^"]+)", model: "([^"]+)", shell: (0x\w+), finish: \.(\w+),\s*light: (0x\w+), left: (0x\w+), right: (0x\w+)(?:, ink: (0x\w+))?\)', src):
+    for m in re.finditer(r'ConsoleTheme\(id: "([^"]+)", name: "([^"]+)", shell: (0x\w+), finish: \.(\w+),\s*light: (0x\w+), left: (0x\w+), right: (0x\w+)(?:, ink: (0x\w+))?\)', src):
         h = lambda v: int(v, 16) if v else 0
-        out.append((m[1], m[2], m[3], Look(h(m[4]), h(m[6]), h(m[7]), h(m[8]), h(m[9]), *share[m[5]], 1 if m[9] else 0)))
+        out.append((m[1], m[2], m[4], Look(h(m[3]), h(m[5]), h(m[6]), h(m[7]), h(m[8]), *share[m[4]], 1 if m[8] else 0)))
     return out
 def pic(name):
     if name not in KEEP:
