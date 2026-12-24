@@ -20,7 +20,7 @@ jobs:
           x86_64-w64-mingw32-g++ -O2 -march=x86-64-v2 -std=c++17 -static -Icore/include \
             core/src/*.cpp tools/ps2run.cpp -o ps2run.exe
           mkdir -p PS2Mobile-Windows-Tester
-          cp ps2run.exe tools/windows/run-game.bat PS2Mobile-Windows-Tester/
+          cp ps2run.exe tools/windows/run-game.bat tools/windows/test-game.bat PS2Mobile-Windows-Tester/
 
       - uses: actions/upload-artifact@v4
         with:
