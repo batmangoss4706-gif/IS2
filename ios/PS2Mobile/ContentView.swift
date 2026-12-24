@@ -95,7 +95,7 @@ struct ContentView: View {
                 if wide || !showControls {
                     Color.black
                 } else {
-                    // Behind the glass controls: nearly black, a little blue at the top.
+                    // Behind the controls: nearly black, a little blue at the top.
                     LinearGradient(colors: [Color(red: 0.073, green: 0.096, blue: 0.133), Color(red: 0.026, green: 0.034, blue: 0.047)],
                                    startPoint: .top, endPoint: .bottom).ignoresSafeArea()
                 }

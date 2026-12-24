@@ -104,7 +104,8 @@ struct BoxInSpace: View, Animatable {
         let s = sin(a), c = cos(a)
         let far = h * 3.2, back = -(width / 2 * abs(s) + t / 2 * abs(c))
         // A side can be seen when it faces the player's eye.
-        let cover = c * far - t / 2 - back * c > 0, spine = s * far - width / 2 - back * s > 0
+        let coverSide: CGFloat = c * far - t / 2 - back * c, spineSide: CGFloat = s * far - width / 2 - back * s
+        let cover = coverSide > 0, spine = spineSide > 0
         ZStack(alignment: .topLeading) {
             if spine {
                 GameSpine(game: game, width: t, height: h)
@@ -157,16 +158,22 @@ private struct ShelfRun: View, Animatable {
     }
 
     var body: some View {
-        let m = metrics, camera = m.camera(at: at, count: games.count)
+        let m = metrics
+        let camera: CGFloat = m.camera(at: at, count: games.count)
+        let lightX: CGFloat = m.size.width / 2 + (at - camera) * m.pitch - m.depth * 1.7
         ZStack(alignment: .topLeading) {
             background(camera).opacity(picture ? 1 : 0)
             // The light under the chosen box.
             Ellipse().fill(glow.opacity(games.isEmpty ? 0 : 0.75)).frame(width: m.depth * 3.4, height: m.height * 0.05)
-                .blur(radius: 9).offset(x: m.size.width / 2 + (at - camera) * m.pitch - m.depth * 1.7, y: m.base - m.height * 0.02)
+                .blur(radius: 9).offset(x: lightX, y: m.base - m.height * 0.02)
             ForEach(Array(visible), id: \.self) { i in
                 let game = games[i]
-                let near = max(0, 1 - abs(CGFloat(i) - at))
-                let drop = new.contains(game.id) ? landed : 1
+                let near: CGFloat = max(0, 1 - abs(CGFloat(i) - at))
+                let drop: CGFloat = new.contains(game.id) ? landed : 1
+                let left: CGFloat = m.x(i, at: at, count: games.count) - m.depth / 2
+                let above: CGFloat = (1 - drop) * m.height * 0.8
+                let top: CGFloat = m.base - m.height + near * 2 - above
+                let seen: Double = out == game.id ? 0 : Double(min(1, max(0, drop * 1.6)))
                 GameSpine(game: game, width: m.depth, height: m.height)
                     .overlay(Color.black.opacity(0.32 * Double(1 - near)))
                     .overlay(alignment: .bottom) {
@@ -174,8 +181,8 @@ private struct ShelfRun: View, Animatable {
                     }
                     .scaleEffect(1 + 0.055 * near, anchor: .bottom)
                     .shadow(color: .black.opacity(0.55), radius: 5, x: 1, y: 2)
-                    .opacity(out == game.id ? 0 : Double(min(1, max(0, drop * 1.6))))
-                    .offset(x: m.x(i, at: at, count: games.count) - m.depth / 2, y: m.base - m.height + near * 2 - (1 - drop) * m.height * 0.8)
+                    .opacity(seen)
+                    .offset(x: left, y: top)
             }
         }
         .frame(width: m.size.width, height: m.size.height, alignment: .topLeading)

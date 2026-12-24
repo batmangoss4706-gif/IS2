@@ -24,7 +24,7 @@ struct TouchPad: UIViewRepresentable {
     static func dismantleUIView(_ view: TouchPadView, coordinator: ()) { view.releaseAll() }
 }
 
-/// The glass controls, all in one picture (PadGlass.png, 3 pixels a point). "rest" is the control
+/// The controls, all in one picture (PadGlass.png, 3 pixels a point). "rest" is the control
 /// itself, "light" the extra purple light that is faded in over it while it is held.
 private enum PadArt {
     static let image = UIImage(named: "PadGlass.png")?.cgImage
@@ -90,7 +90,7 @@ final class TouchPadView: UIView {
 
     private enum Group: Int { case dpad, face, left, right, middle, home, leftStick, rightStick }
 
-    /// One button: its light (the glass itself never changes), where it is, and how far from its centre a finger still counts.
+    /// One button: its light (the button itself never changes), where it is, and how far from its centre a finger still counts.
     private final class Key {
         let bit: PadButtons
         let group: Group
