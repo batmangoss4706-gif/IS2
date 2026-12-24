@@ -102,6 +102,10 @@ public:
 
     // One-line summary of interrupt / IOP state, for the stuck-loop report.
     std::string debugState() const;
+    // Call about once a second with the number of pictures shown. When a game has shown nothing new
+    // for a while, returns once (a few times per game) what it is waiting for: the code around each
+    // thread's position, registers, and the hardware registers it keeps reading. Otherwise empty.
+    std::string stuckReport(uint64_t pictures);
     // Memory cards: set memcards.root to a folder before booting to enable saving.
     MemoryCards memcards;
     uint64_t intcRaised_[16] = {}, intcDelivered_[16] = {};
@@ -526,6 +530,15 @@ private:
     uint64_t gsPriv_[0x80] = {};      // GS privileged registers 0x12000000-0x120007F0 (PMODE, DISPLAY, ...)
     uint32_t vifRegs_[2][0x20] = {};  // VIF0/VIF1 registers (stored only, for now)
     uint32_t vsyncFlagPtr_ = 0, vsyncCsrPtr_ = 0;
+    // A program that spins on INTC_STAT or D_STAT while a handler for the same event is installed
+    // (libgraph's sceGsSyncV): on the hardware the loop's load sees the bit just before the
+    // interrupt is taken and the kernel clears it. Handlers run between instructions here, so the
+    // bit is kept for that thread's next read. [0] = INTC_STAT, [1] = D_STAT.
+    uint32_t ioReads_[16] = {}, ioReadPos_ = 0;           // addresses of the last register reads
+    uint64_t stuckPictures_ = 0, stuckDrawn_ = 0; int stuckFor_ = 0, stuckReports_ = 0;
+    struct StatPoll { uint64_t at = ~0ull; uint32_t thread = 0, seen = 0, kept = 0; } statPoll_[2];
+    void keepForPoll(int which, uint32_t bit);
+    uint32_t pollStat(int which, uint32_t value);
     // The kernel's syscall table lives in emulated kernel RAM, like on a real PS2, so
     // games can find and patch it. Each entry starts out pointing at a stub; an entry
     // that points anywhere else is game code to call instead of the built-in handler.

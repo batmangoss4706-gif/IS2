@@ -218,10 +218,22 @@ private:
     struct File { uint32_t lsn, size, pos; };
     std::map<int, File> files_;
     int nextFd_ = 1;
+    // Device drivers that modules register (ioman AddDrv): their open/read/... are IOP code.
+    struct Device { std::string name; uint32_t addr, gp; };
+    std::vector<Device> devices_;
+    struct DeviceFile { Device device; uint32_t file; };        // file: the driver's { mode, unit, device, private }
+    std::map<int, DeviceFile> deviceFiles_;
+    const Device* findDevice(const std::string& path, uint32_t& unit, uint32_t& rest) const;
+    bool callDevice(const Device& d, int op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, std::function<void(uint32_t)> after);
+    // Runs IOP code on the calling thread; `after` gets its result and sets what the library call returns.
+    void callOnThread(uint32_t func, const uint32_t (&args)[4], uint32_t gp, std::function<void(uint32_t)> after);
+    struct NestedCall { IopCpu::Context back; std::function<void(uint32_t)> after; };
+    std::map<int, std::vector<NestedCall>> nested_;             // by thread; -100: interrupt handlers
+    int nestedKey() const { return inInterrupt_ ? -100 : current_; }
 
     // special syscall codes (internal stubs)
     enum : uint32_t {
-        kThreadExit = 0xF0001, kIntrReturn = 0xF0002, kModuleReturn = 0xF0003, kRpcReturn = 0xF0004,
+        kThreadExit = 0xF0001, kIntrReturn = 0xF0002, kModuleReturn = 0xF0003, kRpcReturn = 0xF0004, kCallReturn = 0xF0005,
     };
     uint32_t stubAddr(uint32_t code) const;
     uint32_t stubBase_ = 0, intrStackTop_ = 0;

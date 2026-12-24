@@ -697,7 +697,93 @@ void IopKernel::libCdvdman(int fn) {
     }
 }
 
+// "name3:rest" -> the registered driver "name", unit 3, and where "rest" starts.
+const IopKernel::Device* IopKernel::findDevice(const std::string& path, uint32_t& unit, uint32_t& rest) const {
+    size_t i = 0;
+    while (i < path.size() && path[i] == ' ') ++i;
+    const size_t colon = path.find(':', i);
+    if (colon == std::string::npos) return nullptr;
+    size_t end = colon;
+    while (end > i && path[end - 1] >= '0' && path[end - 1] <= '9') --end;
+    unit = 0;
+    for (size_t k = end; k < colon; ++k) unit = unit * 10 + static_cast<uint32_t>(path[k] - '0');
+    rest = static_cast<uint32_t>(colon + 1);
+    const std::string name = path.substr(i, end - i);
+    for (const Device& d : devices_) if (d.name == name) return &d;
+    return nullptr;
+}
+
+// Calls a driver's operation; false if it doesn't have one.
+bool IopKernel::callDevice(const Device& d, int op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, std::function<void(uint32_t)> after) {
+    const uint32_t ops = cpu.read32(d.addr + 16);
+    const uint32_t func = ops ? cpu.read32(ops + static_cast<uint32_t>(op) * 4) : 0;
+    if (!func) return false;
+    callOnThread(func, {a0, a1, a2, a3}, d.gp, std::move(after));
+    return true;
+}
+
 void IopKernel::libIoman(int fn) {
+    // Driver operations, in the order of the driver's table.
+    enum { opInit, opDeinit, opFormat, opOpen, opClose, opRead, opWrite, opLseek, opIoctl, opRemove, opMkdir, opRmdir,
+           opDopen, opDclose, opDread, opGetstat, opChstat };
+    constexpr uint32_t kUnsupported = static_cast<uint32_t>(-48);
+    if (fn == 20) {                                             // AddDrv({ name, type, version, description, operations })
+        const Device d{readString(cpu.read32(arg(0)), 32), arg(0), cpu.gpr[28]};
+        devices_.push_back(d);
+        auto added = [this, d](uint32_t r) {
+            const bool ok = static_cast<int32_t>(r) >= 0;
+            if (!ok) devices_.erase(std::remove_if(devices_.begin(), devices_.end(), [&](const Device& o) { return o.addr == d.addr; }), devices_.end());
+            if (log) log("[iop] device \"" + d.name + "\" " + (ok ? "registered\n" : "refused to start\n"));
+            ret(ok ? 0 : static_cast<uint32_t>(-1));
+        };
+        if (!callDevice(d, opInit, d.addr, 0, 0, 0, added)) added(0);
+        return;
+    }
+    if (fn == 21) {                                             // DelDrv(name)
+        const std::string name = readString(arg(0), 32);
+        for (size_t i = 0; i < devices_.size(); ++i) {
+            if (devices_[i].name != name) continue;
+            const Device d = devices_[i];
+            devices_.erase(devices_.begin() + static_cast<long>(i));
+            if (!callDevice(d, opDeinit, d.addr, 0, 0, 0, [this](uint32_t) { ret(0); })) ret(0);
+            return;
+        }
+        ret(static_cast<uint32_t>(-1));
+        return;
+    }
+    // Calls that name a path: open, remove, mkdir, rmdir, dopen, getstat, chstat, format.
+    if (fn == 4 || (fn >= 10 && fn <= 13) || (fn >= 16 && fn <= 18)) {
+        uint32_t unit = 0, rest = 0;
+        if (const Device* found = findDevice(readString(arg(0), 256), unit, rest)) {
+            const Device d = *found;
+            const uint32_t file = alloc(16), path = arg(0) + rest, a1 = arg(1), a2 = arg(2);
+            cpu.write32(file, fn == 4 ? a1 : 0); cpu.write32(file + 4, unit);
+            cpu.write32(file + 8, d.addr); cpu.write32(file + 12, 0);
+            const bool opens = fn == 4 || fn == 13;
+            static constexpr int op[] = {opOpen, 0, 0, 0, 0, 0, opRemove, opMkdir, opRmdir, opDopen, 0, 0, opGetstat, opChstat, opFormat};
+            auto done = [this, d, file, opens](uint32_t r) {
+                if (opens && static_cast<int32_t>(r) >= 0) {
+                    const int fd = nextFd_++;
+                    deviceFiles_[fd] = DeviceFile{d, file};
+                    ret(static_cast<uint32_t>(fd));
+                } else { freeMem(file); ret(r); }
+            };
+            if (!callDevice(d, op[fn - 4], file, path, a1, a2, done)) done(kUnsupported);
+            return;
+        }
+    }
+    // Calls on an open file: close, read, write, lseek, ioctl, dclose, dread.
+    if ((fn >= 5 && fn <= 9) || fn == 14 || fn == 15) {
+        if (auto it = deviceFiles_.find(static_cast<int>(arg(0))); it != deviceFiles_.end()) {
+            const DeviceFile f = it->second;
+            const bool closes = fn == 5 || fn == 14;
+            if (closes) deviceFiles_.erase(it);
+            const int op = fn == 14 ? opDclose : fn == 15 ? opDread : opClose + (fn - 5);
+            auto done = [this, f, closes](uint32_t r) { if (closes) freeMem(f.file); ret(r); };
+            if (!callDevice(f.device, op, f.file, arg(1), arg(2), 0, done)) done(closes ? 0 : kUnsupported);
+            return;
+        }
+    }
     switch (fn) {
     case 4: {                                                   // open(name, flags)
         std::string name = readString(arg(0), 256);

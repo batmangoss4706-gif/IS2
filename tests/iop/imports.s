@@ -63,3 +63,11 @@
     fn sceCdStRead, 57
     fn sceCdStStart, 59
     end
+    lib ioman
+    fn open, 4
+    fn close, 5
+    fn read, 6
+    fn lseek, 8
+    fn AddDrv, 20
+    fn DelDrv, 21
+    end

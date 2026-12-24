@@ -430,6 +430,7 @@ using ps2::AudioRing;
                 CrashLogSetStatus(full.c_str());
                 std::string line = "[status] " + std::string(status) + "\n[status] state: " + dbg + mem + "\n";
                 CrashLogAppend(line.c_str());
+                if (const std::string stuck = _sys->stuckReport(frames); !stuck.empty()) CrashLogAppend(stuck.c_str());
                 if (++sessionTick % 2 == 0) CrashLogWriteSession();
             }
 

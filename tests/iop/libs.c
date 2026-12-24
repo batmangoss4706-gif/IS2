@@ -16,6 +16,17 @@ static unsigned onAlarm(void* a) { alarms += (int)a; return alarms < 30 ? 36864 
 static int onVblank(void* a) { vblanks += (int)a; return 1; }
 static void onCd(int reason) { cdDone = reason; }
 static unsigned buf[1024];
+int open(const char*, int); int close(int); int read(int, void*, int); int lseek(int, int, int); int AddDrv(void*); int DelDrv(const char*);
+// A device driver: reading gives its unit number, and the read sleeps to check that it may block.
+struct DevFile { int mode, unit; void* device; void* priv; };
+static int devOn, devPath;
+static int devInit(void* d) { (void)d; devOn = 1; return 0; }
+static int devDeinit(void* d) { (void)d; devOn = 0; return 0; }
+static int devOpen(struct DevFile* f, const char* name, int mode) { devPath = name[0]; f->priv = (void*)(mode + 1); return name[0] == 'x' ? -2 : 0; }
+static int devClose(struct DevFile* f) { (void)f; return 0; }
+static int devRead(struct DevFile* f, int* p, int n) { DelayThread(500); p[0] = f->unit; p[1] = (int)f->priv; return n; }
+static void* devOps[17] = {devInit, devDeinit, 0, devOpen, devClose, devRead};
+static struct { const char* name; unsigned type, version; const char* desc; void* ops; } dev = {"testdev", 0x10, 1, "test", devOps};
 
 int _start(int argc, char** argv) {
     struct { unsigned attr, option; } mb = {0, 0}, mbp = {4, 0};
@@ -47,6 +58,10 @@ int _start(int argc, char** argv) {
     sceCdCallback(onCd); CHECK(sceCdRead(3, 1, buf, 0) == 1); DelayThread(100); CHECK(cdDone == 1 && buf[0] == 3);
     sceCdStInit(16, 2, 0); sceCdStStart(10, 0); a = 1; CHECK(sceCdStRead(2, buf, 1, &a) == 2 && !a && buf[0] == 10 && buf[512] == 11);
     CHECK(strtok(text, ", ")[0] == 'o' && strtok(0, ", ")[1] == 'w' && strtok(0, ", ")[4] == 'e' && !strtok(0, ", "));
+    CHECK(DelDrv("testdev") == -1 && AddDrv(&dev) == 0 && devOn);
+    a = open("testdev7:/file", 1); CHECK(a > 0 && devPath == '/' && open("testdev:x", 1) == -2);
+    CHECK(read(a, buf, 8) == 8 && buf[0] == 7 && buf[1] == 2 && lseek(a, 0, 0) == -48 && close(a) == 0 && read(a, buf, 8) == -9);
+    CHECK(DelDrv("testdev") == 0 && !devOn && open("testdev:/file", 1) < 0);
     printf(ok ? "libraries ok\n" : "libraries FAILED\n");
     return ok ? 0 : 2;
 }

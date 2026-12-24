@@ -112,6 +112,15 @@ int main(void) {
     SHOW("vblank end handler ran", vblankEnds >= 9);
     SHOW("cause", lastCause);
     SHOW("arg", lastArg);
+    // libgraph's sceGsSyncV: spins on INTC_STAT for vblank while the handler above is installed.
+    volatile unsigned* stat = (volatile unsigned*)0x1000F000;
+    int countBefore = vblanks;
+    for (int i = 0; i < 5; ++i) {
+        *stat = 4;
+        while (!(*stat & 4)) {}
+        *stat = 4;
+    }
+    SHOW("5 vblank waits took 5 vblanks", vblanks - countBefore == 5);
     kcall(0x15, 2, 0, 0, 0);                                    // DisableIntc
     int seen = vblanks, spin = 0;
     for (volatile int i = 0; i < 20000000; ++i) ++spin;         // ~4 frames of busy work

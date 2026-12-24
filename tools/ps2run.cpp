@@ -389,6 +389,10 @@ int main(int argc, char** argv) {
             sys.padState = held;
         }
         r = sys.runFrame();
+        if (sys.vblankCount() % 60 == 0) {
+            const std::string stuck = sys.stuckReport(sys.framesPresented());
+            if (!stuck.empty() && std::getenv("PS2_STUCK")) std::printf("%s", stuck.c_str());
+        }
         // --movie-log N: every N frames, where the EE is and what the IPU/DMA are doing (movie debugging)
         if (movieLog && sys.vblankCount() % movieLog == 0) {
             std::printf("[movie] frame %llu pc=%08x %s\n", (unsigned long long)sys.vblankCount(), sys.cpu().pc, sys.dmaSummary().c_str());

@@ -34,6 +34,8 @@ void System::resetKernel(bool keepIop) {
     intcMask_ = intcStat_ = dmacMask_ = 0;
     heapEnd_ = 0;
     vsyncFlagPtr_ = vsyncCsrPtr_ = 0;
+    statPoll_[0] = statPoll_[1] = StatPoll{};
+    if (!keepIop) { stuckPictures_ = 0; stuckFor_ = stuckReports_ = 0; }
     userCalls_.clear();
     alarms_.clear();
     exec_ = ExecRequest{};
@@ -170,6 +172,21 @@ bool System::interruptsEnabled() const {
     return (status & 1) && (status & (1u << 16)) && !(status & 6);   // IE, EIE, not in EXL/ERL
 }
 
+// Called just before the kernel acknowledges an event by itself.
+void System::keepForPoll(int which, uint32_t bit) {
+    StatPoll& p = statPoll_[which];
+    const bool polling = p.at != ~0ull && p.thread == currentThread_ && !idle_ && now() - p.at < 4096;
+    if (polling && !(p.seen & bit)) p.kept |= bit;      // its last look came before the event
+}
+
+uint32_t System::pollStat(int which, uint32_t value) {
+    if (!userCalls_.empty()) return value;              // a handler looking, not the waiting loop
+    StatPoll& p = statPoll_[which];
+    if (p.thread == currentThread_) value |= p.kept;
+    p = StatPoll{now(), currentThread_, value, 0};
+    return value;
+}
+
 // Runs the game's handlers for the lowest pending, unmasked interrupt, if the CPU
 // can take one now. Called whenever something changes that could allow delivery.
 void System::deliverPendingIntc() {
@@ -205,6 +222,7 @@ void System::deliverPendingIntc() {
         while (!(pending & (1u << cause))) ++cause;
         pending &= ~(1u << cause);
         intcStat_ &= ~(1u << cause);                    // the kernel acknowledges before dispatching
+        keepForPoll(0, 1u << cause);
         const auto& list = intcHandlers_[cause & 15];
         if (list.empty()) continue;
         ++intcDelivered_[cause & 15];
@@ -224,6 +242,7 @@ void System::deliverPendingIntc() {
         while (!(dpending & (1u << ch))) ++ch;
         dpending &= ~(1u << ch);
         dmacStat_ &= ~(1u << ch);                       // acknowledged by the kernel
+        keepForPoll(1, 1u << ch);
         const auto& list = dmacHandlers_[ch];
         if (list.empty()) continue;
         UserCall call;
@@ -240,6 +259,7 @@ void System::deliverPendingIntc() {
 // ---------------------------------------------------------------- hardware registers
 
 bool System::ioRead(uint32_t addr, uint64_t& v) {
+    ioReads_[ioReadPos_++ & 15] = addr;
     if (addr >= 0x10000000 && addr < 0x10002000 && (addr & 0x7FF) < 0x40) {   // timers
         const int i = static_cast<int>((addr - 0x10000000) >> 11);
         switch ((addr & 0x7FF) >> 4) {
@@ -280,12 +300,12 @@ bool System::ioRead(uint32_t addr, uint64_t& v) {
     case 0x10003000: case 0x10003010: v = 0; return true;   // GIF_CTRL / GIF_MODE
     case 0x10003020: v = 0; return true;               // GIF_STAT: idle, FIFO empty
     case 0x12001080: vuSync(kVsSiglbl); v = gs_.signalId(); return true;  // SIGLBLID
-    case 0x1000E010: v = dmacStat_ | (dmacMask_ << 16); return true;   // D_STAT
+    case 0x1000E010: v = pollStat(1, dmacStat_) | (dmacMask_ << 16); return true;   // D_STAT
     case 0x1000F200: v = sifMscom_; return true;       // SIF registers
     case 0x1000F210: v = sifSmcom_; return true;
     case 0x1000F220: v = sifMsflg_; return true;
     case 0x1000F230: v = sifSmflg_; return true;
-    case 0x1000F000: v = intcStat_; return true;       // INTC_STAT
+    case 0x1000F000: v = pollStat(0, intcStat_); return true;       // INTC_STAT
     case 0x1000F010: v = intcMask_; return true;       // INTC_MASK
     case 0x12001000:                                     // GS_CSR (+ FIFO empty, revision/id)
         // With the one-frame slack, a read takes the events the VU1/GS threads have posted
@@ -357,6 +377,7 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
     case 0x10003010: return true;                                           // GIF_MODE
     case 0x12001080: return true;
     case 0x1000E010:                                                        // D_STAT
+        if (userCalls_.empty()) statPoll_[1].kept &= ~static_cast<uint32_t>(v);
         dmacStat_ &= ~(static_cast<uint32_t>(v) & 0xE3FF);                  // write 1: clear status
         dmacMask_ ^= (static_cast<uint32_t>(v) >> 16) & 0xE3FF;             // write 1: toggle mask
         deliverPendingIntc();
@@ -364,7 +385,10 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
     case 0x1000F200: sifMscom_ = static_cast<uint32_t>(v); return true;
     case 0x1000F220: sifMsflg_ |= static_cast<uint32_t>(v); return true;    // EE sets its own flags
     case 0x1000F230: sifSmflg_ &= ~static_cast<uint32_t>(v); return true;   // EE clears the IOP's flags
-    case 0x1000F000: intcStat_ &= ~static_cast<uint32_t>(v); return true;   // write 1 to acknowledge
+    case 0x1000F000:
+        if (userCalls_.empty()) statPoll_[0].kept &= ~static_cast<uint32_t>(v);
+        intcStat_ &= ~static_cast<uint32_t>(v);
+        return true;   // write 1 to acknowledge
     case 0x1000F010:                                                        // write 1 to toggle
         intcMask_ ^= static_cast<uint32_t>(v) & 0x7FFF;
         deliverPendingIntc();
@@ -436,6 +460,90 @@ std::string System::debugState() const {
     if (!userCalls_.empty()) {
         std::snprintf(buf, sizeof buf, " handler_for_cause=%u saved_pc=%08X", userCalls_.back().cause, userCalls_.back().saved.pc);
         out += buf;
+    }
+    return out;
+}
+
+std::string System::stuckReport(uint64_t pictures) {
+    // A picture can stay on the screen while the game hangs, so it has to be drawing as well.
+    const uint64_t drawn = gs_.stats.packets;
+    const bool alive = pictures != stuckPictures_ && drawn != stuckDrawn_;
+    stuckPictures_ = pictures; stuckDrawn_ = drawn;
+    if (alive) { stuckFor_ = 0; return {}; }
+    if (++stuckFor_ != 8 && stuckFor_ != 60) return {};
+    if (stuckReports_ >= 6) return {};
+    ++stuckReports_;
+    char b[160];
+    std::snprintf(b, sizeof b, "[stuck] nothing new drawn and shown for %d s (%llu pictures so far); state for finding out why:\n", stuckFor_,
+                  static_cast<unsigned long long>(pictures));
+    std::string out = b;
+    auto code = [&](const char* what, uint32_t at, uint32_t before, uint32_t after) {
+        at &= ~3u;
+        for (uint32_t a = at - before; a != at + after; a += 4) {
+            if (((a - (at - before)) & 31) == 0) {
+                std::snprintf(b, sizeof b, "%s%s %08X:", a == at - before ? "" : "\n", what, a);
+                out += b;
+            }
+            const uint8_t* p = bus_.hostPointer(a, 4);
+            uint32_t w = 0;
+            if (p) std::memcpy(&w, p, 4);
+            std::snprintf(b, sizeof b, p ? " %08x" : " --------", w);
+            out += b;
+        }
+        out += "\n";
+    };
+    for (uint32_t i = 1; i < threads_.size(); ++i) {
+        const Thread& t = threads_[i];
+        if (!t.used || t.status == kDormant) continue;
+        const bool live = i == currentThread_ && !idle_;
+        const auto& g = live ? cpu_.gpr : t.ctx.gpr;
+        const uint32_t pc = live ? cpu_.pc : t.ctx.pc;
+        std::snprintf(b, sizeof b, "thread %u%s pc=%08X", i, live ? " (running)" : "", pc);
+        out += b;
+        static const char* const names[32] = {"", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+                                              "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"};
+        for (int r = 1; r < 32; ++r) { std::snprintf(b, sizeof b, " %s=%X", names[r], static_cast<uint32_t>(g[r].lo)); out += b; }
+        out += "\n";
+        code("  code", pc, 64, 64);
+        code("  from", static_cast<uint32_t>(g[31].lo), 64, 32);
+        // Its callers, from the return addresses on its stack.
+        const uint32_t sp = static_cast<uint32_t>(g[29].lo);
+        int shown = 0;
+        for (uint32_t k = 0; k < 0x200 && shown < (live ? 4 : 2); k += 4) {
+            const uint8_t* p = bus_.hostPointer(sp + k, 4);
+            if (!p) break;
+            uint32_t w, call; std::memcpy(&w, p, 4);
+            if (w < 0x00100008 || w >= 0x02000000 || (w & 3)) continue;
+            const uint8_t* q = bus_.hostPointer(w - 8, 4);
+            if (!q) continue;
+            std::memcpy(&call, q, 4);
+            if ((call >> 26) != 3 && (call & 0xFC00003F) != 9) continue;
+            code("  caller", w, 96, 32);
+            ++shown;
+        }
+    }
+    out += "registers it read last:";
+    std::vector<uint32_t> seen;
+    for (uint32_t i = 0; i < 16; ++i) {
+        const uint32_t a = ioReads_[(ioReadPos_ - 1 - i) & 15];
+        if (!a || std::find(seen.begin(), seen.end(), a) != seen.end()) continue;
+        seen.push_back(a);
+        std::snprintf(b, sizeof b, " %08X", a);
+        out += b;
+    }
+    std::snprintf(b, sizeof b, "\nD_CTRL=%X D_ENABLE=%X INTC=%04X/%04X D_STAT=%04X/%04X CSR=%llX IMR=%llX\n", dmaCtrl_, dmaEnable_,
+                  intcStat_, intcMask_, dmacStat_, dmacMask_, static_cast<unsigned long long>(gsCsr_), static_cast<unsigned long long>(gsImr_));
+    out += b;
+    for (int c = 0; c < 10; ++c) {
+        std::snprintf(b, sizeof b, "D%d chcr=%08X madr=%08X qwc=%X tadr=%08X\n", c, dma_[c].chcr, dma_[c].madr, dma_[c].qwc, dma_[c].tadr);
+        if (dma_[c].chcr || dma_[c].madr) out += b;
+    }
+    for (size_t i = 0; i < semas_.size(); ++i) {
+        const Sema& s = semas_[i];
+        if (!s.used) continue;
+        bool waited = false;
+        for (const Thread& t : threads_) if (t.used && t.status == kWait && t.waitType == kWaitSema && t.waitId == i + 1) waited = true;
+        if (waited) { std::snprintf(b, sizeof b, "semaphore %zu count=%d max=%d is waited for\n", i + 1, s.count, s.max); out += b; }
     }
     return out;
 }

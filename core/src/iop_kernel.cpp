@@ -42,13 +42,13 @@ void IopKernel::reset() {
     for (int i = 0; i < kNumHostLibs; ++i) libs_.push_back({kHostLibs[i], {}, true});
     modules_.clear(); nextModuleId_ = 2;
     servers_.clear(); eeCalls_.clear(); nextRpcId_ = 0; loggedEeCalls_ = 0; rpcQueues_.clear(); queueThread_.clear(); serving_.clear(); cmdHandlers_.clear();
-    files_.clear(); nextFd_ = 1;
+    files_.clear(); nextFd_ = 1; devices_.clear(); deviceFiles_.clear(); nested_.clear();
     unknownCalls_.clear(); reportedCalls_.clear(); missingLibs_.clear();
     hostLibsdUsed_ = false; sd_ = SdState{};
     std::fill(ramVec_.begin(), ramVec_.end(), 0);
     stubBase_ = kStubArea;
     intrStackTop_ = kIntrStackTop;
-    for (uint32_t code : {kThreadExit, kIntrReturn, kModuleReturn, kRpcReturn}) {
+    for (uint32_t code : {kThreadExit, kIntrReturn, kModuleReturn, kRpcReturn, kCallReturn}) {
         cpu.write32(stubAddr(code), kSyscallOp | (code << 6));
         cpu.write32(stubAddr(code) + 4, 0);
     }
@@ -270,6 +270,18 @@ void IopKernel::callInInterrupt(uint32_t func, uint32_t a0, uint32_t a1, uint32_
     c.pc = func; c.nextPc = func + 4;
     cpu.restore(c);
     if (current_ < 0) current_ = -2;                            // running a handler while idle
+}
+
+void IopKernel::callOnThread(uint32_t func, const uint32_t (&args)[4], uint32_t gp, std::function<void(uint32_t)> after) {
+    const IopCpu::Context back = cpu.save();
+    nested_[nestedKey()].push_back({back, std::move(after)});
+    IopCpu::Context c = back;
+    for (int i = 0; i < 4; ++i) c.gpr[4 + i] = args[i];
+    c.gpr[28] = gp;
+    c.gpr[29] = back.gpr[29] - 32;                              // room for its register arguments
+    c.gpr[31] = stubAddr(kCallReturn);
+    c.pc = func; c.nextPc = func + 4;
+    cpu.restore(c);
 }
 
 // ---------------------------------------------------------------- timers
@@ -584,6 +596,17 @@ bool IopKernel::syscall(uint32_t code) {
         intrAfter_ = nullptr;
         if (after) after(r);
         if (current_ == -1) { needResched_ = true; cpu.stop(); }
+        return true; }
+    case kCallReturn: {
+        const uint32_t r = cpu.gpr[2];
+        auto it = nested_.find(nestedKey());
+        if (it == nested_.end() || it->second.empty()) return true;
+        NestedCall n = std::move(it->second.back());
+        it->second.pop_back();
+        if (it->second.empty()) nested_.erase(it);
+        cpu.restore(n.back);
+        if (n.after) n.after(r); else ret(r);
+        if (needResched_) schedule();
         return true; }
     case kModuleReturn: {
         Thread* t = cur();

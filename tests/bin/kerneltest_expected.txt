@@ -4,6 +4,7 @@ vblank handler ran 10 times: 1
 vblank end handler ran: 1
 cause: 2
 arg: 4660
+5 vblank waits took 5 vblanks: 1
 disabled stays quiet: 1
 sema id: 1
 poll 1: 1
