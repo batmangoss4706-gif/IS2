@@ -312,7 +312,7 @@ private struct LivingRoomScreen: View {
                 .padding(.top, 6)
             Text(game.playedText).font(.system(size: 15)).opacity(0.7).padding(.top, 7)
             HStack(spacing: 10) {
-                PlayButton(height: wide ? 46 : 52) { model.play(game) }
+                PlayButton(height: wide ? 46 : 52) { model.choose(game) }
                 Button(action: all) {
                     Text("All games").font(.system(size: 17, weight: .semibold))
                         .frame(width: 132, height: wide ? 46 : 52)
@@ -449,7 +449,7 @@ private struct LibraryScreen: View {
                 Text(featured.name).font(.system(size: wide ? 28 : 34, weight: .bold)).tracking(-0.7)
                     .lineLimit(2).minimumScaleFactor(0.7).padding(.top, 5)
                 HStack(spacing: 16) {
-                    PlayButton(height: 48) { model.play(featured) }.frame(width: 142)
+                    PlayButton(height: 48) { model.choose(featured) }.frame(width: 142)
                     Text(featured.playedText).font(.system(size: 13, weight: .medium)).opacity(0.75).lineLimit(2)
                 }
                 .padding(.top, 14)
@@ -462,7 +462,7 @@ private struct LibraryScreen: View {
     }
 
     private func tile(_ game: EmulatorModel.Game) -> some View {
-        Button { model.play(game) } label: {
+        Button { model.choose(game) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Color.black
                     .aspectRatio(3.0 / 4.0, contentMode: .fit)
@@ -483,7 +483,7 @@ private struct LibraryScreen: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            Button { model.play(game) } label: { Label("Play", systemImage: "play") }
+            Button { model.choose(game) } label: { Label("Play", systemImage: "play") }
             Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
             if GameArt.cover(game.id) != nil {
                 Button { GameArt.removeCover(game.id); model.artChanged() } label: { Label("Remove cover", systemImage: "xmark.circle") }

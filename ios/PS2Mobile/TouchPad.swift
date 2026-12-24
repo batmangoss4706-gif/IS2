@@ -15,6 +15,7 @@ struct TouchPad: UIViewRepresentable {
             model?.touchStick = left
             model?.touchRightStick = right
         }
+        v.onHome = { [weak model] in model?.goHome() }
         return v
     }
     func updateUIView(_ view: TouchPadView, context: Context) {
@@ -47,22 +48,24 @@ private enum PadArt {
         "light.circle": CGRect(x: 1048, y: 1028, width: 258, height: 258),
         "light.cross": CGRect(x: 1310, y: 1028, width: 258, height: 258),
         "light.square": CGRect(x: 1572, y: 1028, width: 258, height: 258),
-        "rest.l2": CGRect(x: 1834, y: 1028, width: 318, height: 210),
-        "rest.l1": CGRect(x: 2156, y: 1028, width: 318, height: 210),
-        "rest.r1": CGRect(x: 0, y: 1290, width: 318, height: 210),
-        "rest.r2": CGRect(x: 322, y: 1290, width: 318, height: 210),
-        "light.l2": CGRect(x: 644, y: 1290, width: 318, height: 210),
-        "light.l1": CGRect(x: 966, y: 1290, width: 318, height: 210),
-        "light.r1": CGRect(x: 1288, y: 1290, width: 318, height: 210),
-        "light.r2": CGRect(x: 1610, y: 1290, width: 318, height: 210),
-        "rest.l3": CGRect(x: 1932, y: 1290, width: 216, height: 168),
-        "rest.select": CGRect(x: 2152, y: 1290, width: 306, height: 168),
-        "rest.start": CGRect(x: 0, y: 1504, width: 306, height: 168),
-        "rest.r3": CGRect(x: 310, y: 1504, width: 216, height: 168),
-        "light.l3": CGRect(x: 530, y: 1504, width: 216, height: 168),
-        "light.select": CGRect(x: 750, y: 1504, width: 306, height: 168),
-        "light.start": CGRect(x: 1060, y: 1504, width: 306, height: 168),
-        "light.r3": CGRect(x: 1370, y: 1504, width: 216, height: 168),
+        "rest.home": CGRect(x: 1834, y: 1028, width: 252, height: 252),
+        "light.home": CGRect(x: 2090, y: 1028, width: 252, height: 252),
+        "rest.l2": CGRect(x: 0, y: 1290, width: 318, height: 210),
+        "rest.l1": CGRect(x: 322, y: 1290, width: 318, height: 210),
+        "rest.r1": CGRect(x: 644, y: 1290, width: 318, height: 210),
+        "rest.r2": CGRect(x: 966, y: 1290, width: 318, height: 210),
+        "light.l2": CGRect(x: 1288, y: 1290, width: 318, height: 210),
+        "light.l1": CGRect(x: 1610, y: 1290, width: 318, height: 210),
+        "light.r1": CGRect(x: 1932, y: 1290, width: 318, height: 210),
+        "light.r2": CGRect(x: 0, y: 1504, width: 318, height: 210),
+        "rest.l3": CGRect(x: 322, y: 1504, width: 216, height: 168),
+        "rest.select": CGRect(x: 542, y: 1504, width: 306, height: 168),
+        "rest.start": CGRect(x: 852, y: 1504, width: 306, height: 168),
+        "rest.r3": CGRect(x: 1162, y: 1504, width: 216, height: 168),
+        "light.l3": CGRect(x: 1382, y: 1504, width: 216, height: 168),
+        "light.select": CGRect(x: 1602, y: 1504, width: 306, height: 168),
+        "light.start": CGRect(x: 1912, y: 1504, width: 306, height: 168),
+        "light.r3": CGRect(x: 2222, y: 1504, width: 216, height: 168),
     ]
     /// A layer showing one part of the picture. Every layer shares the one picture.
     static func layer(_ name: String) -> CALayer {
@@ -80,8 +83,12 @@ final class TouchPadView: UIView {
     var onButtons: ((PadButtons) -> Void)?
     /// Left and right stick, -1...1 with y up; nil while not touched.
     var onSticks: ((CGPoint?, CGPoint?) -> Void)?
+    /// The logo button was tapped.
+    var onHome: (() -> Void)?
+    /// Its own bit, which the game never gets to see.
+    private static let home = PadButtons(rawValue: 1 << 31)
 
-    private enum Group: Int { case dpad, face, left, right, middle, leftStick, rightStick }
+    private enum Group: Int { case dpad, face, left, right, middle, home, leftStick, rightStick }
 
     /// One button: its light (the glass itself never changes), where it is, and how far from its centre a finger still counts.
     private final class Key {
@@ -134,7 +141,8 @@ final class TouchPadView: UIView {
             (.up, .dpad, "up"), (.down, .dpad, "down"), (.left, .dpad, "left"), (.right, .dpad, "right"),
             (.triangle, .face, "triangle"), (.circle, .face, "circle"), (.cross, .face, "cross"), (.square, .face, "square"),
             (.l2, .left, "l2"), (.l1, .left, "l1"), (.r1, .right, "r1"), (.r2, .right, "r2"),
-            (.l3, .middle, "l3"), (.select, .middle, "select"), (.start, .middle, "start"), (.r3, .middle, "r3")]
+            (.l3, .middle, "l3"), (.select, .middle, "select"), (.start, .middle, "start"), (.r3, .middle, "r3"),
+            (Self.home, .home, "home")]
         keys = names.map { Key($0.0, $0.1, $0.2) }
         layer.addSublayer(dpad)
         for key in keys { if let glass = key.glass { layer.addSublayer(glass) } }
@@ -167,7 +175,8 @@ final class TouchPadView: UIView {
             let column = (w - h * 4 / 3) / 2, low = h - 393 * k
             func y(_ v: CGFloat) -> CGFloat { low + v * k }
             xl = max(column - 64 * k, margins.left > 0 ? 100 * k : 86 * k)
-            crossY = y(108); stickY = y(290)
+            crossY = y(108); stickY = y(284)
+            place(Self.home, w - xl, y(365), 38 / 52 * k)
             dpadScale = 112 / 138 * k; stickScale = 106 / 116 * k; faceScale = 46 / 54 * k; spread = 37 * k
             let shoulder = 30 / 38 * k, middle = 20 / 24 * k
             for (bit, x) in [(PadButtons.l2, -44), (.l1, 22)] as [(PadButtons, CGFloat)] { place(bit, xl + x * k, y(28), shoulder) }
@@ -182,6 +191,7 @@ final class TouchPadView: UIView {
             func y(_ v: CGFloat) -> CGFloat { low + v * k }
             xl = 94 * k
             crossY = y(548); stickY = y(706)
+            place(Self.home, w / 2, y(627), k)
             dpadScale = k; stickScale = k; faceScale = k; spread = 44 * k
             place(.l2, 56 * k, y(438), k); place(.l1, 138 * k, y(438), k)
             place(.r1, w - 138 * k, y(438), k); place(.r2, w - 56 * k, y(438), k)
@@ -248,7 +258,7 @@ final class TouchPadView: UIView {
     private func group(at p: CGPoint) -> Group? {
         var best: Group?, bestDistance: CGFloat = .greatestFiniteMagnitude
         for key in keys {
-            let limit: CGFloat = key.group == .middle ? 9 : 18
+            let limit: CGFloat = key.group == .home ? 4 : key.group == .middle ? 9 : 18
             let d = key.distance(to: p)
             if d <= limit, d < bestDistance { best = key.group; bestDistance = d }
         }
@@ -274,6 +284,7 @@ final class TouchPadView: UIView {
         // The nearest button of the group; between two face buttons, both.
         let near = keys.filter { $0.group == group }.sorted { $0.distance(to: p) < $1.distance(to: p) }
         guard let first = near.first else { return [] }
+        if group == .home, first.distance(to: p) > 12 { return [] }    // slid off: not meant
         if first.distance(to: p) > 60 { return [] }                  // slid well away: let go
         var b = first.bit
         if group == .face, near.count > 1, near[1].distance(to: p) < 5 { b.insert(near[1].bit) }
@@ -331,7 +342,12 @@ final class TouchPadView: UIView {
         }
         update()
     }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches) }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // The home button works when the finger lifts while still on it.
+        let goHome = touches.contains { fingers[ObjectIdentifier($0)]?.bits.contains(Self.home) == true }
+        lift(touches)
+        if goHome { onHome?() }
+    }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches) }
 
     private func lift(_ touches: Set<UITouch>) {
@@ -356,7 +372,7 @@ final class TouchPadView: UIView {
         for finger in fingers.values { now.formUnion(finger.bits) }
         onSticks?(leftStick.value, rightStick.value)
         guard now != pressed else { return }
-        onButtons?(now)
+        onButtons?(now.subtracting(Self.home))
         if !now.subtracting(pressed).isEmpty { click.impactOccurred(); click.prepare() }
         for key in keys where now.contains(key.bit) != pressed.contains(key.bit) {
             shine(key.light, now.contains(key.bit))

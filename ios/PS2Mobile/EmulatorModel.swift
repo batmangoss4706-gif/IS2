@@ -204,7 +204,7 @@ final class EmulatorModel: ObservableObject {
         noteSession()
         playingSince = nil
     }
-    func cameBack() { if playing != nil && playingSince == nil { playingSince = Date() } }
+    func cameBack() { if inGame && playing != nil && playingSince == nil { playingSince = Date() } }
 
     @Published var library: [Game] = []
     /// True while a game is on screen; false shows the game menu.
@@ -358,6 +358,7 @@ final class EmulatorModel: ObservableObject {
     /// Takes a game off the list. The disc file is left alone, unless it's a copy the app
     /// unpacked for itself from a compressed file.
     func remove(_ game: Game) {
+        if paused == game.id { releaseDisc(); playing = nil }
         if game.unpacked == true {
             var stale = false
             if let url = try? URL(resolvingBookmarkData: game.bookmark, bookmarkDataIsStale: &stale),
@@ -383,8 +384,42 @@ final class EmulatorModel: ObservableObject {
             }
             saveLibrary()
         }
+        playing = nil
+        playingSince = nil
         bootDisc(url: url)
         if inGame { playing = game.id; playingSince = Date() }
+    }
+
+    /// The home button: back to the games, with this one kept as it is until it is continued,
+    /// another one is started or iOS closes the app.
+    func goHome() {
+        guard inGame else { return }
+        // Not from the list, or no longer running: there is nothing to continue.
+        guard playing != nil, emulator.isRunning else { backToLibrary(); return }
+        emulator.stop()                                            // only halts it; start() goes on from here
+        noteSession()
+        playingSince = nil
+        paused = playing
+        inGame = false
+        CrashLogAppend("[library] paused, back to the games\n")
+    }
+
+    /// The game waiting to be continued, and the one the player is asked about.
+    private var paused: UUID?
+    @Published var askingToContinue: Game?
+
+    /// What the menu's play buttons do.
+    func choose(_ game: Game) {
+        if paused == game.id { askingToContinue = game } else { play(game) }
+    }
+
+    func continuePaused() {
+        guard paused != nil else { return }
+        paused = nil
+        CrashLogAppend("[library] continued\n")
+        emulator.start()
+        inGame = true
+        playingSince = Date()
     }
 
     /// Stops the game and goes back to the menu.
@@ -439,6 +474,7 @@ final class EmulatorModel: ObservableObject {
 
     private func releaseDisc() {
         emulator.stop()
+        paused = nil
         discURL?.stopAccessingSecurityScopedResource()
         discURL = nil
     }

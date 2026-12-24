@@ -47,6 +47,16 @@ struct ContentView: View {
         } message: {
             Text(model.alertMessage ?? "")
         }
+        .alert(model.askingToContinue?.title ?? "", isPresented: Binding(
+            get: { model.askingToContinue != nil },
+            set: { if !$0 { model.askingToContinue = nil } }), presenting: model.askingToContinue
+        ) { game in
+            Button("Continue") { model.continuePaused() }
+            Button("Start over", role: .destructive) { model.play(game) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This game is paused. Continue where you left off, or start it over? Starting over loses anything you haven't saved in the game.")
+        }
         .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag) }
     }
 
@@ -125,7 +135,7 @@ struct ContentView: View {
 
     private var topBar: some View {
         HStack(spacing: 14) {
-            Button { model.backToLibrary() } label: { Label("Menu", systemImage: "house") }
+            Button { model.goHome() } label: { Label("Menu", systemImage: "house") }
             Button { showLog.toggle() } label: { Label("Log", systemImage: "text.alignleft") }
             Button { UIPasteboard.general.string = model.reportText } label: {
                 Label("Copy log", systemImage: "doc.on.doc")
