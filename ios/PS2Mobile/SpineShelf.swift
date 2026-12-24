@@ -5,8 +5,8 @@ import UIKit
 // side by side with their backs to the player. A glowing bar goes through them; tapping one pulls
 // it out, turns it round and tells about the game.
 
-private let glow = Color(red: 0.60, green: 0.36, blue: 1)
-private let paleGlow = Color(red: 0.79, green: 0.64, blue: 1)
+private var glow: Color { ThemeStore.glow }
+private var paleGlow: Color { ThemeStore.paleGlow }
 
 /// Sizes for a screen. `big` is how it looks at the shelf; from the TV the same shelf is `zoom`
 /// times smaller and further down.
@@ -61,7 +61,9 @@ struct GameSpine: View {
     private static let outline = CGRect(x: 0.0968, y: 0.0133, width: 0.8065, height: 0.9735)
     private static let paper = CGRect(x: 0.1613, y: 0.1427, width: 0.6774, height: 0.8296)
 
+    @Environment(\.themeVersion) private var themeVersion
     var body: some View {
+        let _ = themeVersion
         let w = width / Self.outline.width, h = height / Self.outline.height
         let pw = Self.paper.width * w + 1, ph = Self.paper.height * h + 1
         ZStack(alignment: .topLeading) {
@@ -157,7 +159,9 @@ private struct ShelfRun: View, Animatable {
         set { at = newValue.first; landed = newValue.second }
     }
 
+    @Environment(\.themeVersion) private var themeVersion
     var body: some View {
+        let _ = themeVersion
         let m = metrics
         let camera: CGFloat = m.camera(at: at, count: games.count)
         let lightX: CGFloat = m.size.width / 2 + (at - camera) * m.pitch - m.depth * 1.7
@@ -416,14 +420,16 @@ struct GlowBar: View {
     let count: Int
     @Binding var selected: Int
 
+    @Environment(\.themeVersion) private var themeVersion
     var body: some View {
+        let _ = themeVersion
         HStack(spacing: 6) {
             HoldArrow(symbol: "chevron.left", label: "Previous game", enabled: selected > 0) { step(-1) }
             track
             HoldArrow(symbol: "chevron.right", label: "Next game", enabled: selected < count - 1) { step(1) }
         }
         .padding(5)
-        .background(Color(red: 0.10, green: 0.05, blue: 0.20).opacity(0.72), in: Capsule())
+        .background(ThemeStore.shared.current == .original ? Color(red: 0.10, green: 0.05, blue: 0.20).opacity(0.72) : Color.black.opacity(0.66), in: Capsule())
         .overlay(Capsule().stroke(LinearGradient(colors: [paleGlow, glow], startPoint: .top, endPoint: .bottom), lineWidth: 1.6))
         .shadow(color: glow.opacity(0.85), radius: 7)
         .shadow(color: glow.opacity(0.55), radius: 20)
@@ -470,7 +476,9 @@ private struct HoldArrow: View {
     @State private var down = false
     @State private var going: Task<Void, Never>?
 
+    @Environment(\.themeVersion) private var themeVersion
     var body: some View {
+        let _ = themeVersion
         Image(systemName: symbol)
             .font(.system(size: 19, weight: .bold))
             .foregroundStyle(enabled ? paleGlow : Color.white.opacity(0.25))

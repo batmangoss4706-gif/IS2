@@ -1,0 +1,12 @@
+// picture, layers, bright room, where its console part starts, rows with something in them (0: all), device lights
+{"SceneLiving.jpg", "Living", false, 0, 756, 1412, 1.0f},
+{"SceneLivingWide.jpg", "LivingWide", false, 712, 219, 640, 1.0f},
+{"SceneStudio.jpg", "Studio", true, 108, 392, 0, 1.0f},
+{"SceneStudioWide.jpg", "StudioWide", true, 874, 0, 0, 1.0f},
+{"SceneConsole.jpg", "Console", false, 355, 679, 0, 0.3f},
+{"SceneConsoleLit.jpg", "Console", false, 355, 679, 0, 1.0f},
+{"SceneConsoleWide.jpg", "ConsoleWide", false, 482, 0, 0, 0.3f},
+{"SceneConsoleWideLit.jpg", "ConsoleWide", false, 482, 0, 0, 1.0f},
+{"ShelfRow.jpg", "Row", false, 0, 0, 0, 1.0f},
+{"ShelfRowWide.jpg", "RowWide", false, 0, 0, 0, 1.0f},
+{"ShelfClose.jpg", "Close", false, 0, 0, 0, 1.0f},

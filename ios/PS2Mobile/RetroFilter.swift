@@ -83,7 +83,7 @@ struct RetroSection: View {
                 }
                 .frame(width: 120, height: 90)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(on ? Color(red: 0.62, green: 0.38, blue: 1) : .white.opacity(0.12), lineWidth: on ? 3 : 1) }
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(on ? ThemeStore.glow : .white.opacity(0.12), lineWidth: on ? 3 : 1) }
                 Text(item.name).font(.footnote.weight(on ? .semibold : .regular)).foregroundStyle(on ? .primary : .secondary)
             }
         }

@@ -70,7 +70,9 @@ private struct BoxPart<Under: View>: View {
     let name: String
     let width: CGFloat
     @ViewBuilder let under: Under
+    @Environment(\.themeVersion) private var themeVersion
     var body: some View {
+        let _ = themeVersion
         let w = width / ShelfInfo.boxOutline.width
         let h = w * ShelfInfo.boxPicture.height / ShelfInfo.boxPicture.width
         let p = ShelfInfo.paper
@@ -169,7 +171,7 @@ private struct ShelfBox: View {
     private var pausedTag: some View {
         Text("Paused").font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white)
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Color(red: 0.48, green: 0.27, blue: 0.95), in: Capsule())
+            .background(ThemeStore.shared.current == .original ? Color(red: 0.48, green: 0.27, blue: 0.95) : ThemeStore.badge, in: Capsule())
             .padding(.bottom, 8)
     }
 }
@@ -213,7 +215,9 @@ struct RoomView: View {
         .frame(width: size.width)
     }
 
+    @Environment(\.themeVersion) private var themeVersion
     var body: some View {
+        let _ = themeVersion
         if still { everything.frame(width: size.width, height: size.height, alignment: .top) } else { scrolling }
     }
 
@@ -304,7 +308,9 @@ struct DiscShow: View {
     @State private var start = Date()
     @State private var finished = false
 
+    @Environment(\.themeVersion) private var themeVersion
     var body: some View {
+        let _ = themeVersion
         GeometryReader { geo in
             TimelineView(.animation) { line in
                 picture(at: line.date.timeIntervalSince(start), size: geo.size)

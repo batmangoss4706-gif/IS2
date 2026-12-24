@@ -25,9 +25,22 @@ struct TouchPad: UIViewRepresentable {
 }
 
 /// The controls, all in one picture (PadGlass.png, 3 pixels a point). "rest" is the control
-/// itself, "light" the extra purple light that is faded in over it while it is held.
+/// itself, "light" the extra light that is faded in over it while it is held.
 private enum PadArt {
-    static let image = UIImage(named: "PadGlass.png")?.cgImage
+    static var image: CGImage? {
+        let place = ThemeStore.place(of: "PadGlass.png")
+        if let made, made.theme == place.theme { return made.image }
+        if let file = place.file {
+            guard let painted = UIImage(contentsOfFile: file.path)?.cgImage else { return plain }   // not ready yet
+            made = (place.theme, painted)
+            return painted
+        }
+        made = nil
+        return plain
+    }
+    /// The painted picture of the theme in use. Only used on the main thread.
+    private static var made: (theme: String, image: CGImage)?
+    private static let plain = UIImage(named: "PadGlass.png")?.cgImage
     /// Room around every control for its glow, in points.
     static let margin: CGFloat = 16
     static let places: [String: CGRect] = [

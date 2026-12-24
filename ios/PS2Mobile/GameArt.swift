@@ -37,8 +37,18 @@ enum GameArt {
         remove("\(id.uuidString)-shot.jpg")
     }
 
-    /// One of the pictures that come with the app.
+    /// One of the pictures that come with the app, in the colours of the theme if it is painted already.
     static func bundled(_ name: String) -> UIImage? {
+        let place = ThemeStore.place(of: name)
+        if let painted = place.file {
+            let key = "\(place.theme)/\(name)" as NSString
+            if let hit = cache.object(forKey: key) { return hit }
+            if let file = UIImage(contentsOfFile: painted.path) {
+                let image = file.preparingForDisplay() ?? file
+                cache.setObject(image, forKey: key)
+                return image
+            }
+        }
         if let hit = cache.object(forKey: name as NSString) { return hit }
         guard let path = Bundle.main.path(forResource: name, ofType: nil),
               let file = UIImage(contentsOfFile: path) else { return nil }

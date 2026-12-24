@@ -19,6 +19,7 @@ struct MenuView: View {
     @State private var pickedPhoto: PhotosPickerItem?
     @State private var opening: Opening?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var theme = ThemeStore.shared
 
     /// A game whose disc is on its way into the console.
     private struct Opening: Equatable {
@@ -49,6 +50,7 @@ struct MenuView: View {
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .preferredColorScheme(light ? .light : .dark)
         .environment(\.artVersion, model.artVersion)
+        .environment(\.themeVersion, theme.version)
         .photosPicker(isPresented: $pickingCover, selection: $pickedPhoto, matching: .images)
         .onChange(of: pickedPhoto) { _, item in
             guard let item, let game = coverGame else { return }
@@ -124,7 +126,7 @@ struct MenuView: View {
 
 private let ink = Color(red: 0.106, green: 0.090, blue: 0.078)
 let surface = Color(red: 0.071, green: 0.071, blue: 0.078)
-private let accent = Color(red: 1.0, green: 0.353, blue: 0.271)
+private var accent: Color { ThemeStore.accent }
 
 /// Glass for controls that float over the pictures.
 struct Glass<S: Shape>: ViewModifier {
@@ -248,8 +250,10 @@ private struct MenuTabBar: View {
 private struct SceneImage: View {
     let name: String
     let size: CGSize
+    @Environment(\.themeVersion) private var themeVersion
 
     var body: some View {
+        let _ = themeVersion
         GeometryReader { geo in
             let scale = max(geo.size.width / size.width, geo.size.height / size.height)
             let w = size.width * scale, h = size.height * scale
@@ -271,15 +275,17 @@ private struct SceneImage: View {
 struct TubePicture: View {
     let shot: UIImage?
     let maskName: String
+    @Environment(\.themeVersion) private var themeVersion
 
     var body: some View {
+        let _ = themeVersion
         ZStack {
             if let shot {
                 Image(uiImage: shot).resizable()
                 RadialGradient(colors: [.clear, .black.opacity(0.45)], center: .center, startRadius: 40, endRadius: 170)
             } else {
                 Color.black
-                RadialGradient(colors: [Color(red: 0.16, green: 0.12, blue: 0.34), .black], center: .center, startRadius: 0, endRadius: 150)
+                RadialGradient(colors: [ThemeStore.idle, .black], center: .center, startRadius: 0, endRadius: 150)
                 GeometryReader { g in
                     ISMark().fill(Color.white.opacity(0.88))
                         .frame(width: g.size.width * 0.3, height: g.size.height * 0.42)
@@ -609,10 +615,22 @@ private struct SettingsScreen: View {
     @AppStorage("shelfStyle") private var shelfStyle = "spines"
     @AppStorage(CoverFinder.key) private var coverAddress = ""
     @FocusState private var typingAddress: Bool
+    @ObservedObject var theme = ThemeStore.shared
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    NavigationLink { ThemeScreen() } label: {
+                        HStack(spacing: 12) {
+                            Text("Console color")
+                            Spacer(minLength: 8)
+                            Text(theme.current.name).foregroundStyle(.secondary).lineLimit(1)
+                            Circle().fill(Color(hex: theme.current.shell)).frame(width: 22, height: 22)
+                                .overlay { Circle().strokeBorder(Color(hex: theme.current.light), lineWidth: 3) }
+                        }
+                    }
+                } footer: { Text("\(ConsoleTheme.all.count - 1) colors of the PS2 for the console, the controller and their lights.") }
                 Section("Game shelf") {
                     Picker("Boxes", selection: $shelfStyle) {
                         Text("Side by side").tag("spines")
