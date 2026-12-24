@@ -3,7 +3,7 @@ import UIKit
 
 /// The retro looks of the picture. The numbers are the shader's (DisplayShader.h).
 enum RetroLook: Int, CaseIterable, Identifiable {
-    case off = 0, television, arcade, tape, sixteenBit, pocket, blackAndWhite
+    case off = 0, television = 1, crt = 7, arcade = 2, tape = 3, sixteenBit = 4, pocket = 5, blackAndWhite = 6
 
     static let key = "retroLook", amountKey = "retroAmount"
     var id: Int { rawValue }
@@ -12,6 +12,7 @@ enum RetroLook: Int, CaseIterable, Identifiable {
         switch self {
         case .off: return "Off"
         case .television: return "Old TV"
+        case .crt: return "CRT TV"
         case .arcade: return "Arcade"
         case .tape: return "Video tape"
         case .sixteenBit: return "16-bit"
@@ -24,6 +25,7 @@ enum RetroLook: Int, CaseIterable, Identifiable {
         switch self {
         case .off: return "The game's own picture."
         case .television: return "Curved glass, soft lines and a warm glow, like the TV games were first played on."
+        case .crt: return "A color tube up close: bold scan lines, red, green and blue stripes, deep curved glass and glow."
         case .arcade: return "Sharp dark lines and strong colors, almost flat."
         case .tape: return "Smeared colors, a little noise and an unsteady bottom edge."
         case .sixteenBit: return "Big pixels and few colors, mixed with dots."
@@ -32,13 +34,13 @@ enum RetroLook: Int, CaseIterable, Identifiable {
         }
     }
 
-    /// Example pictures: one strip, a tile for each look in order.
+    /// Example pictures: one strip, a tile for each look in the order of the numbers.
     private static let tiles: [UIImage] = {
         guard let url = Bundle.main.url(forResource: "RetroLooks", withExtension: "jpg"),
               let strip = UIImage(contentsOfFile: url.path)?.cgImage else { return [] }
         let width = strip.width / allCases.count
-        return allCases.compactMap { look in
-            strip.cropping(to: CGRect(x: look.rawValue * width, y: 0, width: width, height: strip.height)).map { UIImage(cgImage: $0) }
+        return (0..<allCases.count).compactMap { number in
+            strip.cropping(to: CGRect(x: number * width, y: 0, width: width, height: strip.height)).map { UIImage(cgImage: $0) }
         }
     }()
     var example: UIImage? { Self.tiles.indices.contains(rawValue) ? Self.tiles[rawValue] : nil }

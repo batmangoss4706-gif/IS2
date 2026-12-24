@@ -237,6 +237,49 @@ inline float3 tube(texture2d<float> t, DisplayInfo d, float px, float py) {
     return c * ((1.0f - (arcade ? 0.07f : 0.13f) * k * r) * inside);
 }
 
+// A colour tube seen from up close: a beam per line that gets thicker with brightness, the
+// red, green and blue stripes of the glass, colours that miss each other a little at the sides.
+inline float3 crtTv(texture2d<float> t, DisplayInfo d, float px, float py) {
+    const float k = d.amount;
+    float cx = px / d.dstW * 2.0f - 1.0f, cy = py / d.dstH * 2.0f - 1.0f;
+    const float bend = 0.052f * k, xx = cx * cx, yy = cy * cy;
+    cx *= 1.0f + bend * yy; cy *= 1.0f + bend * 1.25f * xx;
+    const float ax = 1.0f - abs(cx), ay = 1.0f - abs(cy);
+    const float round_ = 0.085f * k, ex = max(round_ - ax, 0.0f), ey = max(round_ - ay * 0.75f, 0.0f);
+    const float depth = round_ - sqrt(ex * ex + ey * ey);
+    const float inside = ramp(-0.004f, 0.008f, depth) * (ax > 0.0f && ay > 0.0f ? 1.0f : 0.0f);
+    if (inside <= 0.0f) return float3{0.0f, 0.0f, 0.0f};
+    const float v = cy * 0.5f + 0.5f, sx = (cx * 0.5f + 0.5f) * d.srcW, sy = v * d.srcH;
+    // The two nearest lines, each with its own beam.
+    const float lines = d.dstH / linePixels(d), beam = v * lines - 0.5f, first = floor(beam), f = beam - first;
+    const float perLine = d.srcH / lines;
+    const float3 a = blendAt(t, sx, (first + 0.5f) * perLine), b = blendAt(t, sx, (first + 1.5f) * perLine);
+    const float la = clamp(luma(a), 0.0f, 1.0f), lb = clamp(luma(b), 0.0f, 1.0f);
+    const float wa = 0.29f + 0.12f * la, wb = 0.29f + 0.12f * lb, g = 1.0f - f;
+    const float ha = exp(-f * f / (2.0f * wa * wa)), hb = exp(-g * g / (2.0f * wb * wb));
+    float3 c = (a * ha + b * hb) * k + (a * g + b * f) * (1.0f - k);
+    // Red to one side, blue to the other, more so away from the middle.
+    const float off = (0.35f + 1.1f * abs(cx)) * k, light = ha + hb;
+    const float3 mid = a * g + b * f;
+    const float share = light * k + 1.0f - k;
+    c.x += (blendAt(t, sx - off, sy).x - mid.x) * 0.8f * share;
+    c.z += (blendAt(t, sx + off, sy).z - mid.z) * 0.8f * share;
+    c = max(c, float3{0.0f, 0.0f, 0.0f});
+    // Stripes, broken up like bricks; bright light drowns them.
+    const float l = clamp(luma(c), 0.0f, 1.0f), period = d.dstH >= 850.0f ? 6.0f : 4.0f, p = px / period;
+    const float m = 0.62f * k * (1.0f - 0.42f * l);
+    c = c * float3{1.0f - m * (1.0f - wave(p)), 1.0f - m * (1.0f - wave(p - 0.3333f)), 1.0f - m * (1.0f - wave(p - 0.6667f))};
+    const float brick = floor(p + 0.1667f), odd = brick - 2.0f * floor(brick * 0.5f);
+    c = c * (1.0f - 0.16f * k * (1.0f - l) * ramp(0.75f, 1.0f, wave(py / (period * 2.0f) + 0.5f * odd)));
+    c = c * (1.0f + (0.72f - 0.50f * l) * k);
+    if (d.sharp > 0.0f) c = c + glow(t, sx, sy) * (float3{1.0f, 1.0f, 1.0f} - min(c, float3{1.0f, 1.0f, 1.0f})) * (0.42f * k * (1.0f - 0.6f * l));
+    // A faint band drifts down the picture, and the glass is a little darker at its edge.
+    const float band = v - d.time * 0.11f;
+    c = c * (1.0f + 0.022f * k * (wave(band) * 2.0f - 1.0f));
+    const float edge_ = ramp(0.0f, 0.10f, min(ax, ay));
+    return c * ((1.0f - 0.15f * k * (xx + yy)) * (1.0f - 0.30f * k * (1.0f - edge_)) * inside);
+}
+
 inline float3 videoTape(texture2d<float> t, DisplayInfo d, float px, float py) {
     const float k = d.amount, u = px / d.dstW, v = py / d.dstH, sy = v * d.srcH;
     const float line = floor(v * 240.0f), tick = floor(d.time * 12.0f);
@@ -288,6 +331,7 @@ inline float3 bigPixels(texture2d<float> t, DisplayInfo d, float px, float py) {
 inline float3 retro(texture2d<float> t, DisplayInfo d, float px, float py) {
     if (d.style > 2.5f && d.style < 3.5f) return videoTape(t, d, px, py);
     if (d.style > 3.5f && d.style < 5.5f) return bigPixels(t, d, px, py);
+    if (d.style > 6.5f) return crtTv(t, d, px, py);
     return tube(t, d, px, py);
 }
 // ENTRY POINTS

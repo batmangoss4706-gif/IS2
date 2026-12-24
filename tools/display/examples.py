@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as d:
     src = os.path.join(d, 'in.ppm')
     cv2.imwrite(src, cv2.resize(im, (W, H), interpolation=cv2.INTER_AREA))
     tiles = []
-    for i in range(7):
+    for i in range(8):
         o = os.path.join(d, f'{i}.ppm')
         subprocess.run(['sh', os.path.join(here, 'preview.sh'), src, o, '360', '270', '0.6'] + ([f'retro{i}', '1', '3.2'] if i else ['full']), check=True)
         tiles.append(cv2.imread(o))

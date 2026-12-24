@@ -9,7 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES: smooth edges, no colour bands, sharpened. NO: the picture in plain squares.
 @property (atomic) BOOL smooth;
 /// Retro look: 0 none, 1 old TV, 2 arcade monitor, 3 video tape, 4 16-bit console, 5 pocket
-/// console, 6 black and white TV. It takes the place of enlarging and sharpening.
+/// console, 6 black and white TV, 7 CRT TV. It takes the place of enlarging and sharpening.
 @property (atomic) int filter;
 /// How strong the look is, 0 to 1.
 @property (atomic) float filterAmount;
