@@ -74,10 +74,14 @@ int main(void) {
     SHOW("first texture", readBack(0x1100) == 0x11223344);
     SHOW("second texture", readBack(0x1200) == 0x55667788);
 
-    REG64(0x10005000) = 0x80000000ull | 0x42; REG64(0x10005008) = 0;                      // NOP with an interrupt
+    vif[0] = 0x80000042; vif[1] = 0; vif[2] = 0; vif[3] = 0x07004321;                    // NOP with an interrupt: the VIF stops
+    dma(0x10009000, vif, 1, 0x101);
     while (!(REG32(0x1000F000) & 32)) {}
     SHOW("VIF1 interrupt code", REG32(0x10003C80));
+    SHOW("stopped after it", (REG32(0x10003C00) >> 10) & 1);
+    SHOW("mark not reached", REG32(0x10003C30) != 0x4321);
     REG32(0x10003C10) = 8;                                        // go on
+    SHOW("mark reached", REG32(0x10003C30) == 0x4321);
     SHOW("interrupt flag cleared", ((REG32(0x10003C00) >> 11) & 1) == 0);
 
     for (int i = 0; i < 64; ++i) back[i] = i;                     // take 1 quadword, leave out 3, take 1...

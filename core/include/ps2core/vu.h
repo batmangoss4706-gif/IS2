@@ -10,6 +10,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
+#include "ps2core/vu_uses.h"
 
 namespace ps2 {
 
@@ -87,6 +89,11 @@ private:
     float* mem(uint32_t qwordAddr) { return reinterpret_cast<float*>(data_ + ((qwordAddr * 16) & (dataSize_ - 1))); }
     uint32_t* memw(uint32_t qwordAddr) { return reinterpret_cast<uint32_t*>(data_ + ((qwordAddr * 16) & (dataSize_ - 1))); }
     void tickDelays();
+    // Results that aren't there yet: what was written at the last three cycles (index: cycle & 3).
+    struct InFlight { VuUses::Reg w[2]; uint8_t vi = 0; };
+    InFlight flight_[4];
+    std::vector<VuUses> uses_; std::vector<uint8_t> usesKnown_;   // by instruction address / 8
+    void waitForOperands(const VuUses& u, uint32_t hi, uint32_t lo);
     // FMAC flag results (MAC, status, clip) become visible 4 cycles after issue;
     // microcode is scheduled around that, so FC*/FM*/FS* must see the older values.
     struct FlagUpdate { int wait; bool mac; uint32_t macValue, statusBits; bool clip; uint32_t clipValue; };

@@ -6,6 +6,9 @@ VIF1 mark arrived: 1
 first texture: 1
 second texture: 1
 VIF1 interrupt code: 66
+stopped after it: 1
+mark not reached: 1
+mark reached: 1
 interrupt flag cleared: 1
 interleaved to scratchpad: 1
 interleaved back: 1

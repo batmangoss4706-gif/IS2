@@ -308,9 +308,19 @@ private:
         bool dbf = false;
     };
     Vif vif_[2];
-    // What the EE sees of the VIFs while VIF1 runs on its own thread: MARK, the MARK and
-    // interrupt bits of STAT, and the VIF code that asked for the last interrupt.
-    std::atomic<uint32_t> vifMark_[2] = {}, vifStat_[2] = {}, vifIntCode_[2] = {};
+    // What the EE sees of the VIFs, kept in step with the program (vifFeed): MARK, the MARK and interrupt
+    // bits of STAT, and where in the codes the data has got to.
+    uint32_t vifMark_[2] = {}, vifStat_[2] = {};
+    struct VifFront {
+        uint32_t code = 0, need = 0, cycle = 0x0404;   // the code under way and the words it still waits for
+        bool interrupt = false, stopped = false;       // stopped: after an interrupt, until FBRST.STC
+        int paused = 0;                                // the DMA channel waits with it: 1 = more to come, 2 = all sent
+        std::vector<uint32_t> held;                    // what came after the stop
+    };
+    VifFront vifFront_[2];
+    void vifFeed(int n, const uint32_t* w, size_t count);
+    void vifGoOn(int n);
+    bool vifFull(int ch) const { return ch < 2 && vifFront_[ch].stopped && vifFront_[ch].held.size() > (ch ? 64u : 32u); }   // more than the FIFO holds
     bool vifRead(int n, uint32_t reg, uint64_t& v);
     void vifWrite(int n, uint32_t reg, uint32_t v);
     // PATH3 masking (MSKPATH3 in VIF1 data, or GIF_MODE): textures sent through the GIF channel
@@ -322,8 +332,7 @@ private:
     std::vector<uint64_t> p3Held_;
     size_t p3At_ = 0;
     uint32_t p3Left_ = 0; bool p3Eop_ = true;                 // the GIF packet being sent: data left, last tag had EOP
-    std::atomic<bool> p3MaskShown_{false};
-    std::atomic<uint32_t> vifWaits_[2] = {};        // what a VIF code still waits for: bit 8 = its data, and its NUM
+    bool p3MaskShown_ = false;
     bool p3Masked_ = false, p3ModeMasked_ = false, p3Opened_ = false;
     int p3Age_ = 0;
     void vif1ToMemory();

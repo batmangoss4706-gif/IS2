@@ -14,6 +14,7 @@
 // interpreter, which picks up from any block boundary.
 #include "ps2core/vu.h"
 #include "ps2core/ps2float.h"
+#include "ps2core/flushzero.h"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -74,11 +75,21 @@ struct VuFast {
         uint8_t q = 0, p = 0;                                  // cycles until Q / P land
         uint8_t clip = 0, mac = 0;                             // bit a-1: a CLIP / flag-setting op was issued a cycles ago (1..3)
         uint8_t viReg = 0;                                     // integer register whose previous value a branch would see (0: none)
+        uint16_t late = 0;                                     // results under way that this code has to wait for (index into `lates`)
         uint64_t key(uint32_t pc) const {
-            return pc | (uint64_t(q) << 16) | (uint64_t(p) << 24) | (uint64_t(clip) << 32) | (uint64_t(mac) << 36) | (uint64_t(viReg) << 40);
+            return pc | (uint64_t(q) << 16) | (uint64_t(p) << 24) | (uint64_t(clip) << 32) | (uint64_t(mac) << 36) | (uint64_t(viReg) << 40) | (uint64_t(late) << 44);
         }
     };
     struct Link { uint32_t pc; Shape shape; };
+    // Registers written `age` cycles before a block starts (1..3), only those it reads too soon.
+    struct Late { uint8_t age; VuUses::Reg w; uint8_t vi; bool operator==(const Late& o) const { return age == o.age && w.reg == o.w.reg && w.mask == o.w.mask && vi == o.vi; } };
+    std::vector<std::vector<Late>> lates{{}};
+    uint16_t lateIndex(const std::vector<Late>& l) {
+        for (size_t k = 0; k < lates.size(); ++k) if (lates[k] == l) return static_cast<uint16_t>(k);
+        if (lates.size() > 0xFFF0) return 0;
+        lates.push_back(l);
+        return static_cast<uint16_t>(lates.size() - 1);
+    }
     struct Image {
         std::vector<uint8_t> code;
         std::unordered_map<uint64_t, const Op*> blocks;
@@ -251,7 +262,7 @@ struct Clip {
 };
 template <bool Sub> struct Opm {                               // OPMULA / OPMSUB
     BODY {
-        const v4f s = ldv(at(c, op->s)), t = ldv(at(c, op->t));
+        const v4f s = huge(ldv(at(c, op->s)), kp, kn), t = huge(ldv(at(c, op->t)), kp, kn);
         const v4f a = {s[1], s[2], s[0], 0}, b = {t[2], t[0], t[1], 0};
         if (Sub) stv(at(c, op->d), sel((v4u)ldv(at(c, op->m)), huge(acc - a * b, kp, kn), ldv(at(c, op->d))));
         else acc = sel((v4u)ldv(at(c, op->m)), huge(a * b, kp, kn), acc);
@@ -455,6 +466,7 @@ struct Dec {
     enum { none, jump, cond, reg } branch = none;
     bool readsMac = false, readsClip = false, setsClip = false, waitQ = false, waitP = false;
     int divWait = 0, efuWait = 0;
+    VuUses uses;
 };
 
 Dec decode(const VU& v, uint32_t pc) {
@@ -462,6 +474,7 @@ Dec decode(const VU& v, uint32_t pc) {
     const uint8_t* code = X::code(v);
     d.lo = rd32(code + pc); d.hi = rd32(code + pc + 4);
     const uint32_t hi = d.hi, lo = d.lo;
+    d.uses = vuUses(hi, lo);
     d.ebit = (hi >> 30) & 1;
     // Upper half
     d.um = (hi >> 21) & 15;
@@ -652,15 +665,61 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
     const Dec* br = branchAt >= 0 ? &p[branchAt] : nullptr;
     const uint32_t target = br && br->branch != Dec::reg ? branchTarget(v, *br, pcs[branchAt]) : 0;
 
+    // ---- when each pair runs, in cycles from the start of the block ----
+    // (one a cycle, but a pair waits for registers that aren't there yet, and WAITQ or a second division for the first)
+    std::vector<int> T(n, 0);
+    int qLand = sh.q ? sh.q : -1, pLand = sh.p ? sh.p : -1;    // the cycle from which the new Q / P is seen
+    {
+        int at = 0, qDue = qLand, pDue = pLand;
+        for (int k = 0; k < n; ++k, ++at) {
+            const Dec& d = p[k];
+            auto waitFor = [&](int issued, VuUses::Reg w, int vi) {
+                if (issued + 4 > at && ((w.reg && vuNeeds(d.uses, w)) || (vi && ((d.uses.viRead >> vi) & 1)))) at = issued + 4;
+            };
+            for (int j = k - 1; j >= 0 && j >= k - 3; --j) { const VuUses& u = p[j].uses; waitFor(T[j], u.write[0], u.viLoad); waitFor(T[j], u.write[1], 0); }
+            for (const Late& l : lates[sh.late]) waitFor(-l.age, l.w, l.vi);
+            if ((d.waitQ || d.divWait) && qDue > at) at = qDue;
+            if ((d.waitP || d.efuWait) && pDue > at) at = pDue;
+            T[k] = at;
+            if (d.divWait) qDue = at + d.divWait;
+            if (d.efuWait) pDue = at + d.efuWait;
+        }
+    }
+    const int Tend = T[n - 1] + 1;                             // when the next block starts (at the earliest)
+    auto pairAt = [&](int cycle) { for (int k = n - 1; k >= 0 && T[k] >= cycle; --k) if (T[k] == cycle) return k; return -1; };
+    // What the code at `pc` still has to wait for; -1: not known where it goes on.
+    auto lateFor = [&](int64_t pc) {
+        std::vector<Late> l;
+        auto matters = [&](int age, VuUses::Reg w, int vi) {
+            if (pc < 0) return true;
+            uint32_t at = static_cast<uint32_t>(pc);
+            for (int k = 0; age + k < 4; ++k, at = nextPc(v, at)) {
+                const Dec d = decode(v, at);
+                if ((w.reg && vuNeeds(d.uses, w)) || (vi && ((d.uses.viRead >> vi) & 1))) return true;
+                if (d.branch != Dec::none) return true;
+            }
+            return false;
+        };
+        auto put = [&](int age, VuUses::Reg w, int vi) {
+            if (age < 1 || age > 3 || (!w.reg && !vi) || !matters(age, w, vi)) return;
+            l.push_back({static_cast<uint8_t>(age), w, static_cast<uint8_t>(vi)});
+        };
+        for (int k = n - 1; k >= 0 && k >= n - 3; --k) { const VuUses& u = p[k].uses; put(Tend - T[k], u.write[0], 0); put(Tend - T[k], u.write[1], u.viLoad); }
+        for (const Late& o : lates[sh.late]) put(o.age + Tend, o.w, o.vi);
+        return lateIndex(l);
+    };
+
     // ---- which results have to be kept for flag reads ----
     std::vector<int> slotOf(n, 0);                             // flag slot of each FMAC (0: not kept)
     int nextSlot = 4;
     auto lastFmac = [&](int upTo) { for (int k = std::min(upTo, n - 1); k >= 0; --k) if (p[k].flags) return k; return -1; };
     // The slot holding what a read at pair t sees.
     auto macSlotAt = [&](int t) {
-        const int k = lastFmac(t - 4);
+        const int now = t < n ? T[t] : Tend;
+        int k = std::min(t, n) - 1;
+        while (k >= 0 && !(p[k].flags && T[k] <= now - 4)) --k;
         if (k >= 0) { if (!slotOf[k]) slotOf[k] = nextSlot++; return slotOf[k]; }
-        for (int a = 1; a <= 3; ++a) if (((sh.mac >> (a - 1)) & 1) && -a <= t - 4) return a;
+        for (int a = 1; a <= 3; ++a) if (((sh.mac >> (a - 1)) & 1) && -a <= now - 4) return a;
         return 0;
     };
     std::vector<int> readSlot(n, 0);
@@ -681,10 +740,10 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
         const int s0 = macSlotAt(n);
         if (s0) flagMoves.push_back({0, s0});
         for (int a = 3; a >= 1; --a) {
-            const int k = n - a;
+            const int c = Tend - a, k = pairAt(c);
             int from = 0;
             if (k >= 0) { if (p[k].flags) from = slotOf[k] = slotOf[k] ? slotOf[k] : nextSlot++; }
-            else if (-k <= 3 && ((sh.mac >> (-k - 1)) & 1)) from = -k;
+            else if (c < 0 && ((sh.mac >> (-c - 1)) & 1)) from = -c;
             if (from) { ex.mac |= static_cast<uint8_t>(1 << (a - 1)); if (from != a) flagMoves.push_back({a, from}); }
         }
     }
@@ -715,20 +774,17 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
     // ---- clip history ----
     auto clipAhead = [&](int t) {                              // CLIP results issued but not visible at pair t
         int count = 0;
-        for (int k = t - 1; k >= t - 3; --k) {
-            if (k >= 0) { if (p[k].u == uClip) ++count; if (p[k].setsClip) return count; }
-            else if ((sh.clip >> (-k - 1)) & 1) ++count;
-        }
+        for (int k = t - 1; k >= 0 && T[t] - T[k] <= 3; --k) { if (p[k].u == uClip) ++count; if (p[k].setsClip) return count; }
+        for (int a = 1; T[t] + a <= 3; ++a) if ((sh.clip >> (a - 1)) & 1) ++count;
         return count;
     };
     for (int a = 1; a <= 3; ++a) {
-        const int k = n - a;
+        const int c = Tend - a, k = pairAt(c);
         if (k >= 0) { if (p[k].u == uClip) ex.clip |= static_cast<uint8_t>(1 << (a - 1)); if (p[k].setsClip) break; }
-        else if (-k <= 3 && ((sh.clip >> (-k - 1)) & 1)) ex.clip |= static_cast<uint8_t>(1 << (a - 1));
+        else if (c < 0 && ((sh.clip >> (-c - 1)) & 1)) ex.clip |= static_cast<uint8_t>(1 << (a - 1));
     }
 
     // ---- code ----
-    int qLand = sh.q ? sh.q - 1 : -1, pLand = sh.p ? sh.p - 1 : -1;
     // Fields known not to hold exponent 255 (results of arithmetic).
     uint8_t clean[33] = {15};
 #ifdef VU_FAST_STATS
@@ -736,11 +792,10 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
 #endif
     for (int k = 0; k < n; ++k) {
         const Dec& d = p[k];
-        // WAITQ, or a division while another is under way, holds up the whole pair until the
-        // result is there: the upper half already reads the new Q. (MC3: MULq | WAITQ for the
-        // last vertex of every strip.)
-        if ((d.waitQ || d.divWait) && qLand >= 0) { add(h1<Land>, X::q, X::qp); qLand = -1; }
-        if (d.efuWait && pLand >= 0) { add(h1<Land>, X::p, X::pp); pLand = -1; }
+        // The new Q or P is there by now. (WAITQ, or a second division, holds up the whole pair: the upper half
+        // already reads the new Q. MC3: MULq | WAITQ for the last vertex of every strip.)
+        if (qLand >= 0 && T[k] >= qLand) { add(h1<Land>, X::q, X::qp); qLand = -1; }
+        if (pLand >= 0 && T[k] >= pLand) { add(h1<Land>, X::p, X::pp); pLand = -1; }
         // -- upper half --
         auto upperOp = [&](int remap) {                        // remap: register read from the scratch copy instead
             auto src = [&](int r) { return r == remap ? X::tmp : vfOff(r); };
@@ -789,11 +844,11 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
                 if (!(rs & 15)) add(h1<SetImm>, viOff(rd), 0, 0, 0, im); else add(h1<AddImm>, viOff(rd), viOff(rs), 0, 0, im);
             };
             auto divTo = [&]() {                               // where the divider's result goes
-                const int due = k + d.divWait - 1;
+                const int due = T[k] + d.divWait;
                 bool direct = !d.readsQ;
-                for (int j = k + 1; direct && j <= due; ++j) {
-                    if (j >= n) { direct = ends; break; }
-                    if (p[j].waitQ || p[j].divWait) break;       // waits for this result
+                for (int j = k + 1; direct; ++j) {
+                    if (j >= n) { direct = ends || Tend >= due; break; }
+                    if (T[j] >= due) break;
                     if (p[j].readsQ) direct = false;
                 }
                 qLand = direct ? -1 : due;
@@ -845,10 +900,10 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
                 case 0x68: if (it & 15) add(h1<Top>, viOff(it)); break;
                 case 0x69: if (it & 15) add(h1<Itop>, viOff(it)); break;
                 case 0x6C: add(hKick, 0, viOff(is)); break;
-                case 0x7B: if (pLand >= 0) { add(h1<Land>, X::p, X::pp); pLand = -1; } break;
+                case 0x7B: break;                              // WAITP: done above
                 case 0x40: add(h1<Slow>, 0, 0, 0, 0, 0, lo); newVec(15); break;
                 case 0x42: case 0x43: add(h1<Slow>, 0, 0, 0, 0, 0, lo); break;
-                default: if (d.efuWait) { add(h1<Slow>, 0, 0, 0, 0, 0, lo); pLand = k + d.efuWait - 1; } break;
+                default: if (d.efuWait) { add(h1<Slow>, 0, 0, 0, 0, 0, lo); pLand = T[k] + d.efuWait; } break;
                 }
                 return;
             }
@@ -895,22 +950,25 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
             upperOp(upperReads ? d.lDst : -1);
         }
         clean[0] = 15;
-        if (qLand == k) { add(h1<Land>, X::q, X::qp); qLand = -1; }
-        if (pLand == k) { add(h1<Land>, X::p, X::pp); pLand = -1; }
     }
     if (ends) {
         if (qLand >= 0) add(h1<Land>, X::q, X::qp);
         if (pLand >= 0) add(h1<Land>, X::p, X::pp);
     } else {
-        ex.q = static_cast<uint8_t>(qLand >= 0 ? qLand - (n - 1) : 0);
-        ex.p = static_cast<uint8_t>(pLand >= 0 ? pLand - (n - 1) : 0);
+        if (qLand >= 0 && qLand <= Tend) { add(h1<Land>, X::q, X::qp); qLand = -1; }
+        if (pLand >= 0 && pLand <= Tend) { add(h1<Land>, X::p, X::pp); pLand = -1; }
+        ex.q = static_cast<uint8_t>(qLand >= 0 ? qLand - Tend : 0);
+        ex.p = static_cast<uint8_t>(pLand >= 0 ? pLand - Tend : 0);
     }
     for (const FlagMove& mv : flagMoves) add(h1<CopyFlags>, flagOff(mv.to), flagOff(mv.from));
     if (ends) add(hEnd, 0, 0, 0, 0, 0, after);
-    else if (!br) { add(hGoto); out.back().a = nullptr; out.back().link = addLink(after, ex); }
-    else if (br->branch == Dec::jump) { add(hGoto); out.back().a = nullptr; out.back().link = addLink(target, ex); }
-    else if (br->branch == Dec::cond) { add(hCond); out.back().a = out.back().b = nullptr; out.back().link = addLink(after, ex); addLink(target, ex); }
-    else { add(hJump); out.back().link = addLink(0, ex); }
+    else {
+        auto to = [&](int64_t pc) { Shape e = ex; e.late = lateFor(pc); return addLink(pc < 0 ? 0 : static_cast<uint32_t>(pc), e); };
+        if (!br) { add(hGoto); out.back().a = nullptr; out.back().link = to(after); }
+        else if (br->branch == Dec::jump) { add(hGoto); out.back().a = nullptr; out.back().link = to(target); }
+        else if (br->branch == Dec::cond) { add(hCond); out.back().a = out.back().b = nullptr; out.back().link = to(after); to(target); }
+        else { add(hJump); out.back().link = to(-1); }
+    }
     out.back().n = static_cast<uint32_t>(n);
     return finish();
 }
@@ -969,27 +1027,6 @@ void VuFast::enter(VU& v, const Op* op) {
 }
 
 // ---- the parts that belong to VU ----
-namespace {
-// Denormals count as zero on the PS2; the CPU does that by itself in this mode.
-struct FlushToZero {
-#if defined(__aarch64__)
-    uint64_t old;
-    FlushToZero() { __asm__ volatile("mrs %0, fpcr" : "=r"(old)); set(old | (1ull << 24)); }
-    ~FlushToZero() { set(old); }
-    static void set(uint64_t v) { __asm__ volatile("msr fpcr, %0" : : "r"(v)); }
-    static uint64_t get() { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
-    static uint64_t normal(uint64_t v) { return v & ~(1ull << 24); }
-#elif defined(__SSE2__)
-    unsigned old;
-    FlushToZero() : old(_mm_getcsr()) { set(old | 0x8040); }
-    ~FlushToZero() { set(old); }
-    static void set(uint64_t v) { _mm_setcsr(static_cast<unsigned>(v)); }
-    static uint64_t get() { return _mm_getcsr(); }
-    static uint64_t normal(uint64_t v) { return v & ~0x8040ull; }
-#endif
-};
-}
-
 void VU::fKick(uint32_t addr) {
     if (!onXgkick) return;
     const uint64_t mode = FlushToZero::get();
@@ -1054,6 +1091,12 @@ uint64_t VU::runFast(uint32_t start, uint64_t maxInstr) {
         clip = static_cast<uint32_t>(fClip_ >> (6 * ahead)) & 0xFFFFFF;
         std::memcpy(lastV_, fFlags_[0], 16); lastM_ = fFlags_[0][4]; resolveFlags();
         if (sh.viReg) { viBackupReg_ = sh.viReg; viBackupAge_ = 2; }
+        for (InFlight& fl : flight_) fl = InFlight{};
+        for (const VuFast::Late& l : f.lates[sh.late]) {
+            InFlight& fl = flight_[(cyc_ - l.age) & 3];
+            if (l.w.reg) fl.w[fl.w[0].reg ? 1 : 0] = l.w;
+            if (l.vi) fl.vi = l.vi;
+        }
         fFlagsValid_ = false;
         totalInstr += count;
         return count + runSlow(f.slowAt.pc, maxInstr - count);

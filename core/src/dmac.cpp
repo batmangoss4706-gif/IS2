@@ -82,10 +82,8 @@ void System::dmaDeliver(int ch, const uint8_t* data, uint32_t qwords) {
     dmaStats_.qwords[ch] += qwords;
     switch (ch) {
     case 0:
-        vifData(ch, reinterpret_cast<const uint32_t*>(data), qwords * 4);
-        break;
     case 1:
-        vif1Data(reinterpret_cast<const uint32_t*>(data), qwords * 4);
+        vifFeed(ch, reinterpret_cast<const uint32_t*>(data), qwords * 4);
         break;
     case 2:
         path3Data(reinterpret_cast<const uint64_t*>(data), qwords);
@@ -213,7 +211,7 @@ void System::dmaStart(int ch) {
         if (feeds) dmaStallMoved();
         if (ring) {
             const int drain = mfifoChannel();
-            if (dma_[drain].chcr & 0x100) mfifoDrain(drain);
+            if ((dma_[drain].chcr & 0x100) && !vifFull(drain)) mfifoDrain(drain);
         }
         return;
     }
@@ -239,6 +237,7 @@ void System::dmaStart(int ch) {
         if (const uint8_t* p = dmaPointer(c.madr, c.qwc * 16)) dmaDeliver(ch, p, c.qwc);
         c.madr += c.qwc * 16;
         c.qwc = 0;
+        if (vifFull(ch)) { vifFront_[ch].paused = 2; return; }
         dmaFinish(ch);
         return;
     }
@@ -255,7 +254,9 @@ void System::dmaStart(int ch) {
         c.madr += c.qwc * 16;
         c.qwc = 0;
         const uint32_t lastId = (c.chcr >> 28) & 7;
-        if (lastId == 0 || lastId == 7 || ((c.chcr >> 31) & 1 && tie)) { dmaFinish(ch); return; }
+        const bool last = lastId == 0 || lastId == 7 || ((c.chcr >> 31) & 1 && tie);
+        if (vifFull(ch)) { vifFront_[ch].paused = last ? 2 : 1; return; }
+        if (last) { dmaFinish(ch); return; }
     }
     for (int guard = 0; guard < 1 << 20; ++guard) {
         const uint8_t* tp = dmaPointer(c.tadr, 16);
@@ -265,8 +266,7 @@ void System::dmaStart(int ch) {
         const bool irq = (tag >> 31) & 1;
         const uint32_t addr = static_cast<uint32_t>(tag >> 32) & 0xFFFFFFF0u;
         c.chcr = (c.chcr & 0xFFFF) | (static_cast<uint32_t>(tag) & 0xFFFF0000u);
-        if (tte && ch == 0) vifData(ch, reinterpret_cast<const uint32_t*>(tp + 8), 2);
-        if (tte && ch == 1) vif1Data(reinterpret_cast<const uint32_t*>(tp + 8), 2);
+        if (tte && ch < 2) vifFeed(ch, reinterpret_cast<const uint32_t*>(tp + 8), 2);
         bool end = false;
         uint32_t dataAt = c.tadr + 16, next = 0;
         switch (id) {
@@ -302,7 +302,9 @@ void System::dmaStart(int ch) {
         }
         c.madr = addr && (id == 0 || id == 3 || id == 4) ? addr + qwc * 16 : dataAt + qwc * 16;
         if (!end || id == 0) c.tadr = next;
-        if (end || (irq && tie)) break;
+        const bool last = end || (irq && tie);
+        if (vifFull(ch)) { vifFront_[ch].paused = last ? 2 : 1; return; }
+        if (last) break;
     }
     dmaFinish(ch);
 }
@@ -472,7 +474,7 @@ void System::mfifoDrain(int ch) {
         const bool inRing = id == 1 || id == 2 || id == 7 || id == 5 || id == 6;
         if (inRing && avail < 16 + qwc * 16) return;               // data not all there yet
         c.chcr = (c.chcr & 0xFFFF) | (static_cast<uint32_t>(tag) & 0xFFFF0000u);
-        if (tte && ch == 1) vif1Data(reinterpret_cast<const uint32_t*>(tp + 8), 2);
+        if (tte && ch == 1) vifFeed(1, reinterpret_cast<const uint32_t*>(tp + 8), 2);
         bool end = false;
         uint32_t next = c.tadr + 16;
         if (inRing) {
@@ -488,7 +490,9 @@ void System::mfifoDrain(int ch) {
         }
         mfifoMoved_ = true;
         c.tadr = ringAddr(next);
-        if (end || (irq && tie)) { dmaFinish(ch); return; }
+        const bool last = end || (irq && tie);
+        if (vifFull(ch)) { vifFront_[ch].paused = last ? 2 : 1; return; }
+        if (last) { dmaFinish(ch); return; }
     }
 }
 
@@ -505,6 +509,72 @@ uint8_t* System::vuMem(int unit, bool code) {
     return code ? bus_.vu1Code.data() : bus_.vu1Data.data();
 }
 
+// How many words of data an UNPACK brings along.
+static uint32_t unpackWords(uint32_t code, uint32_t cycle) {
+    const uint32_t vn = (code >> 26) & 3, vl = (code >> 24) & 3, num = (code >> 16) & 0xFF, cnt = num ? num : 256;
+    const uint32_t bitsPer = (vl == 3) ? 16 : (32u >> vl) * (vn + 1);
+    const uint32_t cl = cycle & 0xFF, wl = (cycle >> 8) & 0xFF ? (cycle >> 8) & 0xFF : 256;   // (0 means 256)
+    uint32_t reads = cnt;
+    if (wl > cl) reads = (cnt / wl) * cl + std::min(cnt % wl, cl);
+    return (reads * bitsPer + 31) / 32;
+}
+
+// Everything on its way to a VIF passes here first, on the EE's side: the work itself (vifData) may
+// be done by another thread and later, but what the EE can see of it (MARK, STAT, the interrupts)
+// has to come in step with the program. After a code with the interrupt bit the VIF stands
+// still until the game lets it go on (FBRST.STC), and the DMA channel waits with it.
+void System::vifFeed(int n, const uint32_t* w, size_t count) {
+    VifFront& f = vifFront_[n];
+    if (f.stopped) { f.held.insert(f.held.end(), w, w + count); return; }
+    size_t i = 0;
+    while (i < count) {
+        if (f.need) {
+            const size_t take = std::min<size_t>(f.need, count - i);
+            f.need -= static_cast<uint32_t>(take); i += take;
+        } else {
+            const uint32_t code = f.code = w[i++], cmd = (code >> 24) & 0x7F, imm = code & 0xFFFF, num = (code >> 16) & 0xFF;
+            f.interrupt = code >> 31;
+            if (cmd >= 0x60) f.need = unpackWords(code, f.cycle);
+            else switch (cmd) {
+            case 0x01: f.cycle = imm; break;
+            case 0x06: if (n == 1) p3MaskShown_ = (imm >> 15) & 1; break;
+            case 0x07: vifMark_[n] = imm; vifStat_[n] |= 1u << 6; break;
+            case 0x20: f.need = 1; break;
+            case 0x30: case 0x31: f.need = 4; break;
+            case 0x4A: f.need = (num ? num : 256) * 2; break;
+            case 0x50: case 0x51: f.need = (imm ? imm : 65536) * 4; break;
+            default: break;
+            }
+        }
+        if (f.interrupt && !f.need) {
+            f.interrupt = false;
+            if (vifRegs_[n][2] & 1) continue;                      // ERR.MII: interrupts off
+            vifStat_[n] |= 1u << 11;                               // INT
+            intcStat_ |= 1u << (4 + n);
+            if (((f.code >> 24) & 0x7F) == 0x07) continue;         // (a MARK doesn't stop it)
+            vifStat_[n] |= 1u << 10;                               // VIS
+            f.stopped = true;
+            f.held.assign(w + i, w + count);
+            break;
+        }
+    }
+    if (i) { if (n == 1) vif1Data(w, i); else vifData(0, w, i); }
+}
+
+// The VIF may go on: what has piled up, then the rest of the DMA transfer.
+void System::vifGoOn(int n) {
+    VifFront& f = vifFront_[n];
+    f.stopped = false;
+    const std::vector<uint32_t> held = std::move(f.held);
+    f.held.clear();
+    if (!held.empty()) vifFeed(n, held.data(), held.size());
+    if (f.stopped && vifFull(n)) return;
+    const int paused = f.paused;
+    f.paused = 0;
+    if (!paused || !(dma_[n].chcr & 0x100)) return;
+    if (paused == 2) dmaFinish(n); else dmaStart(n);
+}
+
 void System::vifData(int n, const uint32_t* w, size_t count) {
     if (n == 1 && gfxRec_) gfxEvent(1, w, static_cast<uint32_t>(count), static_cast<uint32_t>(count * 4));
     Vif& v = vif_[n];
@@ -518,20 +588,8 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
             if (__builtin_expect(p3Opened_, 0) && n == 1 && cmd != 0x00 && cmd != 0x06) { p3Opened_ = false; path3Release(true); }
             ++dmaStats_.vifCmds[n];
             if (n == 1 && gs_.tracing && vifTrace_.size() < 400) vifTrace_.push_back(code);
-            if (code & 0x80000000u) {                               // IBT: VIF interrupt
-                vifIntCode_[n].store(code & 0x7FFFFFFFu, std::memory_order_relaxed);
-                vifStat_[n].fetch_or(1u << 11);
-                if (onVuThread()) vqIntc_.fetch_or(1u << 5);
-                else intcStat_ |= 1u << (4 + n);
-            }
             if (cmd >= 0x60) {                                     // UNPACK
-                const uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3;
-                const uint32_t cnt = num ? num : 256;
-                const uint32_t bitsPer = (vl == 3) ? 16 : (32u >> vl) * (vn + 1);
-                const uint32_t cl = v.cycle & 0xFF, wl = (v.cycle >> 8) & 0xFF ? (v.cycle >> 8) & 0xFF : 256;   // (0 means 256)
-                uint32_t reads = cnt;
-                if (wl > cl) reads = (cnt / wl) * cl + std::min(cnt % wl, cl);
-                v.need = (reads * bitsPer + 31) / 32;
+                v.need = unpackWords(code, v.cycle);
                 v.buf.clear();
                 if (v.need == 0) vifUnpack(n, nullptr, 0);
                 continue;
@@ -546,15 +604,12 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
             case 0x06:                                             // MSKPATH3
                 if (n == 1) {
                     const bool mask = (imm >> 15) & 1;
-                    p3MaskShown_.store(mask, std::memory_order_relaxed);
                     if (mask) { p3Opened_ = false; p3Masked_ = true; }
                     else if (p3Masked_) { p3Masked_ = false; if (!p3ModeMasked_ && !p3Held_.empty()) { path3Release(false); p3Opened_ = true; } }
                 }
                 break;
             case 0x07:                                             // MARK
-                v.mark = imm;
-                vifMark_[n].store(imm, std::memory_order_relaxed);
-                vifStat_[n].fetch_or(1u << 6);
+                v.mark = imm;                                      // (the EE has seen it already: vifFeed)
                 break;
             case 0x10: case 0x11: case 0x13: break;                // FLUSHE / FLUSH / FLUSHA
             case 0x14: case 0x15: case 0x17:                       // MSCAL / MSCALF / MSCNT
@@ -632,7 +687,6 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
         }
         v.buf.clear();
     }
-    vifWaits_[n].store(v.need ? 0x100u | ((v.code >> 16) & 0xFF) : 0, std::memory_order_relaxed);
 }
 
 namespace {
@@ -843,13 +897,15 @@ void System::startVu1(uint32_t pc) {
 // ---------------------------------------------------------------- VIF registers
 
 bool System::vifRead(int n, uint32_t reg, uint64_t& v) {
-    if (n == 1 && vuThreadOn_ && !vqPending_.empty()) vqPublish();   // so that a loop waiting for a MARK gets there
+    const VifFront& front = vifFront_[n];
     switch (reg) {
-    case 0x00: v = vifStat_[n].load(std::memory_order_relaxed) | (vifWaits_[n].load(std::memory_order_relaxed) >> 8); return true;
-    case 0x30: v = vifMark_[n].load(std::memory_order_relaxed); return true;
-    case 0x80:                                             // CODE: after an interrupt, the code that asked for it
-        if (vifStat_[n].load(std::memory_order_relaxed) & (1u << 11)) { v = vifIntCode_[n].load(std::memory_order_relaxed); return true; }
-        break;
+    case 0x00: v = vifStat_[n] | (front.stopped ? 2 : front.need ? 1 : 0); return true;
+    case 0x30: v = vifMark_[n]; return true;
+    case 0x60:                                             // NUM: what an unfinished code still waits for
+        v = front.need ? (front.code >> 16) & 0xFF : 0;
+        if (!v && front.need && n == 1) v = 0x100;
+        return true;
+    case 0x80: v = front.code & 0x7FFFFFFF; return true;   // CODE
     default: break;
     }
     if (n == 1) vuSync();
@@ -857,9 +913,7 @@ bool System::vifRead(int n, uint32_t reg, uint64_t& v) {
     switch (reg) {
     case 0x40: v = f.cycle; break;
     case 0x50: v = f.mode; break;
-    case 0x60: v = vifWaits_[n].load(std::memory_order_relaxed) & 0x1FF; if (v == 0x100 && n == 0) v = 0; else if (v != 0x100) v &= 0xFF; break;
     case 0x70: v = f.mask; break;
-    case 0x80: v = f.code; break;
     case 0x90: v = f.itops; break;
     case 0xA0: v = f.base; break;
     case 0xB0: v = f.offset; break;
@@ -879,12 +933,19 @@ void System::vifWrite(int n, uint32_t reg, uint32_t v) {
         if (v & 1) {                                       // reset: drops the command it was in
             if (n == 1) vuSync();
             vif_[n].need = 0; vif_[n].buf.clear();
-            vifStat_[n] = 0; vifMark_[n] = 0; vifWaits_[n] = 0;
+            vifStat_[n] = 0; vifMark_[n] = 0;
+            const int paused = vifFront_[n].paused;
+            vifFront_[n] = VifFront{};
+            vifFront_[n].cycle = vif_[n].cycle; vifFront_[n].paused = paused;
+            if (paused) vifGoOn(n);                        // the DMA channel fills the FIFO again
         }
-        if (v & 8) vifStat_[n].fetch_and(~0x3F00u);        // STC: go on after an interrupt
+        if (v & 8) {                                       // STC: go on after an interrupt
+            vifStat_[n] &= ~0x3F00u;
+            if (vifFront_[n].stopped) vifGoOn(n);
+        }
     } else if (reg == 0x30) {                              // MARK: also clears its bit in STAT
         vifMark_[n] = v & 0xFFFF;
-        vifStat_[n].fetch_and(~(1u << 6));
+        vifStat_[n] &= ~(1u << 6);
     }
 }
 
@@ -989,7 +1050,7 @@ void System::resetDma() {
     dmaEnable_ = 0x1201;
     std::memset(fifoBuf_, 0, sizeof fifoBuf_);
     dmaStats_ = DmaStats{};
-    for (int i = 0; i < 2; ++i) { vifMark_[i] = 0; vifStat_[i] = 0; vifIntCode_[i] = 0; }
+    for (int i = 0; i < 2; ++i) { vifMark_[i] = 0; vifStat_[i] = 0; vifFront_[i] = VifFront{}; }
     p3Held_.clear(); p3At_ = 0; p3Left_ = 0; p3Eop_ = true; p3Masked_ = p3ModeMasked_ = p3Opened_ = false; p3MaskShown_ = false; p3Age_ = 0; gifMode_ = 0;
     gsFramesShown_ = 0;
     gs_.reset();

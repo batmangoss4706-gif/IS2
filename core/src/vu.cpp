@@ -1,6 +1,7 @@
 // VU micro mode interpreter (see vu.h).
 #include "ps2core/vu.h"
 #include "ps2core/ps2float.h"
+#include "ps2core/flushzero.h"
 #include <algorithm>
 #include <array>
 #include <type_traits>
@@ -72,6 +73,7 @@ void VU::reset() {
     for (FlagSlot& sl : ring_) sl = FlagSlot{};
     pendingFlags_ = 0;
     viBackupAge_ = 0; viBackupReg_ = -1;
+    for (InFlight& f : flight_) f = InFlight{};
     pc_ = 0;
 }
 
@@ -93,6 +95,24 @@ __attribute__((always_inline)) inline void VU::tickDelays() {
     if (f.clip) clip = f.clipValue;
     f.used = f.mac = f.clip = f.raw = false;          // the other fields are written before they are read
     --pendingFlags_;
+}
+
+// A pair that needs a result still under way waits for it; so does WAITQ, or a division while another is
+// under way (its upper half already reads the new Q), and the same for P.
+inline void VU::waitForOperands(const VuUses& u, uint32_t hi, uint32_t lo) {
+    int wait = 0;
+    for (int age = 3; age >= 1; --age) {
+        const InFlight& f = flight_[(cyc_ - static_cast<uint32_t>(age)) & 3];
+        if ((f.w[0].reg && vuNeeds(u, f.w[0])) || (f.w[1].reg && vuNeeds(u, f.w[1])) || (f.vi && ((u.viRead >> f.vi) & 1))) wait = 4 - age;
+    }
+    if ((qWait_ | pWait_) && !(hi & 0x80000000u) && (lo >> 25) == 0x40 && (lo & 0x3C) == 0x3C) {
+        const uint32_t f2 = (lo & 3) | ((lo >> 4) & 0x7C);
+        if (f2 >= 0x38 && f2 <= 0x3B) wait = std::max(wait, qWait_);
+        else if (f2 >= 0x70 && f2 <= 0x7E) wait = std::max(wait, pWait_);
+    }
+    while (wait-- > 0) { flight_[cyc_ & 3] = InFlight{}; tickDelays(); }
+    InFlight& now = flight_[cyc_ & 3];
+    now.w[0] = u.write[0]; now.w[1] = u.write[1]; now.vi = u.viLoad;
 }
 
 void VU::backupVi(int reg) {
@@ -160,6 +180,7 @@ __attribute__((always_inline)) inline void VU::upper(uint32_t op, Pending& out) 
     auto vecT = [&]() { return std::array<float, 4>{T[0], T[1], T[2], T[3]}; };
     auto scalar = [](float b) { return std::array<float, 4>{b, b, b, b}; };
     auto toFd = [&](int reg) { out.reg = reg; };
+    auto op3 = [](const float* f, int c) { return ps2operand(f[c]); };
     // Generic op: kind 0 add, 1 sub, 2 madd, 3 msub, 4 max, 5 min, 6 mul
     // `kind` is a compile-time constant at every call, so each use compiles to straight-line code.
     auto apply = [&](auto kindC, const std::array<float, 4>& b) __attribute__((always_inline)) {
@@ -238,9 +259,9 @@ __attribute__((always_inline)) inline void VU::upper(uint32_t op, Pending& out) 
         case 0x2C: apply(std::integral_constant<int, 1>{}, vecT()); toFd(fd); break;             // SUB
         case 0x2D: apply(std::integral_constant<int, 3>{}, vecT()); toFd(fd); break;             // MSUB
         case 0x2E:                                                 // OPMSUB
-            out.v[0] = vclamp(acc[0] - S[1] * T[2]);
-            out.v[1] = vclamp(acc[1] - S[2] * T[0]);
-            out.v[2] = vclamp(acc[2] - S[0] * T[1]);
+            out.v[0] = vclamp(op3(acc, 0) - op3(S, 1) * op3(T, 2));
+            out.v[1] = vclamp(op3(acc, 1) - op3(S, 2) * op3(T, 0));
+            out.v[2] = vclamp(op3(acc, 2) - op3(S, 0) * op3(T, 1));
             out.v[3] = 0; out.mask = mask & 0xE; toFd(fd); break;
         case 0x2F: apply(std::integral_constant<int, 5>{}, vecT()); toFd(fd); out.setsFlags = false; break;   // MINI
         default: out.setsFlags = false; break;
@@ -262,7 +283,7 @@ __attribute__((always_inline)) inline void VU::upper(uint32_t op, Pending& out) 
     case 0x14: case 0x15: case 0x16: case 0x17: {                                          // FTOI0/4/12/15
         static const float sc[4] = {1.0f, 16.0f, 4096.0f, 32768.0f};
         for (int c = 0; c < 4; ++c) {
-            const double d = static_cast<double>(S[c]) * sc[f2 & 3];
+            const double d = static_cast<double>(ps2operand(S[c])) * sc[f2 & 3];
             int32_t iv = d >= 2147483647.0 ? INT32_MAX : d <= -2147483648.0 ? INT32_MIN : static_cast<int32_t>(d);
             uint32_t u = static_cast<uint32_t>(iv);
             std::memcpy(&out.v[c], &u, 4);
@@ -301,7 +322,7 @@ __attribute__((always_inline)) inline void VU::upper(uint32_t op, Pending& out) 
     case 0x2C: apply(std::integral_constant<int, 1>{}, vecT()); toAcc(); break;               // SUBA
     case 0x2D: apply(std::integral_constant<int, 3>{}, vecT()); toAcc(); break;               // MSUBA
     case 0x2E:                                                 // OPMULA
-        out.v[0] = vclamp(S[1] * T[2]); out.v[1] = vclamp(S[2] * T[0]); out.v[2] = vclamp(S[0] * T[1]);
+        out.v[0] = vclamp(op3(S, 1) * op3(T, 2)); out.v[1] = vclamp(op3(S, 2) * op3(T, 0)); out.v[2] = vclamp(op3(S, 0) * op3(T, 1));
         out.v[3] = 0; out.mask = mask & 0xE; toAcc(); break;
     default: out.setsFlags = false; break;                     // NOP and unused
     }
@@ -384,7 +405,7 @@ __attribute__((always_inline)) inline void VU::lower(uint32_t op, uint32_t& next
         case 0x64: if (ft) for (int c = 0; c < 4; ++c) if (field(mask, c)) vf[ft][c] = p; break;   // MFP
         case 0x68: setVi(it, readTop ? readTop() : 0); break;                  // XTOP
         case 0x69: setVi(it, readItop ? readItop() : 0); break;                // XITOP
-        case 0x6C: if (onXgkick) onXgkick(static_cast<uint32_t>(viS(is)) * 16); break;   // XGKICK
+        case 0x6C: fKick(static_cast<uint32_t>(viS(is)) * 16); break;   // XGKICK
         // EFU (result in P after a latency)
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A:
         case 0x7C: case 0x7D: case 0x7E: {
@@ -531,8 +552,8 @@ uint64_t VU::runVerify(uint32_t start, uint64_t maxInstr) {
         for (int c = 0; !why && c < 4; ++c) if (!same(fbits(snapA.acc[c]), fbits(acc[c]))) why = "acc";
         if (!why && (!same(fbits(snapA.q), fbits(q)) || !same(fbits(snapA.p), fbits(p)) || fbits(snapA.i) != fbits(i) || snapA.r != r)) why = "q/p/i/r";
         if (!why && snapA.clip != clip) { why = "clip"; std::snprintf(buf, sizeof buf, "%06X %06X", snapA.clip, clip); }
-        if (!why && (snapA.mac & 0xFFFF) != (mac & 0xFFFF)) { why = "mac"; std::snprintf(buf, sizeof buf, "%04X %04X", snapA.mac, mac); }
-        if (!why && (snapA.status & 0x3F) != (status & 0x3F)) { why = "status"; std::snprintf(buf, sizeof buf, "%03X %03X", snapA.status, status); }
+        if (!why && macUsed_ && (snapA.mac & 0xFFFF) != (mac & 0xFFFF)) { why = "mac"; std::snprintf(buf, sizeof buf, "%04X %04X", snapA.mac, mac); }
+        if (!why && macUsed_ && (snapA.status & 0x3F) != (status & 0x3F)) { why = "status"; std::snprintf(buf, sizeof buf, "%03X %03X", snapA.status, status); }
     }
     if (why && ++bad <= 30) std::fprintf(stderr, "[verify] run %llu pc %04X: %s %s\n", (unsigned long long)runs, start, why, buf);
     if (runs % 20000 == 0) std::fprintf(stderr, "[verify] %llu runs, %llu differ\n", (unsigned long long)runs, (unsigned long long)bad);
@@ -541,7 +562,8 @@ uint64_t VU::runVerify(uint32_t start, uint64_t maxInstr) {
 #endif
 
 uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
-    if (!codeScanned_) scanCode();
+    if (!codeScanned_) { scanCode(); usesKnown_.assign(codeSize_ / 8, 0); uses_.resize(codeSize_ / 8); }
+    FlushToZero ftz;
     vf[0][0] = vf[0][1] = vf[0][2] = 0; vf[0][3] = 1.0f; vi[0] = 0;   // constant registers (writes to them are dropped)
     pc_ = start & (codeSize_ - 8);
     hitLimit_ = false;
@@ -562,12 +584,10 @@ uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
         float vfBefore[32][4]; uint16_t viBefore[16];
         if (__builtin_expect(trace, 0)) { std::memcpy(vfBefore, vf, sizeof vf); std::memcpy(viBefore, vi, sizeof vi); }
         // NOPs are common (latency filler): skip them outright.
-        // WAITQ, or a division while another is under way, holds up the whole pair until the
-        // result is there: the upper half already sees the new Q. The same goes for P.
-        if ((qWait_ | pWait_) && !(hi & 0x80000000u) && (lo >> 25) == 0x40 && (lo & 0x3C) == 0x3C) {
-            const uint32_t f2 = (lo & 3) | ((lo >> 4) & 0x7C);
-            if (qWait_ && f2 >= 0x38 && f2 <= 0x3B) { q = qPending_; qWait_ = 0; }
-            else if (pWait_ && f2 >= 0x70 && f2 <= 0x7E) { p = pPending_; pWait_ = 0; }
+        {
+            const uint32_t at = pc_ / 8;
+            if (!usesKnown_[at]) { usesKnown_[at] = 1; uses_[at] = vuUses(hi, lo); }
+            waitForOperands(uses_[at], hi, lo);
         }
         const bool upperNop = (hi & 0x7FFu) == 0x2FFu;
         Pending up;
@@ -604,6 +624,7 @@ uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
     // Let everything in flight land before the unit goes idle.
     for (int i = 0; i < 64 && (pendingFlags_ || qWait_ || pWait_); ++i) tickDelays();
     if (flagsStale_) resolveFlags();
+    for (InFlight& f : flight_) f = InFlight{};
     totalInstr += count;
     return count;
 }

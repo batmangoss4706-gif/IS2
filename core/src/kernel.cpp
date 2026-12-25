@@ -317,7 +317,7 @@ bool System::ioRead(uint32_t addr, uint64_t& v) {
     case 0x10003000: case 0x10003010: v = 0; return true;   // GIF_CTRL / GIF_MODE
     case 0x10003020:                                    // GIF_STAT: idle, FIFO empty; is PATH3 masked, and by whom
         if (vuThreadOn_ && !vqPending_.empty()) vqPublish();
-        v = (gifMode_ & 5) | (p3MaskShown_.load(std::memory_order_relaxed) ? 2 : 0);
+        v = (gifMode_ & 5) | (p3MaskShown_ ? 2 : 0);
         return true;
     case 0x12001080: vuSync(kVsSiglbl); v = gs_.signalId(); return true;  // SIGLBLID
     case 0x1000E010: v = pollStat(1, dmacStat_) | (dmacMask_ << 16); return true;   // D_STAT
@@ -379,8 +379,7 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
         fifoBuf_[f][off] = static_cast<uint32_t>(v);
         if (off < 3) fifoBuf_[f][off + 1] = static_cast<uint32_t>(v >> 32);
         if (off >= 2) {                                                     // upper half written: quadword done
-            if (f == 0) vifData(f, fifoBuf_[f], 4);
-            else if (f == 1) vif1Data(fifoBuf_[f], 4);
+            if (f < 2) vifFeed(f, fifoBuf_[f], 4);
             else path3Data(reinterpret_cast<const uint64_t*>(fifoBuf_[f]), 1);
         }
         return true;
