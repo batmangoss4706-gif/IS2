@@ -262,7 +262,7 @@ StopReason System::runFrame() {
             gfxRecordFrame();
             padUpdate();
             if (vsyncFlagPtr_) bus_.write32(vsyncFlagPtr_, 1);
-            if (vsyncCsrPtr_) bus_.write64(vsyncCsrPtr_, gsCsr_);
+            if (vsyncCsrPtr_) bus_.write64(vsyncCsrPtr_, gsCsrWord());
             vsyncFlagPtr_ = vsyncCsrPtr_ = 0;                // once only: they are often on a stack that is used for something else next
             raiseIntc(2);                                   // INTC_VBLANK_S
         }

@@ -103,6 +103,9 @@ struct Sema { int count, max_count, init_count, wait_threads; unsigned attr, opt
 
 #define SHOW(label, v) do { ps2_print(label ": "); ps2_print_int(v); ps2_print("\n"); } while (0)
 
+static volatile int timer3;
+static void onTimer3(void) { ++timer3; }
+
 int main(void) {
     int h1 = kcall(0x10, 2, (unsigned)onVBlank, 0, 0x1234);     // AddIntcHandler(VBLANK_S)
     int h2 = kcall(0x10, 3, (unsigned)onVBlankEnd, 0, 0);       // AddIntcHandler(VBLANK_E)
@@ -152,6 +155,13 @@ int main(void) {
 
     kcall(0x74, 0xFFFFC402u, 0x0C01D126u, 0, 0);                // a patch for the kernel's own code, not a syscall
     SHOW("a patch outside the table changes no syscall", kcall(0x5B, 0xFE, 0, 0, 0) != 0x0C01D126);
+    kcall(0x74, 0x12C, (unsigned)onTimer3, 0, 0);               // except the library's alarm routine: every timer 3 interrupt calls it
+    *(volatile unsigned*)0x10001820 = 60; *(volatile unsigned*)0x10001800 = 0; *(volatile unsigned*)0x10001810 = 0xD83;
+    for (int i = 0; i < 20000000 && !timer3; ++i) {}
+    SHOW("the library's alarm routine runs", timer3 > 0);
+    *(volatile unsigned*)0x10001810 = 0xC00;
+    kcall(0x74, 0x12C, 0, 0, 0);
+    SHOW("GS FIFO empty, not full", (*(volatile unsigned*)0x12001000 >> 14 & 3) == 1);
     static volatile int flag; static volatile unsigned csr[2] __attribute__((aligned(8)));
     kcall(0x73, (unsigned)&flag, (unsigned)csr, 0, 0);          // SetVSyncFlag: tells of the next vblank, and only of that
     while (!flag) {}

@@ -16,6 +16,8 @@ delete: 1
 custom syscall: 123
 memory size MB: 32
 a patch outside the table changes no syscall: 1
+the library's alarm routine runs: 1
+GS FIFO empty, not full: 1
 vsync flag set once: 1
 table entry found in kernel memory: 1
 patched entry used: 64

@@ -255,9 +255,10 @@ private:
     std::vector<std::string> bootArgs_;
     std::vector<int32_t> reportedSyscalls_;
     uint32_t alarmIrqs_ = 0;
+    uint32_t alarmRoutine_ = 0;         // the game library's own timer 3 routine (SetSyscall 0x12C), 0: ours
     bool hostPresented_ = false;
     uint64_t gsTraceFrame_ = ~0ull;
-    struct Pad { bool open = false, analog = false, pressure = false, old = false; uint32_t area = 0; };
+    struct Pad { bool open = false, analog = false, pressure = false, old = false; uint32_t area = 0, tapArea[3] = {}; };
     Pad pads_[2];
     uint32_t padStatBuf_ = 0, padFrame_ = 0;
     void padUpdate();
@@ -609,6 +610,8 @@ private:
     // that points anywhere else is game code to call instead of the built-in handler.
     static constexpr uint32_t kSyscallTable = 0x80000300u;   // 256 entries
     static constexpr uint32_t kStubBase = 0x80002000u;       // 16 bytes per syscall
+    // GS_CSR as read: events, field, the GS FIFO empty (it is whenever the EE looks: Hulk waits for it), revision, id.
+    uint64_t gsCsrWord() const { return gsCsr_ | (1ull << 14) | (0x1Bull << 16) | (0x55ull << 24); }
     static uint32_t stubFor(int32_t n) { return kStubBase + static_cast<uint32_t>(n & 0xFF) * 16; }
     void builtinSyscall(EE& ee, int32_t number);
     std::vector<UserCall> userCalls_;

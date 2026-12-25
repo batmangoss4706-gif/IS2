@@ -45,6 +45,7 @@ void System::resetKernel(bool keepIop) {
     lastRpcPayload_.clear();
     lastRpcPayloadDest_ = 0;
     alarmIrqs_ = 0;
+    alarmRoutine_ = 0;
     for (Pad& p : pads_) p = Pad{};
     padStatBuf_ = 0; padFrame_ = 0;
     if (!keepIop) {                     // a new machine, not just a new program
@@ -200,11 +201,11 @@ uint32_t System::pollStat(int which, uint32_t value) {
 void System::deliverPendingIntc() {
     if (!userCalls_.empty() || !interruptsEnabled()) return;
     // Timer 3 drives the kernel's alarms (SetAlarm). Games that patch the alarm code
-    // replace syscall-table entry 0x2C with their own alarm interrupt routine; the
-    // kernel calls it on every timer 3 interrupt, whatever the INTC mask says.
+    // put their own interrupt routine in the kernel's entry for timer 3, at index 0x12C as
+    // SetSyscall counts; the kernel calls it on every timer 3 interrupt, whatever the INTC mask says.
     if (intcStat_ & (1u << 12)) {
-        const uint32_t alarmEntry = bus_.read32(kSyscallTable + 0x2C * 4);
-        if (alarmEntry != stubFor(0x2C) && alarmEntry != 0) {
+        const uint32_t alarmEntry = alarmRoutine_;
+        if (alarmEntry) {
             intcStat_ &= ~(1u << 12);
             UserCall call;
             call.saved = saveState();
@@ -331,7 +332,7 @@ bool System::ioRead(uint32_t addr, uint64_t& v) {
         // With the one-frame slack, a read takes the events the VU1/GS threads have posted
         // so far instead of draining them: a game polling for FINISH sees it when it happens.
         if (vuLag_ && vuThreadOn_) { ++vuSyncs[kVsCsr]; applyVuEvents(); } else vuSync(kVsCsr);
-        v = gsCsr_ | (0x1Bull << 16) | (0x55ull << 24); return true;  // GS_CSR (+ FIFO empty, revision/id)
+        v = gsCsrWord(); return true;
     case 0x12001010: v = gsImr_; return true;          // GS_IMR
     default: return false;
     }
@@ -1101,6 +1102,11 @@ void System::padUpdate() {
     const uint32_t buttons = padState.load(std::memory_order_relaxed) & 0xFFFF;
     for (int port = 0; port < 2; ++port) {
         Pad& p = pads_[port];
+        for (const uint32_t area : p.tapArea) if (area) {                 // a multitap's slots: nothing there
+            const uint32_t block = p.old ? 64 : 128, base = area + ((padFrame_ & 1) ? block : 0);
+            for (uint32_t i = 0; i < block; i += 4) bus_.write32(base + i, 0);
+            bus_.write32(base + (p.old ? 0 : 88), padFrame_);
+        }
         if (!p.open || !p.area) continue;
         const uint32_t block = p.old ? 64 : 128, base = p.area + ((padFrame_ & 1) ? block : 0);
         for (uint32_t i = 0; i < block; i += 4) bus_.write32(base + i, 0);
@@ -1470,6 +1476,23 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
         static const uint8_t kOldCommands[16] = {0x01, 0, 0x82, 0x83, 0x84, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0};
         const uint32_t cmd = old ? kOldCommands[payload32(0) & 15] : payload32(0), port = payload32(4) & 1;
         auto result = [&](uint32_t v) { reply32(12, v); reply32(16, v); reply32(20, v); };
+        // Slots 1 to 3 of a port are a multitap's. A game for four players opens them all (Ratchet & Clank):
+        // each has a buffer of its own, where nothing is plugged in. Slot 0 is the controller.
+        if (payload32(8) != 0 && ((cmd >= 0x06 && cmd <= 0x0B) || cmd == 0x01 || cmd == 0x0E || (cmd >= 0x82 && cmd <= 0x84))) {
+            const uint32_t slot = payload32(8);
+            if (slot > 3) { result(0); return true; }
+            if (cmd == 0x01) {
+                pads_[port].tapArea[slot - 1] = payload32(16) & (old ? 0x01FFFFF0u : 0x01FFFFC0u);
+                pads_[port].old = old;
+                reply32(12, 1);
+                reply32(20, 0x00009000 + port * 0x100 + slot * 0x40);
+                padUpdate();
+            } else {
+                if (cmd == 0x0E) pads_[port].tapArea[slot - 1] = 0;
+                result(cmd == 0x0E ? 1 : 0);
+            }
+            return true;
+        }
         switch (cmd) {
         case 0x01:                                      // open port: pad data goes to the given EE buffer
             pads_[port].open = true;
@@ -1874,9 +1897,16 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         break;
     case 0x74: {                                        // SetSyscall(index, address)
         // Sony's library also patches the kernel's own code this way, with an index far outside the table
-        // (a jump instruction, not a handler). That code isn't here: nothing to patch.
+        // (a jump instruction, not a handler). That code isn't here: nothing to patch. Its timer 3 routine,
+        // just past the table, is the exception: without it no alarm goes off (Kingdom Hearts sleeps for good).
         const uint32_t index = arg(0), fn = arg(1);
-        if (index > 0xFF) break;
+        if (index == 0x12C) alarmRoutine_ = fn;
+        if (index > 0xFF) {
+            char m[112];
+            std::snprintf(m, sizeof m, "[kernel] game patches the kernel at syscall index 0x%X: 0x%08X\n", index, fn);
+            emit(m);
+            break;
+        }
         bus_.write32(kSyscallTable + index * 4, fn ? fn : stubFor(static_cast<int32_t>(index)));
         char buf[96];
         std::snprintf(buf, sizeof buf, "[kernel] game installed its own syscall 0x%X at 0x%08X\n", index, fn);

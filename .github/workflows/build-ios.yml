@@ -52,6 +52,8 @@ jobs:
           diff got_threads.txt tests/bin/threadtest_expected.txt
           ./build/ps2run tests/bin/gstest.elf --frames 5 --ppm gs.ppm
           python3 tests/check_gs.py gs.ppm
+          mkdir flip && PS2_BEHIND=1 ./build/ps2run tests/bin/fliptest.elf --frames 200 --ppm flip/end.ppm --shots 7
+          python3 tests/check_flip.py flip
 
       - name: Compile the GPU shader (the app compiles it on the phone)
         run: |

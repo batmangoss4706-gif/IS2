@@ -148,7 +148,7 @@ void GS::reset() {
     for (uint32_t& g : pageGen_) ++g;
     stats = Stats{};
     drewSinceRead = false; dispKey_ = 0;
-    shownFbp_ = mainFbp_ = ~0u; copying_ = skipFrame_ = lastSkipped_ = false; vblanksSinceCopy_ = 0;
+    shownFbp_ = mainFbp_ = ~0u; copying_ = skipFrame_ = lastSkipped_ = false; vblanksSinceCopy_ = sameShown_ = 0;
 }
 
 // ---------------------------------------------------------------- addressing
@@ -964,11 +964,16 @@ bool GS::pagesDirtyInBatch(const std::vector<uint16_t>& pages) const {
 
 void GS::noteShown(const uint64_t* priv) {
     const uint32_t fbp = bits(priv[(priv[0] & 2) ? 9 : 7], 0, 9) * 32;
-    if (fbp != shownFbp_) { shownFbp_ = fbp; mainFbp_ = ~0u; skipFrame_ = copying_ = false; }
+    if (fbp != shownFbp_) { shownFbp_ = fbp; mainFbp_ = ~0u; skipFrame_ = copying_ = false; sameShown_ = 0; }
+    else if (sameShown_ < 1000) ++sameShown_;
     if (++vblanksSinceCopy_ > 6) { skipFrame_ = false; mainFbp_ = ~0u; }     // the game stopped working that way
 }
 
 bool GS::autoSkipped() {
+    // Only for a game that always shows the same buffer and copies each finished picture there. One that shows
+    // two in turn draws in the one shown a moment ago: taking that for the copy left out parts of its pictures
+    // (Tenkaichi 3's fighters and ground came and went).
+    if (sameShown_ < 60) return false;
     const PixSetup& p = ps_;
     if (p.fbp == shownFbp_ && p.tme && p.tbp != shownFbp_) {                  // the copy that ends a frame
         copying_ = true; vblanksSinceCopy_ = 0;

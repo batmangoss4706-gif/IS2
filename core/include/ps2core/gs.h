@@ -428,6 +428,7 @@ public:
     void noteShown(const uint64_t* priv);         // at each vblank, in drawing order
 private:
     bool autoSkipped();                           // is the current primitive part of a frame being skipped?
+    uint32_t sameShown_ = 0;                       // vblanks since the buffer on screen last changed
     uint32_t shownFbp_ = ~0u, mainFbp_ = ~0u;     // buffer on screen; buffer the game copies into it
     bool copying_ = false, skipFrame_ = false, lastSkipped_ = false;
     int vblanksSinceCopy_ = 0;
