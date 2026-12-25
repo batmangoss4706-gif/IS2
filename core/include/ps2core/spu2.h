@@ -85,6 +85,8 @@ private:
     void stepEnvelope(int core, int v);
     void checkIrq(int core, uint32_t addrWords);
     void checkIrqRange(uint32_t startWords, uint32_t words);
+    void capture(uint32_t ringWords, int32_t v);
+    void checkRingIrqs();
 };
 
 } // namespace ps2

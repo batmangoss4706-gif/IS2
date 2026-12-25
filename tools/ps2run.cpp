@@ -27,27 +27,7 @@ static void scoutDisc(const char* path, uint64_t megabytes) {
     ps2::Disc disc; std::string error;
     ps2::Iso9660 fs(disc);
     if (!disc.open(path, &error) || !fs.mount(&error)) { std::printf("[scout] %s\n", error.c_str()); return; }
-    std::vector<std::pair<std::string, ps2::DiscFile>> files, dirs{{"", fs.root()}};
-    for (size_t i = 0; i < dirs.size() && i < 2000; ++i)
-        for (const ps2::DiscFile& f : fs.list(dirs[i].second)) {
-            const std::string name = dirs[i].first + "/" + f.name;
-            if (f.isDirectory) { if (f.lba != dirs[i].second.lba && f.lba != fs.root().lba) dirs.emplace_back(name, f); }
-            else files.emplace_back(name, f);
-        }
-    std::printf("[scout] %zu files\n", files.size());
-    for (size_t i = 0; i < files.size() && i < 600; ++i)
-        std::printf("[scout] %u %u %s\n", files[i].second.lba, files[i].second.size, files[i].first.c_str());
-    std::stable_sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.second.size < b.second.size; });
-    uint64_t left = megabytes * 512;                       // in sectors
-    std::vector<uint8_t> buf(64 * 2048);
-    for (const auto& f : files) {
-        uint32_t todo = static_cast<uint32_t>(std::min<uint64_t>((uint64_t(f.second.size) + 2047) / 2048, 4096)), at = f.second.lba;
-        while (todo && left) {
-            const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(left, std::min<uint32_t>(todo, 64)));
-            if (!disc.readSectors(at, n, buf.data())) break;
-            at += n; todo -= n; left -= n;
-        }
-    }
+    std::fputs(ps2::scoutDisc(disc, fs, megabytes << 20, 4096).c_str(), stdout);
 }
 
 // If the program is stuck, show where: the hottest instructions, the code around
@@ -369,6 +349,7 @@ int main(int argc, char** argv) {
     std::string ext = path.size() > 4 ? path.substr(path.size() - 4) : "";
     for (char& c : ext) c = (char)std::tolower((unsigned char)c);
     if (ext == ".iso" || ext == ".bin" || ext == ".img" || ext == ".chd" || ext == ".cso" || ext == ".zso" || ext == ".zip") {
+        if (const char* rec = std::getenv("PS2_RECORD_LIKE_APP"); rec && *rec) sys.recordTo = rec;
         if (!sys.bootDisc(path, &err)) { std::printf("disc boot failed: %s\n", err.c_str()); return 1; }
         if (!dumpSectors.empty() && sys.disc()) {
             char* e = nullptr;

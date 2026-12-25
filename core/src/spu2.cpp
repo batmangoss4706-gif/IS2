@@ -311,12 +311,38 @@ int32_t Spu2::voiceSample(int core, int v) {
     return vc.hist[0] + (((vc.hist[1] - vc.hist[0]) * frac) >> 12);
 }
 
+// The chip keeps recording its own output into the start of the sound RAM: rings of 512
+// samples per signal. Games read them back (Vice City's sound driver times its streams
+// with a test tone it looks for there), or set an IRQ address inside one as a clock.
+void Spu2::capture(uint32_t ringWords, int32_t v) {
+    const uint32_t w = ringWords + (static_cast<uint32_t>(samples_) & 0x1FF);
+    const auto s = static_cast<uint16_t>(static_cast<int16_t>(clamp16(v)));
+    ram_[w * 2] = static_cast<uint8_t>(s);
+    ram_[w * 2 + 1] = static_cast<uint8_t>(s >> 8);
+}
+
+// One sample's worth of the rings passed by: does an IRQ address lie there?
+void Spu2::checkRingIrqs() {
+    for (int core = 0; core < 2; ++core) {
+        if (!(reg(core, kAttr) & 0x40)) continue;
+        const uint32_t irqa = reg32(core, kIrqa) & kRamWordsMask;
+        // 0x0400..0x1FFF: recorded output; 0x2000..0x27FF: the stream inputs, read while a stream plays
+        if (irqa < 0x400 || irqa >= 0x2800 || (irqa & 0x1FF) != (samples_ & 0x1FF)) continue;
+        if (irqa >= 0x2000 && !admaActive(irqa >= 0x2400 ? 1 : 0)) continue;
+        checkIrq(core, irqa);
+    }
+}
+
 void Spu2::tick() {
     int32_t outL = 0, outR = 0;
+    checkRingIrqs();
     for (int core = 0; core < 2; ++core) {
         const uint32_t vmixl = reg(core, kVmixl) | (static_cast<uint32_t>(reg(core, kVmixl + 2)) << 16);
         const uint32_t vmixr = reg(core, kVmixr) | (static_cast<uint32_t>(reg(core, kVmixr + 2)) << 16);
-        int32_t l = 0, r = 0;
+        const uint32_t wetl = reg(core, kVmixl + 4) | (static_cast<uint32_t>(reg(core, kVmixl + 6)) << 16);
+        const uint32_t wetr = reg(core, kVmixr + 4) | (static_cast<uint32_t>(reg(core, kVmixr + 6)) << 16);
+        const uint32_t base = core ? 0x800 : 0;                        // where this core's rings start
+        int32_t l = 0, r = 0, wl = 0, wr = 0, voice1 = 0, voice3 = 0;
         for (int v = 0; v < 24; ++v) {
             Voice& vc = cores_[core].voices[v];
             if (!vc.on) continue;
@@ -324,10 +350,20 @@ void Spu2::tick() {
             stepEnvelope(core, v);
             if (!vc.on) continue;
             const int32_t e = (s * vc.level) >> 15;
-            const uint32_t vb = static_cast<uint32_t>(v) * 0x10;
-            if (vmixl & (1u << v)) l += (e * fixedVolume(reg(core, vb))) >> 15;
-            if (vmixr & (1u << v)) r += (e * fixedVolume(reg(core, vb + 2))) >> 15;
+            const uint32_t vb = static_cast<uint32_t>(v) * 0x10, bit = 1u << v;
+            const int32_t vl = (e * fixedVolume(reg(core, vb))) >> 15, vr = (e * fixedVolume(reg(core, vb + 2))) >> 15;
+            if (vmixl & bit) l += vl;
+            if (vmixr & bit) r += vr;
+            if (wetl & bit) wl += vl;
+            if (wetr & bit) wr += vr;
+            if (v == 1) voice1 = e; else if (v == 3) voice3 = e;
         }
+        capture(0x400 + base, voice1);
+        capture(0x600 + base, voice3);
+        capture(0x1000 + base, l);
+        capture(0x1200 + base, r);
+        capture(0x1400 + base, wl);
+        capture(0x1600 + base, wr);
         if (coreInput) coreInput(core, l, r);
         if (admaPos_[core] < adma_[core].size()) {                   // AutoDMA stream input
             const auto& smp = adma_[core][admaPos_[core]++];
@@ -335,8 +371,10 @@ void Spu2::tick() {
             ++admaSamples;
         }
         const uint32_t mv = 0x760 + static_cast<uint32_t>(core) * 0x28;
-        outL += (clamp16(l) * fixedVolume(regs_[mv / 2])) >> 15;
-        outR += (clamp16(r) * fixedVolume(regs_[(mv + 2) / 2])) >> 15;
+        const int32_t ml = (clamp16(l) * fixedVolume(regs_[mv / 2])) >> 15, mr = (clamp16(r) * fixedVolume(regs_[(mv + 2) / 2])) >> 15;
+        if (core == 0) { capture(0x800, ml); capture(0xA00, mr); }    // core 0's output, on its way into core 1
+        outL += ml;
+        outR += mr;
     }
     output.push_back(static_cast<int16_t>(clamp16(outL)));
     output.push_back(static_cast<int16_t>(clamp16(outR)));

@@ -63,6 +63,8 @@ public:
     // Opens a game disc image (.iso or .bin), reads SYSTEM.CNF and loads the
     // game's main executable from the disc. The disc stays open for later reads.
     bool bootDisc(const std::string& imagePath, std::string* error);
+    // Not empty: the next disc that is booted is recorded there (Disc::startRecording), at most 112 MB in parts of 28.
+    std::string recordTo;
     const BootInfo& bootInfo() const { return bootInfo_; }
     Iso9660* filesystem() { return iso_.get(); }
     Disc* disc() { return disc_.get(); }
@@ -105,7 +107,7 @@ public:
     // Call about once a second with the number of pictures shown. When a game has shown nothing new
     // for a while, returns once (a few times per game) what it is waiting for: the code around each
     // thread's position, registers, and the hardware registers it keeps reading. Otherwise empty.
-    std::string stuckReport(uint64_t pictures);
+    std::string stuckReport(uint64_t pictures, bool leaving = false);   // leaving: the player closes the game now
     // The same details at this moment (added to the log when a game crashes).
     std::string threadReport();
     // Memory cards: set memcards.root to a folder before booting to enable saving.
@@ -578,7 +580,7 @@ private:
     // bit is kept for that thread's next read. [0] = INTC_STAT, [1] = D_STAT.
     uint32_t ioReads_[16] = {}, ioReadPos_ = 0;           // addresses of the last register reads
     struct Slice { uint32_t pc, ra, thread, cause; } trail_[32] = {}; uint32_t trailPos_ = 0;   // where the EE has been
-    uint64_t stuckPictures_ = 0, stuckDrawn_ = 0; int stuckFor_ = 0, stuckReports_ = 0;
+    uint64_t stuckPictures_ = 0, stuckDrawn_ = 0; int stuckFor_ = 0, stuckReports_ = 0, stuckTold_ = 0;
     struct StatPoll { uint64_t at = ~0ull; uint32_t thread = 0, seen = 0, kept = 0; } statPoll_[2];
     void keepForPoll(int which, uint32_t bit);
     uint32_t pollStat(int which, uint32_t value);

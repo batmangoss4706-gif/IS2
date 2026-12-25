@@ -34,6 +34,12 @@ public:
     struct ReadStats { uint64_t retried = 0, failed = 0; uint32_t lastFailedLba = 0; int lastErrno = 0; };
     ReadStats readStats;
 
+    // Recordings, for finding out away from the disc why a game stops: from now on every sector that
+    // is read (and a few after it) also goes to PATH.1, PATH.2, ... of up to `partBytes` each, until
+    // there are `limitBytes`. A recording opens like a disc; sectors it doesn't have read as the end
+    // of a movie. PS2_DISC_RECORD=PATH does the same from the moment a disc is opened.
+    void startRecording(const std::string& path, uint64_t limitBytes, uint64_t partBytes);
+
     // A whole 2352-byte sector: as stored in a raw image, made up (with its address, no error
     // correction) for one that only has the user data. False past the end.
     bool readRaw(uint32_t lba, uint8_t* out);
@@ -59,15 +65,13 @@ private:
     uint32_t dataOffset_ = 0;      // where the 2048 user bytes start inside a raw sector
     std::vector<uint8_t> rawBuf_;
 
-    // Partial discs, for testing away from the disc: with PS2_DISC_RECORD=FILE every sector the
-    // game reads (and a few after it) is also written to FILE.1, FILE.2, ...; opening FILE.1
-    // later plays the disc from those. Sectors that were never recorded read as the end of a movie.
     void record(uint32_t lba, uint32_t count);
+    bool readImage(uint32_t lba, uint32_t count, uint8_t* out);     // straight from the image, not recorded
     bool openPartial(const std::string& path, std::string* error);
     std::string recordPath_;
     std::FILE* recordTo_ = nullptr;
     uint32_t recordPart_ = 0;
-    uint64_t recordBytes_ = 0;
+    uint64_t recordBytes_ = 0, recordLeft_ = 0, recordPartBytes_ = 0;
     std::vector<bool> recorded_;
     std::vector<std::FILE*> parts_;
     struct Extent { uint32_t lba, count; uint32_t part; uint64_t off; };
@@ -96,6 +100,7 @@ struct DiscFile {
     uint32_t lba = 0;
     uint32_t size = 0;
     bool isDirectory = false;
+    uint8_t date[8] = {};   // as the drive library gives it: -, second, minute, hour, day, month, year (low, high byte)
 };
 
 class Iso9660 {
@@ -129,6 +134,11 @@ private:
     std::string volumeId_;
     bool mounted_ = false;
 };
+
+// Lists a disc's files, and reads the small ones and the first `startOfBig` sectors of the big ones
+// (up to `bytes` in all), so that a recording of the disc has them: the game can then be played on a
+// little further from it when what stopped it is fixed.
+std::string scoutDisc(Disc& disc, Iso9660& fs, uint64_t bytes, uint32_t startOfBig);
 
 // What SYSTEM.CNF says about how a disc boots.
 struct BootInfo {

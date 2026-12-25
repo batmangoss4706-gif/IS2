@@ -43,6 +43,29 @@ int main() {
     int tail = 0;
     for (size_t i = spu.output.size() - 200; i < spu.output.size(); ++i) tail = std::max(tail, std::abs(static_cast<int>(spu.output[i])));
     if (tail != 0) { std::printf("spu2 test FAILED: still sounding after key-off (%d)\n", tail); return 1; }
+    // The chip records its own output at the start of the sound RAM. Vice City's sound driver plays a
+    // steady tone on voice 23 of core 1 (volume 0xFF, pitch 0x3FFF) and waits until it finds it in
+    // the ring at byte 0x3000, core 1's left output.
+    auto ring = [&](uint32_t word) {
+        int most = 0;
+        for (uint32_t i = 0; i < 512; ++i) most = std::max(most, std::abs(static_cast<int>(static_cast<int16_t>(spu.ram()[(word + i) * 2] | spu.ram()[(word + i) * 2 + 1] << 8))));
+        return most;
+    };
+    for (int i = 0; i < 1024; ++i) spu.tick();
+    if (ring(0x1000) || ring(0x1800)) { std::printf("spu2 test FAILED: silence recorded as sound\n"); return 1; }
+    const uint32_t v23 = 0x400 + 23 * 0x10, a23 = 0x400 + 0x1C0 + 23 * 0xC;
+    w(a23, 0); w(a23 + 2, 0x2800);
+    w(v23, 0x00FF); w(v23 + 2, 0); w(v23 + 4, 0x3FFF); w(v23 + 6, 0x000F); w(v23 + 8, 0x0005);
+    w(0x400 + 0x188, 0xFFFF); w(0x400 + 0x18A, 0x00FF); w(0x400 + 0x190, 0xFFFF); w(0x400 + 0x192, 0x00FF);
+    w(0x400 + 0x1A2, 0x0080);
+    for (int i = 0; i < 1024; ++i) spu.tick();
+    std::printf("recorded: left %d, right %d, core 0 %d\n", ring(0x1800), ring(0x1A00), ring(0x1000));
+    if (ring(0x1800) < 100 || ring(0x1A00) || ring(0x1000)) { std::printf("spu2 test FAILED: output not recorded\n"); return 1; }
+    // An IRQ address inside a ring: once for every 512 samples, when it is let through again.
+    irqs = 0;
+    w(0x400 + 0x19C, 0); w(0x400 + 0x19E, 0x1234); w(0x400 + 0x19A, 0x0040);
+    for (int i = 0; i < 5120; ++i) { spu.tick(); if (spu.read16(0x7C2)) { w(0x400 + 0x19A, 0); w(0x400 + 0x19A, 0x0040); } }
+    if (irqs != 10) { std::printf("spu2 test FAILED: %d interrupts from the recorded output\n", irqs); return 1; }
     std::printf("spu2 test passed\n");
     return 0;
 }

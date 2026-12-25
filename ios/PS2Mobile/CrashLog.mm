@@ -165,7 +165,11 @@ void CrashLogInstall(void) {
     gSessionFd = open(gSessionPath, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
     char head[512];
-    snprintf(head, sizeof head, "IS2 session log\nstarted (UTC): %s\nbuild: %s (%s)\niOS: %s\n\n", ts,
+    // (Which version this is: the build puts the first digits of its commit into BuildId.txt.)
+    NSString *buildFile = [NSBundle.mainBundle pathForResource:@"BuildId" ofType:@"txt"];
+    NSString *buildId = buildFile ? [NSString stringWithContentsOfFile:buildFile encoding:NSUTF8StringEncoding error:nil] : nil;
+    buildId = [buildId stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    snprintf(head, sizeof head, "IS2 session log\nstarted (UTC): %s\nbuild: %s, %s (%s)\niOS: %s\n\n", ts, buildId.length ? buildId.UTF8String : "?",
              [info[@"CFBundleShortVersionString"] UTF8String] ?: "?", [info[@"CFBundleVersion"] UTF8String] ?: "?",
              NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
     CrashLogAppend(head);

@@ -35,7 +35,7 @@ void System::resetKernel(bool keepIop) {
     heapEnd_ = 0;
     vsyncFlagPtr_ = vsyncCsrPtr_ = 0;
     statPoll_[0] = statPoll_[1] = StatPoll{};
-    if (!keepIop) { stuckPictures_ = 0; stuckFor_ = stuckReports_ = 0; }
+    if (!keepIop) { stuckPictures_ = 0; stuckFor_ = stuckReports_ = stuckTold_ = 0; }
     userCalls_.clear();
     alarms_.clear();
     exec_ = ExecRequest{};
@@ -486,15 +486,20 @@ std::string System::debugState() const {
     return out;
 }
 
-std::string System::stuckReport(uint64_t pictures) {
+std::string System::stuckReport(uint64_t pictures, bool leaving) {
     // A picture can stay on the screen while the game hangs, so it has to be drawing as well.
     const uint64_t drawn = gs_.stats.packets;
     const bool alive = pictures != stuckPictures_ && drawn != stuckDrawn_;
     stuckPictures_ = pictures; stuckDrawn_ = drawn;
-    if (alive) { stuckFor_ = 0; return {}; }
-    if (++stuckFor_ != 8 && stuckFor_ != 60) return {};
-    if (stuckReports_ >= 6) return {};
+    if (alive && !leaving) { stuckFor_ = stuckTold_ = 0; return {}; }
+    if (leaving) {                                  // the player gives up before the next report: that's the last chance
+        if (alive || stuckFor_ < 2 || stuckFor_ == stuckTold_) return {};
+    } else {
+        if (++stuckFor_ != 4 && stuckFor_ != 15 && stuckFor_ != 60) return {};
+        if (stuckReports_ >= 8) return {};
+    }
     ++stuckReports_;
+    stuckTold_ = stuckFor_;
     char b[160];
     std::snprintf(b, sizeof b, "[stuck] nothing new drawn and shown for %d s (%llu pictures so far); state for finding out why:\n", stuckFor_,
                   static_cast<unsigned long long>(pictures));
@@ -1303,8 +1308,9 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
         // What a disc file is like: { mode, attributes, size, three times, upper half of the size }.
         auto writeStat = [&](uint32_t to, const DiscFile& f) {
             for (uint32_t i = 0; i < 40; i += 4) bus_.write32(to + i, 0);
-            bus_.write32(to, (f.isDirectory ? 0x1000u : 0x2000u) | 0x16Du);
+            bus_.write32(to, f.isDirectory ? 0x116Du : 0x2124u);           // readable; folders can be entered
             bus_.write32(to + 8, f.size);
+            for (uint32_t i = 0; i < 24; ++i) bus_.write8(to + 12 + i, f.date[i & 7]);   // made, read, changed
         };
         auto onDisc = [&](std::string path, DiscFile& f) {
             for (char& ch : path) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -1628,8 +1634,8 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         break;
 
     // ---- alarms, in display lines (newer libraries bring their own version; see deliverPendingIntc)
-    case 0x18: case 0x1E: case 0xFC: case 0xFD: ret(setAlarm(arg(0), arg(1), arg(2))); break;
-    case 0x19: case 0x1F: case 0xFE: case 0xFF: ret(releaseAlarm(arg(0))); break;
+    case 0x18: case 0x1E: case 0xFC: case 0xFE: ret(setAlarm(arg(0), arg(1), arg(2))); break;
+    case 0x19: case 0x1F: case 0xFD: case 0xFF: ret(releaseAlarm(arg(0))); break;
 
     // ---- interrupts
     case 0x10: case 0x12: {                             // AddIntcHandler / AddDmacHandler(cause, fn, next, arg, flag)

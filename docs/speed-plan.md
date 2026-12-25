@@ -349,3 +349,20 @@ libcdvd on the EE side and `tests/iop/libs.c` on the IOP side:
 Also: the memory card commands of early libraries (0x70 to 0x80), multitap services, IOP servers that
 fetch their own requests (`sceSifGetNextRequest` / `ExecRequest`), calls from module to module, and
 `Enable/DisableIntcHandler` and `...DmacHandler`.
+
+## Vice City's freeze, and recordings from the phone (24 Dec)
+
+From a log with six boots:
+
+- **Vice City** stops right after its movies, in the start-up of its sound driver (SAMPMAN2, service
+  0x65686579, function 0xA0000). The driver plays a steady tone and reads core 1's left output back from
+  sound RAM (bytes 0x3000 to 0x303F) until it finds the tone there. The sound chip records its own output
+  into the first 8 KB words of its RAM (voices 1 and 3, the dry and wet mix of both cores, core 0's
+  output); ours did not. It does now, and an IRQ address inside one of these rings works as a clock.
+- **Crash Twinsanity** and **Shadow of the Colossus** get further than before (the scratchpad results and
+  getstat do their job) and then wait for something the log doesn't show: both were closed before the first
+  report. Reports now come after 4, 15 and 60 seconds, and when a stopped game is left.
+- Settings, "Record games that don't run": the disc parts a game reads are kept (`Disc::startRecording`),
+  with the small files and the first 512 KB of the big ones (`scoutDisc`), 112 MB at most in parts of 28,
+  and packed as ZIP files. `ps2run` boots such a recording, so the stop can be looked into here.
+- The top of a log names the commit the app was built from.

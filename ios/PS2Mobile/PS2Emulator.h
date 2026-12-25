@@ -58,6 +58,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)insertMemoryCard:(nullable NSString *)name intoSlot:(int)slot;
 @property (atomic, readonly, getter=isRunning) BOOL running;
 
+/// Where the next disc that is booted is recorded (…/name.1, name.2 and so on, at most 112 MB), for
+/// finding out why a game stops; nil: nowhere.
+@property (nonatomic, copy, nullable) NSString *recordPath;
+
 - (BOOL)loadELFData:(NSData *)data error:(NSError **)error;
 
 /// Opens a game disc image (.iso / .bin) and loads its main executable. The file is

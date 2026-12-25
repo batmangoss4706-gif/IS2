@@ -640,6 +640,7 @@ private struct SettingsScreen: View {
     @AppStorage("autoSkip") private var autoSkip = true
     @AppStorage("eeFast") private var eeBlocks = true
     @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
+    @AppStorage("recordDiscs") private var recordDiscs = false
     @AppStorage("vuLag") private var vuLag = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
@@ -702,8 +703,11 @@ private struct SettingsScreen: View {
                 Section("Saves") {
                     Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
                 }
-                Section("Help") {
-                    ShareLink(item: model.sessionLogURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+                Group {
+                    Section("Help") {
+                        ShareLink(item: model.sessionLogURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+                    }
+                    recordings
                 }
             }
             .scrollContentBackground(.hidden)
@@ -721,6 +725,31 @@ private struct SettingsScreen: View {
         .onChange(of: originalDiscSpeed) { _, on in model.setOriginalDiscSpeed(on) }
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }
+    }
+
+    /// For a game that doesn't run: the parts of the disc it read, to try it out away from the phone.
+    private var recordings: some View {
+        Section {
+            Toggle("Record games that don't run", isOn: $recordDiscs)
+            if model.packing {
+                HStack(spacing: 10) { ProgressView(); Text("Packing").foregroundStyle(.secondary) }
+            } else if model.recordingBytes > 0 {
+                Button { model.packRecordings() } label: {
+                    Label("Pack recordings (\(model.recordingBytes.formatted(.byteCount(style: .file))))", systemImage: "archivebox")
+                }
+            }
+            if !model.packedRecordings.isEmpty && !model.packing {
+                ShareLink(items: model.packedRecordings) {
+                    Label(model.packedRecordings.count == 1 ? "Share 1 recording" : "Share \(model.packedRecordings.count) recordings", systemImage: "square.and.arrow.up")
+                }
+            }
+            if model.recordingBytes > 0 || !model.packedRecordings.isEmpty {
+                Button("Delete recordings", role: .destructive) { model.deleteRecordings() }.disabled(model.packing)
+            }
+        } header: { Text("Fixing a game") } footer: {
+            Text("Switch this on, start the game, let it freeze, and come back here. The recording holds the parts of the disc the game read, up to 112 MB. Switch it off again afterwards. Packed recordings are also in the Files app, under IS2 > Recordings.")
+        }
+        .onAppear { model.refreshRecordings() }
     }
 
     private var covers: some View {

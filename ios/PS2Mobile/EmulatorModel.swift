@@ -460,6 +460,7 @@ final class EmulatorModel: ObservableObject {
         playingSince = nil
         paused = playing
         inGame = false
+        refreshRecordings()
         CrashLogAppend("[library] paused, back to the games\n")
     }
 
@@ -490,6 +491,7 @@ final class EmulatorModel: ObservableObject {
         hasPicture = false
         status = ""
         inGame = false
+        refreshRecordings()
     }
 
     private var discURL: URL?   // kept accessible while a disc is in use
@@ -515,6 +517,7 @@ final class EmulatorModel: ObservableObject {
 
     func bootDisc(url: URL) {
         releaseDisc()
+        emulator.recordPath = newRecording(for: url)
         let scoped = url.startAccessingSecurityScopedResource()
         do {
             logLines.removeAll()
@@ -537,6 +540,78 @@ final class EmulatorModel: ObservableObject {
         paused = nil
         discURL?.stopAccessingSecurityScopedResource()
         discURL = nil
+    }
+
+    // MARK: Recordings, for finding out why a game stops
+
+    /// Packed recordings; in the Files app under On My iPhone › IS2 › Recordings.
+    private var packedFolder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Recordings")
+    }
+    private var recordingFolder: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Recordings")
+    }
+    private func files(in folder: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    @Published private(set) var recordingBytes: Int64 = 0      // recorded and not packed yet
+    @Published private(set) var packedRecordings: [URL] = []
+    @Published private(set) var packing = false
+
+    func refreshRecordings() {
+        recordingBytes = files(in: recordingFolder).reduce(0) { sum, file in
+            sum + Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        packedRecordings = files(in: packedFolder).filter { $0.pathExtension == "zip" }
+    }
+
+    /// Where to record the disc that is about to start, if that is switched on. A game's
+    /// new recording replaces its last one.
+    private func newRecording(for disc: URL) -> String? {
+        guard UserDefaults.standard.bool(forKey: "recordDiscs") else { return nil }
+        let letters = disc.deletingPathExtension().lastPathComponent.unicodeScalars
+            .filter { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
+        let name = letters.isEmpty ? "Game" : String(String.UnicodeScalarView(letters.prefix(24)))
+        try? FileManager.default.createDirectory(at: recordingFolder, withIntermediateDirectories: true)
+        for old in files(in: recordingFolder) where old.lastPathComponent.hasPrefix(name + ".") { try? FileManager.default.removeItem(at: old) }
+        return recordingFolder.appendingPathComponent(name).path(percentEncoded: false)
+    }
+
+    /// Makes ZIP files of the recordings, each small enough to send.
+    func packRecordings() {
+        guard !packing else { return }
+        packing = true
+        let parts = files(in: recordingFolder), to = packedFolder
+        let busy = inGame || paused != nil                        // a game may still be writing to them
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: to, withIntermediateDirectories: true)
+            for part in parts {
+                let folder = fm.temporaryDirectory.appendingPathComponent(part.lastPathComponent)      // iOS zips folders
+                let zip = to.appendingPathComponent(part.lastPathComponent + ".zip")
+                try? fm.removeItem(at: folder)
+                try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                try? fm.copyItem(at: part, to: folder.appendingPathComponent(part.lastPathComponent))
+                try? fm.removeItem(at: zip)
+                var trouble: NSError?
+                NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: &trouble) { made in
+                    try? fm.copyItem(at: made, to: zip)
+                }
+                try? fm.removeItem(at: folder)
+                if !busy && fm.fileExists(atPath: zip.path(percentEncoded: false)) { try? fm.removeItem(at: part) }
+            }
+            DispatchQueue.main.async {
+                self.packing = false
+                self.refreshRecordings()
+            }
+        }
+    }
+
+    func deleteRecordings() {
+        for file in files(in: recordingFolder) + files(in: packedFolder) { try? FileManager.default.removeItem(at: file) }
+        refreshRecordings()
     }
 
     /// This run's full session log (Documents/Logs), for the Share button.

@@ -209,6 +209,7 @@ using ps2::AudioRing;
                  [attrs fileSize] / 1073741824.0);
         CrashLogAppend(b);
     }
+    _sys->recordTo = self.recordPath.length ? self.recordPath.fileSystemRepresentation : "";
     if (!_sys->bootDisc(path.fileSystemRepresentation, &why)) {
         CrashLogAppend(("boot failed: " + why + "\n").c_str());
         if (error) {
@@ -486,6 +487,9 @@ using ps2::AudioRing;
             }
         }
     }
+    // Given up on a game that had stopped: the log gets to see where.
+    if (const std::string stuck = _sys->stuckReport(_newPictures, true); !stuck.empty()) CrashLogAppend(stuck.c_str());
+    CrashLogWriteSession();
 }
 
 - (void)deliverFrame {

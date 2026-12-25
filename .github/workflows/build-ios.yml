@@ -64,6 +64,7 @@ jobs:
       - name: Generate Xcode project
         run: |
           brew install xcodegen
+          echo "${GITHUB_SHA::7}" > ios/PS2Mobile/BuildId.txt      # shown at the top of the app's logs
           cd ios && xcodegen generate
 
       - name: Build (unsigned)

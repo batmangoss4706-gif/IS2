@@ -69,6 +69,9 @@ bool parseRecord(const uint8_t* r, DiscFile* out) {
     out->lba = le32(r + 2);
     out->size = le32(r + 10);
     out->isDirectory = (r[25] & 2) != 0;
+    const uint32_t year = 1900u + r[18];
+    const uint8_t date[8] = {0, r[23], r[22], r[21], r[20], r[19], static_cast<uint8_t>(year), static_cast<uint8_t>(year >> 8)};
+    std::copy(date, date + 8, out->date);
     if (nameLen == 1 && r[33] == 0) out->name = ".";
     else if (nameLen == 1 && r[33] == 1) out->name = "..";
     else out->name = cleanName(std::string(reinterpret_cast<const char*>(r + 33), nameLen));
@@ -88,7 +91,7 @@ void Disc::close() {
     for (std::FILE* f : parts_) if (f != file_) std::fclose(f);
     parts_.clear(); extents_.clear();
     if (recordTo_) std::fclose(recordTo_);
-    recordTo_ = nullptr; recorded_.clear();
+    recordTo_ = nullptr; recorded_.clear(); recordPart_ = 0;
     if (file_) std::fclose(file_);
     file_ = nullptr;
     sectors_ = 0;
@@ -98,18 +101,26 @@ void Disc::close() {
 
 static const char kPartialMagic[8] = {'I', 'S', '2', 'D', 'I', 'S', 'C', '1'};
 
+void Disc::startRecording(const std::string& path, uint64_t limitBytes, uint64_t partBytes) {
+    if (!extents_.empty() || !file_) return;           // (a recording of a recording: nothing new)
+    recordPath_ = path;
+    recordLeft_ = limitBytes; recordPartBytes_ = partBytes;
+    recorded_.assign(sectors_, false);
+}
+
 void Disc::record(uint32_t lba, uint32_t count) {
     constexpr uint32_t kAhead = 48;                // timing differs a little from run to run
-    constexpr uint64_t kPartBytes = 380ull << 20;
-    const uint32_t end = std::min(sectors_, lba + count + kAhead);
+    const uint32_t end = static_cast<uint32_t>(std::min<uint64_t>(sectors_, uint64_t(lba) + count + kAhead));
     std::vector<uint8_t> buf;
     for (uint32_t a = lba; a < end;) {
         if (recorded_[a]) { ++a; continue; }
         uint32_t b = a;
         while (b < end && !recorded_[b]) ++b;
         buf.resize(static_cast<size_t>(b - a) * kSectorSize);
-        if (!readAt(static_cast<uint64_t>(a) * kSectorSize, buf.data(), buf.size())) return;
-        if (!recordTo_ || recordBytes_ + buf.size() > kPartBytes) {
+        const uint64_t bytes = 8 + buf.size();
+        if (bytes > recordLeft_) { recorded_.clear(); return; }                      // that's enough
+        if (!readImage(a, b - a, buf.data())) return;
+        if (!recordTo_ || recordBytes_ + bytes > recordPartBytes_) {
             if (recordTo_) std::fclose(recordTo_);
             recordTo_ = std::fopen((recordPath_ + "." + std::to_string(++recordPart_)).c_str(), "wb");
             if (!recordTo_) { recorded_.clear(); return; }
@@ -120,7 +131,9 @@ void Disc::record(uint32_t lba, uint32_t count) {
         const uint32_t head[2] = {a, b - a};
         std::fwrite(head, 4, 2, recordTo_);
         std::fwrite(buf.data(), 1, buf.size(), recordTo_);
-        recordBytes_ += 8 + buf.size();
+        std::fflush(recordTo_);                    // whole at any time: the app may be closed right after a freeze
+        recordBytes_ += bytes;
+        recordLeft_ -= bytes;
         for (; a < b; ++a) recorded_[a] = true;
     }
 }
@@ -207,10 +220,8 @@ bool Disc::open(const std::string& path, std::string* error) {
     rawBuf_.resize(rawSectorSize_);
     sectors_ = static_cast<uint32_t>(size / rawSectorSize_);
     if (sectors_ < 17) return bad("file is too small to be a disc image");
-    if (const char* rec = std::getenv("PS2_DISC_RECORD"); rec && *rec && rawSectorSize_ == kSectorSize) {
-        recordPath_ = rec;
-        recorded_.assign(sectors_, false);
-    }
+    if (const char* rec = std::getenv("PS2_DISC_RECORD"); rec && *rec)
+        startRecording(rec, UINT64_MAX, 380ull << 20);
     return true;
 }
 
@@ -246,6 +257,16 @@ bool Disc::readFile(uint64_t off, uint8_t* out, size_t len) {
     return done == len;
 }
 
+bool Disc::readImage(uint32_t lba, uint32_t count, uint8_t* out) {
+    if (rawSectorSize_ == kSectorSize)
+        return readAt(static_cast<uint64_t>(lba) * kSectorSize, out, static_cast<size_t>(count) * kSectorSize);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!readAt(static_cast<uint64_t>(lba + i) * rawSectorSize_, rawBuf_.data(), rawSectorSize_)) return false;
+        std::memcpy(out + static_cast<size_t>(i) * kSectorSize, rawBuf_.data() + dataOffset_, kSectorSize);
+    }
+    return true;
+}
+
 bool Disc::readSectors(uint32_t lba, uint32_t count, uint8_t* out) {
     if (!file_ || count == 0 || lba >= sectors_ || count > sectors_ - lba) return false;
     bool ok = true;
@@ -279,15 +300,8 @@ bool Disc::readSectors(uint32_t lba, uint32_t count, uint8_t* out) {
         }
         return true;
     }
-    if (rawSectorSize_ == kSectorSize) {
-        if (!recorded_.empty()) record(lba, count);
-        ok = readAt(static_cast<uint64_t>(lba) * kSectorSize, out, static_cast<size_t>(count) * kSectorSize);
-    } else {
-        for (uint32_t i = 0; i < count && ok; ++i) {
-            ok = readAt(static_cast<uint64_t>(lba + i) * rawSectorSize_, rawBuf_.data(), rawSectorSize_);
-            if (ok) std::memcpy(out + static_cast<size_t>(i) * kSectorSize, rawBuf_.data() + dataOffset_, kSectorSize);
-        }
-    }
+    if (!recorded_.empty()) record(lba, count);
+    ok = readImage(lba, count, out);
     if (!ok) { ++readStats.failed; readStats.lastFailedLba = lba; }
     return ok;
 }
@@ -489,6 +503,31 @@ bool parseSystemCnf(const std::string& text, BootInfo* out) {
     }
     *out = info;
     return true;
+}
+
+std::string scoutDisc(Disc& disc, Iso9660& fs, uint64_t bytes, uint32_t startOfBig) {
+    std::vector<std::pair<std::string, DiscFile>> files, dirs{{"", fs.root()}};
+    for (size_t i = 0; i < dirs.size() && i < 2000; ++i)
+        for (const DiscFile& f : fs.list(dirs[i].second)) {
+            const std::string name = dirs[i].first + "/" + f.name;
+            if (f.isDirectory) { if (f.lba != dirs[i].second.lba && f.lba != fs.root().lba) dirs.emplace_back(name, f); }
+            else files.emplace_back(name, f);
+        }
+    std::string out = "[scout] " + std::to_string(files.size()) + " files\n";
+    for (size_t i = 0; i < files.size() && i < 600; ++i)
+        out += "[scout] " + std::to_string(files[i].second.lba) + " " + std::to_string(files[i].second.size) + " " + files[i].first + "\n";
+    std::stable_sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.second.size < b.second.size; });
+    uint64_t left = bytes / Disc::kSectorSize;
+    std::vector<uint8_t> buf(64 * Disc::kSectorSize);
+    for (const auto& f : files) {
+        uint32_t todo = static_cast<uint32_t>(std::min<uint64_t>((uint64_t(f.second.size) + Disc::kSectorSize - 1) / Disc::kSectorSize, startOfBig)), at = f.second.lba;
+        while (todo && left) {
+            const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(left, std::min<uint32_t>(todo, 64)));
+            if (!disc.readSectors(at, n, buf.data())) break;
+            at += n; todo -= n; left -= n;
+        }
+    }
+    return out;
 }
 
 } // namespace ps2

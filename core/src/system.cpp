@@ -79,8 +79,10 @@ bool System::bootDisc(const std::string& path, std::string* error) {
     auto disc = std::make_unique<Disc>();
     std::string why;
     if (!disc->open(path, &why)) return bad(why);
+    if (!recordTo.empty()) disc->startRecording(recordTo, 112ull << 20, 28ull << 20);
     auto iso = std::make_unique<Iso9660>(*disc);
     if (!iso->mount(&why)) return bad(why);
+    if (!recordTo.empty()) emit(scoutDisc(*disc, *iso, 40ull << 20, 256));
 
     DiscFile cnf;
     if (!iso->find("SYSTEM.CNF", &cnf)) return bad("no SYSTEM.CNF on this disc, so it isn't a PlayStation game disc");
