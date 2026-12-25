@@ -370,8 +370,7 @@ From a log with six boots:
 ## Checked against a real console (ps2autotests)
 
 `tools/autotest.cpp` runs the prebuilt programs of the public ps2autotests suite and prints what the
-program prints; the suite's `.expected` files hold a real PS2's output. 24 of 78 matched at first, 67 to 69 now
-(two read a VIF status while the VU thread is still working, so they come and go).
+program prints; the suite's `.expected` files hold a real PS2's output. 24 of 78 matched at first, 71 now.
 
 What was wrong, and could stop a game: ReferThreadStatus gave the id instead of the state; only the first of
 several handlers for one interrupt ran; MOV.S, ABS.S, NEG.S and friends changed the bits of numbers they only
@@ -379,9 +378,17 @@ carry; UNPACK V2/V3 left the missing fields alone; IOP threads, pools and interr
 than Sony's; the fast VU engine kept running an old program when the EE wrote the new one itself.
 
 Still different: the last bit of some FPU products and roots, FPU O/U flags, a branch in a branch's delay slot,
-the VIF's stop after an interrupt code, two attribute bits of IOP CreateThread, odd vpool sizes, when Q appears
-after a stalled upper instruction, the last bit of some EFU results.
+two attribute bits of IOP CreateThread, odd vpool sizes, the last bit of some EFU results.
 
 Added next to that: DMA stall control (D_STADR), and in the sound chip silent voices that keep running (drivers use
 them as clocks), volume sweeps, noise, pitch modulation, the mixer's switches and input volumes, reverb.
 The built-in libsd (games without their own LIBSD.IRX) doesn't fill in the reverb presets yet.
+
+Later: the VIF's codes are read on the EE's side first (`vifFeed`), so MARK, STAT and interrupts come in step
+with the program, and the VIF stands still after an interrupt until FBRST.STC. VU pairs wait for registers that
+aren't there yet (`vu_uses.h`); the divider, EFU and flags go on meanwhile, in both VU engines. The two engines
+were compared on 500,000 random programs (VU_VERIFY) without a difference.
+
+Homebrew that runs: wLaunchELF, Open PS2 Loader 1.1 and 1.2 (own disc, pad, sound and hard disk drivers), the demos in
+PSI-Rockin/ps2demos. They showed two faults: a flip to a picture drawn earlier was never shown (still
+screens stayed black), and reading GS_CSR in a loop cost a thread hand-over each time.

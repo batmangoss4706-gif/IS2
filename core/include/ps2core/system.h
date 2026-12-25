@@ -502,6 +502,7 @@ private:
     std::deque<std::vector<uint8_t>> vq_;            // chunks of queued work: [kind u8][count u32][data]
     std::vector<uint8_t> vqPending_;                 // being filled by the EE
     bool vqBusy_ = false, vqQuit_ = false;
+    std::atomic<int> chunksOut_{0};                 // chunks handed to the two threads and not finished
     std::atomic<uint32_t> vqIntc_{0}, vqCsr_{0};    // INTC / GS_CSR events raised on the VU1 / GS threads
     // The GS thread: GIF packets (PATH1/2 from the VU1 thread, PATH3 in queue order)
     // are parsed and queued for drawing there, so VU1 never waits on the GS.

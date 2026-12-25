@@ -59,6 +59,7 @@ void System::gqPublish() {
     if (gqPending_.empty()) return;
     {
         std::lock_guard<std::mutex> lk(gqMutex_);
+        ++chunksOut_;
         gq_.push_back(std::move(gqPending_));
     }
     gqPending_ = std::vector<uint8_t>();
@@ -93,6 +94,7 @@ void System::gsThreadLoop() {
             p += 5 + count * 16ull;
         }
         lk.lock();
+        chunksOut_.fetch_sub(1, std::memory_order_release);
         gqBusy_ = false;
         if (gq_.empty()) gqDone_.notify_all();
     }
@@ -121,6 +123,7 @@ void System::vqPublish() {
     if (vqPending_.empty()) return;
     {
         std::lock_guard<std::mutex> lk(vqMutex_);
+        ++chunksOut_;
         vq_.push_back(std::move(vqPending_));
     }
     vqPending_ = std::vector<uint8_t>();
@@ -130,6 +133,11 @@ void System::vqPublish() {
 
 void System::vuSync(int reason) {
     if (!vuThreadOn_ || onWorkerThread()) return;
+    // Nothing under way: programs that wait by reading GS_CSR come here a hundred thousand times a second.
+    if (vqPending_.empty() && !chunksOut_.load(std::memory_order_acquire)) {
+        if (vqIntc_.load(std::memory_order_relaxed) | vqCsr_.load(std::memory_order_relaxed)) applyVuEvents();
+        return;
+    }
     vqPublish();
     const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lk(vqMutex_);
@@ -144,7 +152,8 @@ void System::vuSync(int reason) {
 
 void System::vuShowFrame(const uint64_t* priv) {
     gs_.noteShown(priv);
-    const bool fresh = gs_.drewSinceRead && gs_.displayChanged(priv);
+    // (a flip to a picture drawn some time ago counts too: a still screen after a loading screen)
+    const bool fresh = !skipFrontStale_ && gs_.displayChanged(priv);
     // The picture queued at an earlier vblank should be drawn by now: hand it over. (Wait
     // for it only if there is another one to read out.)
     std::vector<uint32_t> pic;
@@ -180,7 +189,6 @@ void System::gsDisplayMarker(const uint64_t* priv) {
         gs_.skipDraw = false; skipFrontStale_ = false; // no flips (single-buffered screen): stop
     }
     gs_.primAttempts = 0;
-    if (skipFrontStale_) gs_.drewSinceRead = false;
     vuShowFrame(priv);
     { std::lock_guard<std::mutex> lk(dispMutex_); dispDone_.fetch_add(1); }
     dispCv_.notify_all();
@@ -237,6 +245,7 @@ void System::vuThreadLoop() {
         }
         gqPublish();                                     // hand this chunk's GIF packets on
         lk.lock();
+        chunksOut_.fetch_sub(1, std::memory_order_release);        // (after its GIF packets were counted)
         vqBusy_ = false;
         if (vq_.empty()) vqDone_.notify_all();
     }

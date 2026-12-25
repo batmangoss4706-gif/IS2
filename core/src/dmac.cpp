@@ -1067,7 +1067,7 @@ void System::showGsFrame() {
     // while the emulator went on); this one is queued behind the drawing for it.
     collectGsFrame(true);
     gs_.noteShown(gsPriv_);
-    if (!gs_.drewSinceRead || !gs_.displayChanged(gsPriv_)) return;
+    if (!gs_.displayChanged(gsPriv_)) return;
     gs_.drewSinceRead = false;
     gs_.queueDisplay(gsPriv_);
 }
