@@ -15,6 +15,41 @@
 #include "ps2core/system.h"
 #include "ps2core/disc.h"
 
+// --scout MB: after the run, list the disc's files and record (PS2_DISC_RECORD's format, "extra.N") the
+// small ones and the start of the big ones, so that the game can be played on a little further from
+// the recording alone when what stopped it is fixed.
+static void scoutDisc(const char* path, uint64_t megabytes) {
+#ifdef _WIN32
+    _putenv_s("PS2_DISC_RECORD", "extra");
+#else
+    setenv("PS2_DISC_RECORD", "extra", 1);
+#endif
+    ps2::Disc disc; std::string error;
+    ps2::Iso9660 fs(disc);
+    if (!disc.open(path, &error) || !fs.mount(&error)) { std::printf("[scout] %s\n", error.c_str()); return; }
+    std::vector<std::pair<std::string, ps2::DiscFile>> files, dirs{{"", fs.root()}};
+    for (size_t i = 0; i < dirs.size() && i < 2000; ++i)
+        for (const ps2::DiscFile& f : fs.list(dirs[i].second)) {
+            const std::string name = dirs[i].first + "/" + f.name;
+            if (f.isDirectory) { if (f.lba != dirs[i].second.lba && f.lba != fs.root().lba) dirs.emplace_back(name, f); }
+            else files.emplace_back(name, f);
+        }
+    std::printf("[scout] %zu files\n", files.size());
+    for (size_t i = 0; i < files.size() && i < 600; ++i)
+        std::printf("[scout] %u %u %s\n", files[i].second.lba, files[i].second.size, files[i].first.c_str());
+    std::stable_sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.second.size < b.second.size; });
+    uint64_t left = megabytes * 512;                       // in sectors
+    std::vector<uint8_t> buf(64 * 2048);
+    for (const auto& f : files) {
+        uint32_t todo = static_cast<uint32_t>(std::min<uint64_t>((uint64_t(f.second.size) + 2047) / 2048, 4096)), at = f.second.lba;
+        while (todo && left) {
+            const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(left, std::min<uint32_t>(todo, 64)));
+            if (!disc.readSectors(at, n, buf.data())) break;
+            at += n; todo -= n; left -= n;
+        }
+    }
+}
+
 // If the program is stuck, show where: the hottest instructions, the code around
 // them, and the registers. That's enough to disassemble the loop and see what it waits for.
 static void diagnoseLoop(ps2::System& sys) {
@@ -170,6 +205,7 @@ int main(int argc, char** argv) {
     }
     uint64_t frames = 1000000; uint32_t pad = 0; const char* ppm = nullptr; const char* ramDump = nullptr; const char* iopDump = nullptr; std::string dumpSectors; std::string recordGfx; uint64_t schedFrom = ~0ull, schedTo = 0; uint64_t watchCallFrom = 0; int spuLog = 24; const char* vramDump = nullptr; uint64_t shotEvery = 0; uint64_t gsTrace = 0;
     const char* wavPath = nullptr;
+    uint64_t scout = 0;
     bool timeOnly = false;
     uint64_t rpcFrom = ~0ull, rpcTo = 0, profFrom = ~0ull, profTo = 0;
     std::vector<std::pair<uint32_t, int>> watch;
@@ -212,6 +248,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--dump-iop")) iopDump = argv[i + 1];   // IOP RAM; .spu (sound RAM) and .regs next to it
         else if (!std::strcmp(argv[i], "--dump-ram-at")) ramDumpAt.push_back(std::strtoull(argv[i + 1], nullptr, 10));   // ram_<frame>.bin   // raw 32 MB EE RAM at the end
         else if (!std::strcmp(argv[i], "--wav")) wavPath = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--scout")) scout = std::strtoull(argv[i + 1], nullptr, 10);
         else if (!std::strcmp(argv[i], "--card")) cardName = argv[i + 1];   // memory card folder in ./memcards (default slot1)
         else if (!std::strcmp(argv[i], "--watch-write")) {         // ADDR[:BYTES]: log CPU writes there
             char* e = nullptr;
@@ -528,5 +565,6 @@ int main(int argc, char** argv) {
         std::ofstream o(ramDump, std::ios::binary);
         o.write(reinterpret_cast<const char*>(sys.bus().ram.data()), static_cast<std::streamsize>(sys.bus().ram.size()));
     }
+    if (scout) scoutDisc(argv[1], scout);
     return r == ps2::StopReason::Error ? 1 : 0;
 }
