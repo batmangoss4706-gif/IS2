@@ -366,3 +366,22 @@ From a log with six boots:
   with the small files and the first 512 KB of the big ones (`scoutDisc`), 112 MB at most in parts of 28,
   and packed as ZIP files. `ps2run` boots such a recording, so the stop can be looked into here.
 - The top of a log names the commit the app was built from.
+
+## Checked against a real console (ps2autotests)
+
+`tools/autotest.cpp` runs the prebuilt programs of the public ps2autotests suite and prints what the
+program prints; the suite's `.expected` files hold a real PS2's output. 24 of 78 matched at first, 67 to 69 now
+(two read a VIF status while the VU thread is still working, so they come and go).
+
+What was wrong, and could stop a game: ReferThreadStatus gave the id instead of the state; only the first of
+several handlers for one interrupt ran; MOV.S, ABS.S, NEG.S and friends changed the bits of numbers they only
+carry; UNPACK V2/V3 left the missing fields alone; IOP threads, pools and interrupt calls gave other results
+than Sony's; the fast VU engine kept running an old program when the EE wrote the new one itself.
+
+Still different: the last bit of some FPU products and roots, FPU O/U flags, a branch in a branch's delay slot,
+the VIF's stop after an interrupt code, two attribute bits of IOP CreateThread, odd vpool sizes, when Q appears
+after a stalled upper instruction, the last bit of some EFU results.
+
+Added next to that: DMA stall control (D_STADR), and in the sound chip silent voices that keep running (drivers use
+them as clocks), volume sweeps, noise, pitch modulation, the mixer's switches and input volumes, reverb.
+The built-in libsd (games without their own LIBSD.IRX) doesn't fill in the reverb presets yet.

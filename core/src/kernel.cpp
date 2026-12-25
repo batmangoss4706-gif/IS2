@@ -391,7 +391,7 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
     case 0x1000E030: dmaSqwc_ = static_cast<uint32_t>(v); return true;
     case 0x1000E040: dmaRbsr_ = static_cast<uint32_t>(v); return true;
     case 0x1000E050: dmaRbor_ = static_cast<uint32_t>(v); return true;
-    case 0x1000E060: dmaStadr_ = static_cast<uint32_t>(v); return true;
+    case 0x1000E060: dmaStadr_ = static_cast<uint32_t>(v) & 0x7FFFFFFF; dmaStallMoved(); return true;
     case 0x1000F590: dmaEnable_ = static_cast<uint32_t>(v); return true;   // D_ENABLEW
     case 0x10003000: if (v & 1) { vuSync(kVsGifReset); gs_.gifReset(); } return true;  // GIF_CTRL
     case 0x10003010:                                                        // GIF_MODE: bit 0 masks PATH3

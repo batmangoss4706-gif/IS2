@@ -11,4 +11,8 @@ interleaved to scratchpad: 1
 interleaved back: 1
 next tag after the first part: 1
 the second part came from the next tag: 1
+waits for its data: 1
+stall reported: 1
+went as far as the data: 1
+the rest followed: 1
 done

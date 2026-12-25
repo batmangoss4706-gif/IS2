@@ -331,7 +331,7 @@ private:
     void startVu1(uint32_t pc);
     uint32_t fifoBuf_[3][4] = {};          // VIF0/VIF1/GIF FIFO quadword being assembled
     struct DmaStats {
-        uint64_t starts[10] = {}, qwords[10] = {}, fromSprChains = 0, path3Held = 0, path3Late = 0, gsReads = 0, interleaved = 0;
+        uint64_t starts[10] = {}, qwords[10] = {}, fromSprChains = 0, path3Held = 0, path3Late = 0, gsReads = 0, interleaved = 0, stalls = 0;
         uint64_t vifCmds[2] = {}, unpacks[2] = {}, mpg[2] = {}, mscal[2] = {};
         bool mscalNoticed[2] = {false, false};
         bool badVif = false;
@@ -360,6 +360,9 @@ private:
     int mfifoChannel() const;
     uint32_t ringAddr(uint32_t a) const;
     void mfifoDrain(int ch);
+    bool dmaStalls(int ch, bool marked);
+    void dmaStallMoved();
+    bool dmaWaits_ = false;                        // a channel waits at D_STADR
     bool mfifoMoved_ = false;
     void showGsFrame();
     std::string gfxRecPath_; uint64_t gfxRecFrom_ = 0, gfxRecTo_ = 0;

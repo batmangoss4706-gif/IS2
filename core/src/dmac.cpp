@@ -116,6 +116,33 @@ void System::gifPath(const uint64_t* q, size_t count, int path) {
     }
 }
 
+// Stall control: the channel that carries the data on (D_CTRL.STD) must not pass the address up to
+// which the one that brings it (STS) has got (D_STADR). True: it has to wait there, still started.
+bool System::dmaStalls(int ch, bool marked) {
+    static constexpr int drain[4] = {-1, 1, 2, 6};
+    DmaChannel& c = dma_[ch];
+    if (!marked || !c.qwc || drain[(dmaCtrl_ >> 6) & 3] != ch) return false;
+    const uint32_t ready = dmaStadr_ > c.madr ? (dmaStadr_ - c.madr) / 16 : 0;
+    if (ready >= c.qwc) return false;
+    if (ready) {
+        if (const uint8_t* p = dmaPointer(c.madr, ready * 16)) dmaDeliver(ch, p, ready);
+        c.madr += ready * 16; c.qwc -= ready;
+    }
+    if (!dmaWaits_) { dmaWaits_ = true; dmacStat_ |= 1u << 13; }     // SIS
+    ++dmaStats_.stalls;
+    return true;
+}
+
+// The stall address has moved on.
+void System::dmaStallMoved() {
+    if (!dmaWaits_) return;
+    dmaWaits_ = false;
+    static constexpr int drain[4] = {-1, 1, 2, 6};
+    const int ch = drain[(dmaCtrl_ >> 6) & 3];
+    for (int k = 1; k <= 2; ++k)                                      // (also when the game has turned stall control off meanwhile)
+        if ((ch == k || ch < 0) && (dma_[k].chcr & 0x100) && dma_[k].qwc) dmaStart(k);
+}
+
 void System::dmaStart(int ch) {
     const auto tStart = std::chrono::steady_clock::now();
     struct Timer { double& acc; std::chrono::steady_clock::time_point t; ~Timer() { acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); } } timer{dbgDma_, tStart};
@@ -180,8 +207,10 @@ void System::dmaStart(int ch) {
             }
         }
         if (ring) c.madr = ringAddr(c.madr);
-        if (((dmaCtrl_ >> 4) & 3) == 2) dmaStadr_ = c.madr;      // stall address follows the source
+        const bool feeds = ((dmaCtrl_ >> 4) & 3) == 2;
+        if (feeds) dmaStadr_ = c.madr;                             // stall address follows the source
         dmaFinish(ch);
+        if (feeds) dmaStallMoved();
         if (ring) {
             const int drain = mfifoChannel();
             if (dma_[drain].chcr & 0x100) mfifoDrain(drain);
@@ -206,6 +235,7 @@ void System::dmaStart(int ch) {
         return;
     }
     if (mode == 0 || mode == 2) {                                  // normal
+        if (dmaStalls(ch, true)) return;
         if (const uint8_t* p = dmaPointer(c.madr, c.qwc * 16)) dmaDeliver(ch, p, c.qwc);
         c.madr += c.qwc * 16;
         c.qwc = 0;
@@ -220,6 +250,7 @@ void System::dmaStart(int ch) {
     // A chain started with QWC != 0 first sends the remaining data at MADR; if that data
     // belonged to a refe/end tag (still in CHCR), the chain ends there.
     if (c.qwc) {
+        if (dmaStalls(ch, ((c.chcr >> 28) & 7) == 4)) return;
         if (const uint8_t* p = dmaPointer(c.madr, c.qwc * 16)) dmaDeliver(ch, p, c.qwc);
         c.madr += c.qwc * 16;
         c.qwc = 0;
@@ -260,9 +291,16 @@ void System::dmaStart(int ch) {
             if (ch == 9 && tte) {                                                   // toSPR copies the tag too
                 dmaDeliver(ch, tp, 1);
             }
-            if (const uint8_t* p = dmaPointer(dataAt, qwc * 16)) dmaDeliver(ch, p, qwc);
+            if (id == 4) {                                                          // refs: may have to wait for its data
+                c.madr = dataAt; c.qwc = qwc;
+                if (dmaStalls(ch, true)) { c.tadr = next; return; }
+                dataAt = c.madr;
+            }
+            const uint32_t left = id == 4 ? c.qwc : qwc;
+            if (const uint8_t* p = dmaPointer(dataAt, left * 16)) dmaDeliver(ch, p, left);
+            c.qwc = 0;
         }
-        c.madr = dataAt + qwc * 16;
+        c.madr = addr && (id == 0 || id == 3 || id == 4) ? addr + qwc * 16 : dataAt + qwc * 16;
         if (!end || id == 0) c.tadr = next;
         if (end || (irq && tie)) break;
     }
@@ -380,6 +418,7 @@ void System::ipuSync() {
             if (uint8_t* p = dmaPointer(o.madr, 16)) std::memcpy(p, w, 16);
             dmaWatch("fromIPU", o.madr, 16, 0);
             o.madr += 16; --o.qwc;
+            if (((dmaCtrl_ >> 4) & 3) == 3) { dmaStadr_ = o.madr; dmaStallMoved(); }
             ++dmaStats_.qwords[3];
         }
         if (!o.qwc) dmaFinish(3);
@@ -946,7 +985,7 @@ void System::resetDma() {
     vuSync();
     for (DmaChannel& c : dma_) c = DmaChannel{};
     for (Vif& v : vif_) v = Vif{};
-    dmaCtrl_ = dmaPcr_ = dmaSqwc_ = dmaRbsr_ = dmaRbor_ = dmaStadr_ = 0;
+    dmaWaits_ = false; dmaCtrl_ = dmaPcr_ = dmaSqwc_ = dmaRbsr_ = dmaRbor_ = dmaStadr_ = 0;
     dmaEnable_ = 0x1201;
     std::memset(fifoBuf_, 0, sizeof fifoBuf_);
     dmaStats_ = DmaStats{};
@@ -1019,9 +1058,9 @@ std::string System::dmaSummary(bool exact) {
         std::snprintf(buf, sizeof buf, " fromSPR-chains=%llu", (unsigned long long)dmaStats_.fromSprChains);
         out += buf;
     }
-    if (dmaStats_.path3Held | dmaStats_.gsReads | dmaStats_.interleaved) {
-        std::snprintf(buf, sizeof buf, " path3-held=%llu late=%llu gs-reads=%llu interleaved=%llu", (unsigned long long)dmaStats_.path3Held,
-                      (unsigned long long)dmaStats_.path3Late, (unsigned long long)dmaStats_.gsReads, (unsigned long long)dmaStats_.interleaved);
+    if (dmaStats_.path3Held | dmaStats_.gsReads | dmaStats_.interleaved | dmaStats_.stalls) {
+        std::snprintf(buf, sizeof buf, " path3-held=%llu late=%llu gs-reads=%llu interleaved=%llu stalls=%llu", (unsigned long long)dmaStats_.path3Held,
+                      (unsigned long long)dmaStats_.path3Late, (unsigned long long)dmaStats_.gsReads, (unsigned long long)dmaStats_.interleaved, (unsigned long long)dmaStats_.stalls);
         out += buf;
     }
     for (int i = 0; i < 10; ++i) {

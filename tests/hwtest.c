@@ -97,6 +97,25 @@ int main(void) {
     SHOW("next tag after the first part", REG32(0x1000B430) == (unsigned)(unsigned long)&tags[2]);
     REG32(0x1000B400) = 0x105; while (REG32(0x1000B400) & 0x100) {}
     SHOW("the second part came from the next tag", REG32(0x1000B410) == (unsigned)(unsigned long)tex + 16);
+
+    // Stall control: a transfer to VIF1 waits for what fromSPR still has to bring.
+    static unsigned late[32] __attribute__((aligned(16)));
+    for (int i = 0; i < 32; ++i) { late[i] = 0; spr[i] = 0; }
+    spr[16] = 0x07001234; spr[20] = 0x07005678;                     // MARKs, for the fifth and sixth quadword
+    REG32(0x1000E000) = 1 | 2 << 4 | 1 << 6;                        // STS = fromSPR, STD = VIF1
+    REG32(0x1000E060) = (unsigned)(unsigned long)late;              // nothing there yet
+    REG32(0x1000E010) = 1 << 13;
+    dma(0x10009000, late, 8, 0x101);
+    SHOW("waits for its data", (REG32(0x10009000) >> 8) & 1);
+    SHOW("stall reported", (REG32(0x1000E010) >> 13) & 1);
+    REG32(0x1000D080) = 0x100; dma(0x1000D000, late, 5, 0x100);
+    SHOW("went as far as the data", ((REG32(0x10009000) >> 8) & 1) && REG32(0x10009020) == 3);
+    REG32(0x1000D080) = 0x150; dma(0x1000D000, &late[20], 3, 0x100);
+    while (REG32(0x10009000) & 0x100) {}
+    unsigned mark = 0;
+    for (int i = 0; i < 100000 && mark != 0x5678; ++i) mark = REG32(0x10003C30);
+    SHOW("the rest followed", mark == 0x5678);
+    REG32(0x1000E000) = 1;
     ps2_print("done\n");
     return 0;
 }
