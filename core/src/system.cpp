@@ -39,6 +39,14 @@ System::System() : cpu_(bus_) {
     if (!(env && env[0] == '0') && std::thread::hardware_concurrency() >= 2) setVuThread(true);
 }
 
+// What the program itself prints, from either processor. The log gets the first of it.
+void System::consoleText(const std::string& text) {
+    if (onConsole) onConsole(text);
+    if (consoleLogged_ >= 20000 || text.empty()) return;
+    consoleLogged_ += text.size();
+    emit("[tty] " + text + (text.back() == '\n' ? "" : "\n"));
+}
+
 void System::emit(const std::string& s) {
     std::lock_guard<std::mutex> lk(logMutex_);           // the VU1 thread logs too
     if (onLog) onLog(s);

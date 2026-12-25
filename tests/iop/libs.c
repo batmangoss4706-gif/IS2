@@ -79,11 +79,11 @@ int _start(int argc, char** argv) {
     CHECK(got == 12 && order[0] == 5 && order[1] == 7);
     m1.prio = 9; m2.prio = 3; m3.prio = 5; SendMbx(box2, &m1); SendMbx(box2, &m2); SendMbx(box2, &m3);
     CHECK(PollMbx(&m, box2) == 0 && m == &m2); CHECK(PollMbx(&m, box2) == 0 && m == &m3); CHECK(PollMbx(&m, box2) == 0 && m == &m1);
-    fpl = CreateFpl(&fp); a = AllocateFpl(fpl); b = pAllocateFpl(fpl); CHECK(a && b && a != b && !pAllocateFpl(fpl));
+    fpl = CreateFpl(&fp); a = AllocateFpl(fpl); b = pAllocateFpl(fpl); CHECK(a && b && a != b && pAllocateFpl(fpl) == -400);
     th.entry = poolWaiter; t = CreateThread(&th); StartThread(t, 0); DelayThread(1000); CHECK(!waited);
     CHECK(FreeFpl(fpl, a) == 0); DelayThread(1000); CHECK(waited == a); CHECK(FreeFpl(fpl, a + 4) != 0);
     v = CreateVpl(&vp); a = pAllocateVpl(v, 1000); b = pAllocateVpl(v, 2000); c = pAllocateVpl(v, 2000);
-    CHECK(a && b && !c); CHECK(FreeVpl(v, a) == 0); CHECK(FreeVpl(v, b) == 0); CHECK(pAllocateVpl(v, 3500)); CHECK(DeleteVpl(v) == 0);
+    CHECK(a > 0 && b > 0 && c == -400); CHECK(FreeVpl(v, a) == 0); CHECK(FreeVpl(v, b) == 0); CHECK(pAllocateVpl(v, 3500)); CHECK(DeleteVpl(v) == 0);
     a = CreateHeap(0x800, 1); b = AllocHeapMemory(a, 1000); c = AllocHeapMemory(a, 4000); CHECK(a && b && c);
     CHECK(FreeHeapMemory(a, b) == 0 && FreeHeapMemory(a, c) == 0 && HeapTotalFreeSize(a) > 0); DeleteHeap(a);
     CHECK(SetAlarm(clock, onAlarm, (void*)10) == 0); DelayThread(10000); CHECK(alarms == 30);

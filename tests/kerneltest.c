@@ -13,7 +13,7 @@ static int kcall(int n, unsigned a0, unsigned a1, unsigned a2, unsigned a3) {
 static volatile int vblanks, vblankEnds, lastCause, lastArg;
 static int onVBlank(int cause, unsigned arg) { ++vblanks; lastCause = cause; lastArg = (int)arg; return -1; }
 static volatile unsigned handlerGp, handlerSp;
-static int onVBlankGp(int cause) { unsigned g, s; (void)cause; __asm__("move %0, $28\n move %1, $29" : "=r"(g), "=r"(s)); handlerGp = g; handlerSp = s; return -1; }
+static int onVBlankGp(int cause) { unsigned g, s; (void)cause; __asm__("move %0, $28\n move %1, $29" : "=r"(g), "=r"(s)); handlerGp = g; handlerSp = s; return 0; }
 static int onVBlankEnd(int cause) { (void)cause; ++vblankEnds; return -1; }
 static int addThree(int a, int b, int c) { return a * 100 + b * 10 + c; }   // installed as a syscall
 

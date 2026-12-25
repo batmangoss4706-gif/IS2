@@ -73,6 +73,7 @@ public:
     bool takeSignal() { bool s = signal_; signal_ = false; return s; }
     bool takeFinish() { bool f = finish_; finish_ = false; return f; }
     uint64_t signalId() const { return sigLblId_; }
+    void setSignalId(uint64_t v) { sigLblId_ = v; }
 
     // Read out the visible picture from local memory using the privileged display
     // registers (PMODE, DISPFB1/2, DISPLAY1/2). Returns false if nothing is enabled.

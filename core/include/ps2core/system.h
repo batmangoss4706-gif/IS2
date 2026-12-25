@@ -65,6 +65,9 @@ public:
     bool bootDisc(const std::string& imagePath, std::string* error);
     // Not empty: the next disc that is booted is recorded there (Disc::startRecording), at most 112 MB in parts of 28.
     std::string recordTo;
+    std::function<void(const std::string&)> onConsole;      // what the program prints
+    void consoleText(const std::string& text);
+    uint64_t consoleLogged_ = 0;
     const BootInfo& bootInfo() const { return bootInfo_; }
     Iso9660* filesystem() { return iso_.get(); }
     Disc* disc() { return disc_.get(); }
@@ -319,6 +322,8 @@ private:
     std::vector<uint64_t> p3Held_;
     size_t p3At_ = 0;
     uint32_t p3Left_ = 0; bool p3Eop_ = true;                 // the GIF packet being sent: data left, last tag had EOP
+    std::atomic<bool> p3MaskShown_{false};
+    std::atomic<uint32_t> vifWaits_[2] = {};        // what a VIF code still waits for: bit 8 = its data, and its NUM
     bool p3Masked_ = false, p3ModeMasked_ = false, p3Opened_ = false;
     int p3Age_ = 0;
     void vif1ToMemory();
@@ -540,7 +545,7 @@ private:
         uint32_t entry = 0, stack = 0, stackSize = 0, gp = 0, initPriority = 0, priority = 0;
         uint32_t waitType = kWaitNone, waitId = 0;
         int32_t wakeupCount = 0;
-        bool suspended = false;
+        bool suspended = false, saysSuspended = false;
         uint64_t seq = 0;              // ready-queue / wait-queue order
         CpuState ctx{};
     };
@@ -567,6 +572,7 @@ private:
     std::vector<Handler> intcHandlers_[16];
     std::vector<Handler> dmacHandlers_[16];
     uint32_t nextHandlerId_ = 1;
+    bool rotateCurrent_ = false;                    // the running thread goes to the back of its queue at the next chance
     uint32_t intcMask_ = 0, intcStat_ = 0, dmacMask_ = 0;
     uint32_t heapEnd_ = 0;
     uint64_t gsImr_ = 0x7F00, gsCsr_ = 0;

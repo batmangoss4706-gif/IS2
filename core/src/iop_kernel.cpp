@@ -137,12 +137,28 @@ void IopKernel::freeMem(uint32_t addr) {
 // ---------------------------------------------------------------- threads
 
 void IopKernel::makeReady(Thread& t, uint32_t retVal) {
-    t.state = TS::Ready;
+    t.state = t.suspended ? TS::Suspended : TS::Ready;
     t.wait = Wait::None;
     t.ctx.gpr[2] = retVal;
     t.readySeq = ++readySeq_;
     Thread* c = cur();
     if (!c || c->state != TS::Ready || t.prio < c->prio) needResched_ = true;
+}
+
+// Queues for something: in order of arrival, or (attribute 1) the most important thread first.
+void IopKernel::enqueue(std::deque<int>& waiters, int thread, uint32_t attr) {
+    auto at = waiters.end();
+    if (attr & 1) at = std::find_if(waiters.begin(), waiters.end(), [&](int w) { return threads_[w].prio > threads_[thread].prio; });
+    waiters.insert(at, thread);
+}
+
+// Takes a thread out of whatever queue it waits in.
+void IopKernel::dequeue(int thread) {
+    auto drop = [&](std::deque<int>& w) { w.erase(std::remove(w.begin(), w.end(), thread), w.end()); };
+    for (auto& [id, s] : semas_) drop(s.waiters);
+    for (auto& [id, e] : events_) drop(e.waiters);
+    for (auto& [id, m] : boxes_) drop(m.waiters);
+    for (auto& [id, p] : pools_) p.waiters.erase(std::remove_if(p.waiters.begin(), p.waiters.end(), [&](const auto& w) { return w.first == thread; }), p.waiters.end());
 }
 
 void IopKernel::block(Wait w, int id) {
@@ -164,6 +180,7 @@ void IopKernel::startThread(Thread& t, uint32_t arg) {
     t.ctx.nextPc = t.entry + 4;
     t.prio = t.initPrio;
     t.wakeups = 0;
+    t.suspended = false;
     makeReady(t, 0);
     t.ctx.gpr[2] = 0;
 }
@@ -222,7 +239,7 @@ void IopKernel::run(uint64_t cycles) {
         while (!deferredCalls_.empty() && !inInterrupt_ && intrEnabled_) {
             auto f = deferredCalls_.front(); deferredCalls_.pop_front(); f();
         }
-        if (!inInterrupt_ && intrEnabled_ && (!alarms_.empty() || !vblankHandlers_.empty())) timedCalls();
+        if (!inInterrupt_ && intrEnabled_ && (!alarms_.empty() || wantsVblank())) timedCalls();
         dispatchInterrupts();
         if (needResched_) schedule();
         const bool polling = current_ == pollThread_ && cycles_ < pollSkipTo_;
@@ -236,7 +253,7 @@ void IopKernel::run(uint64_t cycles) {
             for (uint64_t d : dmaDoneAt_) if (d) next = std::min(next, d);
             if (cdReason_) next = std::min(next, cdBusyUntil_);
             next = std::min(next, spuCycles_ + 768);
-            if (intrEnabled_ && (!alarms_.empty() || !vblankHandlers_.empty())) next = std::min(next, nextTimedCall());
+            if (intrEnabled_ && (!alarms_.empty() || wantsVblank())) next = std::min(next, nextTimedCall());
             cycles_ = std::max(cycles_ + 1, std::min(next, end));
             continue;
         }

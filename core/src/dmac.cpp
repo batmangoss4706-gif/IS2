@@ -67,7 +67,7 @@ bool System::dmaWrite(int ch, uint32_t reg, uint32_t v) {
         c.chcr = v;
         if (start) dmaStart(ch);
         return true; }
-    case 0x10: c.madr = v; return true;
+    case 0x10: c.madr = ch >= 8 ? v & 0x7FFFFFFFu : v; return true;    // (the scratchpad channels only go to RAM)
     case 0x20: c.qwc = v & 0xFFFF; return true;
     case 0x30: c.tadr = v; return true;
     case 0x40: c.asr[0] = v; return true;
@@ -158,6 +158,7 @@ void System::dmaStart(int ch) {
                 if (uint8_t* dst = dmaPointer(c.madr, 16)) std::memcpy(dst, bus_.scratch.data() + (c.sadr & 0x3FF0), 16);
                 c.madr += 16; c.sadr = (c.sadr + 16) & 0x3FF0;
             }
+            if (skip && inBlock == block) c.madr += skip * 16;    // the last one's gap counts too
         };
         copyOut(c.qwc);
         c.qwc = 0;
@@ -199,7 +200,7 @@ void System::dmaStart(int ch) {
             const uint32_t n = std::min(c.qwc, block);
             if (const uint8_t* p = dmaPointer(c.madr, n * 16)) dmaDeliver(ch, p, n);
             c.madr += n * 16; c.qwc -= n;
-            if (c.qwc) c.madr += skip * 16;
+            if (n == block) c.madr += skip * 16;
         }
         dmaFinish(ch);
         return;
@@ -488,9 +489,9 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
                 const uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3;
                 const uint32_t cnt = num ? num : 256;
                 const uint32_t bitsPer = (vl == 3) ? 16 : (32u >> vl) * (vn + 1);
-                const uint32_t cl = v.cycle & 0xFF, wl = (v.cycle >> 8) & 0xFF;
+                const uint32_t cl = v.cycle & 0xFF, wl = (v.cycle >> 8) & 0xFF ? (v.cycle >> 8) & 0xFF : 256;   // (0 means 256)
                 uint32_t reads = cnt;
-                if (wl > cl && wl) reads = (cnt / wl) * cl + std::min(cnt % wl, cl);
+                if (wl > cl) reads = (cnt / wl) * cl + std::min(cnt % wl, cl);
                 v.need = (reads * bitsPer + 31) / 32;
                 v.buf.clear();
                 if (v.need == 0) vifUnpack(n, nullptr, 0);
@@ -506,6 +507,7 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
             case 0x06:                                             // MSKPATH3
                 if (n == 1) {
                     const bool mask = (imm >> 15) & 1;
+                    p3MaskShown_.store(mask, std::memory_order_relaxed);
                     if (mask) { p3Opened_ = false; p3Masked_ = true; }
                     else if (p3Masked_) { p3Masked_ = false; if (!p3ModeMasked_ && !p3Held_.empty()) { path3Release(false); p3Opened_ = true; } }
                 }
@@ -558,7 +560,7 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
         const size_t take = std::min<size_t>(v.need, count - i);
         if (cmd >= 0x60 && take == v.need && v.buf.empty() && !(n == 1 && gs_.tracing)) {   // all here: unpack in place
             v.need = 0;
-            vifUnpack(n, w + i, take);
+            vifUnpack(n, w + i, std::min(take + 1, count - i));    // (a 3-part vector reads one element further)
             i += take;
             continue;
         }
@@ -591,29 +593,33 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
         }
         v.buf.clear();
     }
+    vifWaits_[n].store(v.need ? 0x100u | ((v.code >> 16) & 0xFF) : 0, std::memory_order_relaxed);
 }
 
 namespace {
 // The usual UNPACK (no mask, no row addition, data for every write): N elements of type T
-// into each qword; N = 1 fills all four fields, 2 and 3 leave the rest alone.
-template <typename T, int N> void unpackPlain(uint8_t* mem, uint32_t memQw, uint32_t addr, uint32_t cnt, uint32_t cl, uint32_t wl, const uint8_t* src) {
+// into each qword. N = 1 fills all four fields, 2 fills them twice, and with 3 the last field
+// gets whatever comes next in the packet, as on the console.
+template <typename T, int N> void unpackPlain(uint8_t* mem, uint32_t memQw, uint32_t addr, uint32_t cnt, uint32_t cl, uint32_t wl, const uint8_t* src, const uint8_t* end) {
     uint32_t qw = addr, pos = 0;
     for (uint32_t i = 0; i < cnt; ++i) {
         T e[N]; std::memcpy(e, src, sizeof e); src += sizeof e;
         uint32_t o[4];
         for (int k = 0; k < N; ++k) o[k] = static_cast<uint32_t>(static_cast<int32_t>(e[k]));   // sign-extends signed types
         if (N == 1) o[1] = o[2] = o[3] = o[0];
-        std::memcpy(mem + (qw & (memQw - 1)) * 16, o, N == 1 ? 16 : N * 4);
+        if (N == 2) { o[2] = o[0]; o[3] = o[1]; }
+        if (N == 3) { T next = 0; if (src + sizeof next <= end) std::memcpy(&next, src, sizeof next); o[3] = static_cast<uint32_t>(static_cast<int32_t>(next)); }
+        std::memcpy(mem + (qw & (memQw - 1)) * 16, o, 16);
         ++qw;
         if (++pos == wl) { pos = 0; qw += cl - wl; }           // skipping writes
     }
 }
-template <typename T> void unpackPlainN(uint32_t vn, uint8_t* mem, uint32_t memQw, uint32_t addr, uint32_t cnt, uint32_t cl, uint32_t wl, const uint8_t* src) {
+template <typename T> void unpackPlainN(uint32_t vn, uint8_t* mem, uint32_t memQw, uint32_t addr, uint32_t cnt, uint32_t cl, uint32_t wl, const uint8_t* src, const uint8_t* end) {
     switch (vn) {
-    case 0: unpackPlain<T, 1>(mem, memQw, addr, cnt, cl, wl, src); break;
-    case 1: unpackPlain<T, 2>(mem, memQw, addr, cnt, cl, wl, src); break;
-    case 2: unpackPlain<T, 3>(mem, memQw, addr, cnt, cl, wl, src); break;
-    default: unpackPlain<T, 4>(mem, memQw, addr, cnt, cl, wl, src); break;
+    case 0: unpackPlain<T, 1>(mem, memQw, addr, cnt, cl, wl, src, end); break;
+    case 1: unpackPlain<T, 2>(mem, memQw, addr, cnt, cl, wl, src, end); break;
+    case 2: unpackPlain<T, 3>(mem, memQw, addr, cnt, cl, wl, src, end); break;
+    default: unpackPlain<T, 4>(mem, memQw, addr, cnt, cl, wl, src, end); break;
     }
 }
 }
@@ -629,15 +635,15 @@ void System::vifUnpack(int n, const uint32_t* src, size_t srcWords) {
     if (n == 1 && (code & 0x8000)) addr += v.tops;
     const uint32_t memQw = n ? 1024 : 256;
     uint8_t* mem = vuMem(n, false);
-    const uint32_t cl = (v.cycle & 0xFF), wl = ((v.cycle >> 8) & 0xFF);
+    const uint32_t cl = (v.cycle & 0xFF), wl = ((v.cycle >> 8) & 0xFF) ? ((v.cycle >> 8) & 0xFF) : 256;
     const uint32_t elemBits = 32u >> vl;
     if (!masked && v.mode == 0 && vl != 3 && !(wl > cl)) {
-        const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
-        const uint32_t c = wl ? cl : 1, l = wl ? wl : 1;       // no cycle set: one after the other
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(src); const uint8_t* end = b + srcWords * 4;
+        const uint32_t c = cl, l = wl;
         if (static_cast<size_t>(cnt) * (vn + 1) * elemBits <= srcWords * 32) {
-            if (vl == 0) unpackPlainN<uint32_t>(vn, mem, memQw, addr, cnt, c, l, b);
-            else if (vl == 1) { if (usn) unpackPlainN<uint16_t>(vn, mem, memQw, addr, cnt, c, l, b); else unpackPlainN<int16_t>(vn, mem, memQw, addr, cnt, c, l, b); }
-            else { if (usn) unpackPlainN<uint8_t>(vn, mem, memQw, addr, cnt, c, l, b); else unpackPlainN<int8_t>(vn, mem, memQw, addr, cnt, c, l, b); }
+            if (vl == 0) unpackPlainN<uint32_t>(vn, mem, memQw, addr, cnt, c, l, b, end);
+            else if (vl == 1) { if (usn) unpackPlainN<uint16_t>(vn, mem, memQw, addr, cnt, c, l, b, end); else unpackPlainN<int16_t>(vn, mem, memQw, addr, cnt, c, l, b, end); }
+            else { if (usn) unpackPlainN<uint8_t>(vn, mem, memQw, addr, cnt, c, l, b, end); else unpackPlainN<int8_t>(vn, mem, memQw, addr, cnt, c, l, b, end); }
             ++dmaStats_.unpacks[n];
             return;
         }
@@ -653,9 +659,9 @@ void System::vifUnpack(int n, const uint32_t* src, size_t srcWords) {
         return val;
     };
     for (uint32_t i = 0; i < cnt; ++i) {
-        const uint32_t pos = wl ? i % wl : 0;
+        const uint32_t pos = i % wl;
         uint32_t qw;
-        if (cl >= wl && wl) qw = addr + (i / wl) * cl + pos;
+        if (cl >= wl) qw = addr + (i / wl) * cl + pos;
         else qw = addr + i;
         qw %= memQw;
         uint32_t* dst = reinterpret_cast<uint32_t*>(mem + qw * 16);
@@ -670,8 +676,8 @@ void System::vifUnpack(int n, const uint32_t* src, size_t srcWords) {
                 data[0] = data[1] = data[2] = data[3] = readBits(elemBits);
             } else {
                 for (uint32_t k = 0; k <= vn; ++k) data[k] = readBits(elemBits);
-                if (vn == 1) { data[2] = dst[2]; data[3] = dst[3]; }
-                if (vn == 2) data[3] = dst[3];
+                if (vn == 1) { data[2] = data[0]; data[3] = data[1]; }
+                if (vn == 2) { const size_t at = bitPos; data[3] = readBits(elemBits); bitPos = at; }      // the next element
             }
         }
         const uint32_t row = std::min<uint32_t>(pos, 3);
@@ -683,8 +689,7 @@ void System::vifUnpack(int n, const uint32_t* src, size_t srcWords) {
                 uint32_t val = data[k];
                 if (v.mode == 1) val += v.row[k];
                 else if (v.mode == 2) { v.row[k] += val; val = v.row[k]; }
-                if (vn == 1 && k >= 2 && vl != 3 && v.mode == 0) break;   // V2 leaves z/w alone
-                if (vn == 2 && k == 3 && vl != 3 && v.mode == 0) break;
+                else if (v.mode == 3) v.row[k] = val;
                 dst[k] = val;
                 break; }
             case 1: dst[k] = v.row[k]; break;
@@ -800,7 +805,7 @@ void System::startVu1(uint32_t pc) {
 bool System::vifRead(int n, uint32_t reg, uint64_t& v) {
     if (n == 1 && vuThreadOn_ && !vqPending_.empty()) vqPublish();   // so that a loop waiting for a MARK gets there
     switch (reg) {
-    case 0x00: v = vifStat_[n].load(std::memory_order_relaxed); return true;
+    case 0x00: v = vifStat_[n].load(std::memory_order_relaxed) | (vifWaits_[n].load(std::memory_order_relaxed) >> 8); return true;
     case 0x30: v = vifMark_[n].load(std::memory_order_relaxed); return true;
     case 0x80:                                             // CODE: after an interrupt, the code that asked for it
         if (vifStat_[n].load(std::memory_order_relaxed) & (1u << 11)) { v = vifIntCode_[n].load(std::memory_order_relaxed); return true; }
@@ -812,7 +817,7 @@ bool System::vifRead(int n, uint32_t reg, uint64_t& v) {
     switch (reg) {
     case 0x40: v = f.cycle; break;
     case 0x50: v = f.mode; break;
-    case 0x60: v = 0; break;
+    case 0x60: v = vifWaits_[n].load(std::memory_order_relaxed) & 0x1FF; if (v == 0x100 && n == 0) v = 0; else if (v != 0x100) v &= 0xFF; break;
     case 0x70: v = f.mask; break;
     case 0x80: v = f.code; break;
     case 0x90: v = f.itops; break;
@@ -834,7 +839,7 @@ void System::vifWrite(int n, uint32_t reg, uint32_t v) {
         if (v & 1) {                                       // reset: drops the command it was in
             if (n == 1) vuSync();
             vif_[n].need = 0; vif_[n].buf.clear();
-            vifStat_[n] = 0; vifMark_[n] = 0;
+            vifStat_[n] = 0; vifMark_[n] = 0; vifWaits_[n] = 0;
         }
         if (v & 8) vifStat_[n].fetch_and(~0x3F00u);        // STC: go on after an interrupt
     } else if (reg == 0x30) {                              // MARK: also clears its bit in STAT
@@ -945,7 +950,7 @@ void System::resetDma() {
     std::memset(fifoBuf_, 0, sizeof fifoBuf_);
     dmaStats_ = DmaStats{};
     for (int i = 0; i < 2; ++i) { vifMark_[i] = 0; vifStat_[i] = 0; vifIntCode_[i] = 0; }
-    p3Held_.clear(); p3At_ = 0; p3Left_ = 0; p3Eop_ = true; p3Masked_ = p3ModeMasked_ = p3Opened_ = false; p3Age_ = 0; gifMode_ = 0;
+    p3Held_.clear(); p3At_ = 0; p3Left_ = 0; p3Eop_ = true; p3Masked_ = p3ModeMasked_ = p3Opened_ = false; p3MaskShown_ = false; p3Age_ = 0; gifMode_ = 0;
     gsFramesShown_ = 0;
     gs_.reset();
     if (vu1_) vu1_->reset();

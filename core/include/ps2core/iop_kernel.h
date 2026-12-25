@@ -36,6 +36,8 @@ public:
     std::function<bool(const std::string& name)> hostProvides;
     uint32_t discType = 0x14;          // PS2 DVD (0x12: CD)
     std::function<void(const std::string&)> log;
+    std::function<void(const std::string&)> console;       // what modules print, as it is (else it goes to the log)
+    void print(const std::string& s) { if (console) console(s); else if (log) log("[iop] " + s); }
     std::function<uint8_t*(uint32_t eeAddr, uint32_t bytes)> eeMemory;     // EE RAM pointer
     std::function<bool(uint32_t lsn, uint32_t count, uint8_t* out)> readSectors;
     std::function<bool(uint32_t lsn, uint32_t bytes, uint8_t* out)> readSectorAs;       // one sector in another layout (CDs)
@@ -117,6 +119,7 @@ private:
         uint32_t attr = 0, option = 0, entry = 0, stack = 0, stackSize = 0, gp = 0;
         int prio = 0, initPrio = 0;
         TS state = TS::Dormant;
+        bool suspended = false;                         // also while it waits: it then isn't ready when the wait ends
         Wait wait = Wait::None;
         int waitId = 0;
         uint32_t wakeups = 0;
@@ -133,6 +136,9 @@ private:
     bool needResched_ = false;
     Thread* cur() { auto it = threads_.find(current_); return it == threads_.end() ? nullptr : &it->second; }
     void makeReady(Thread& t, uint32_t ret);
+    bool wantsVblank() const { return !vblankHandlers_.empty() || handlers_.count(0) || handlers_.count(11); }
+    void enqueue(std::deque<int>& waiters, int thread, uint32_t attr);
+    void dequeue(int thread);
     void block(Wait w, int id);
     void schedule();
     void startThread(Thread& t, uint32_t arg);

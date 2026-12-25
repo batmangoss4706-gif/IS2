@@ -16,13 +16,14 @@ constexpr double kCyclesPerUsec = 36.864;
 constexpr int32_t KE_OK = 0, KE_ERROR = -1, KE_ILLEGAL_CONTEXT = -100, KE_CPUDI = -102, KE_NO_MEMORY = -400,
                   KE_UNKNOWN_THID = -407, KE_UNKNOWN_SEMID = -408, KE_UNKNOWN_EVFID = -409, KE_DORMANT = -413,
                   KE_NOT_DORMANT = -414, KE_SEMA_ZERO = -419, KE_SEMA_OVF = -420, KE_EVF_COND = -421,
-                  KE_EVF_MULTI = -422, KE_EVF_ILPAT = -423;
+                  KE_EVF_MULTI = -422, KE_EVF_ILPAT = -423, KE_ILLEGAL_ATTR = -401, KE_ILLEGAL_ENTRY = -402,
+                  KE_ILLEGAL_PRIORITY = -403, KE_ILLEGAL_STACK = -404, KE_ILLEGAL_THID = -406, KE_SUSPEND = -415, KE_NOT_WAIT = -416, KE_NOT_SUSPEND = -417;
 }
 
 // ---------------------------------------------------------------- printf
 
 std::string IopKernel::format(uint32_t fmtAddr, const std::function<uint32_t()>& nextArg) {
-    const std::string f = readString(fmtAddr, 1024);
+    const std::string f = readString(fmtAddr, 0x10000);
     std::string out;
     for (size_t i = 0; i < f.size(); ++i) {
         if (f[i] != '%') { out += f[i]; continue; }
@@ -38,10 +39,13 @@ std::string IopKernel::format(uint32_t fmtAddr, const std::function<uint32_t()>&
         switch (c) {
         case 'd': case 'i': std::snprintf(buf, sizeof buf, (spec + "d").c_str(), static_cast<int32_t>(nextArg())); out += buf; break;
         case 'u': case 'x': case 'X': case 'o': std::snprintf(buf, sizeof buf, (spec + c).c_str(), nextArg()); out += buf; break;
-        case 'p': std::snprintf(buf, sizeof buf, "0x%08X", nextArg()); out += buf; break;
+        case 'p': std::snprintf(buf, sizeof buf, "%x", nextArg()); out += buf; break;
         case 'c': out += static_cast<char>(nextArg()); break;
-        case 's': { const uint32_t a = nextArg(); const std::string str = a ? readString(a, 400) : "(null)";
-                    std::snprintf(buf, sizeof buf, (spec + "s").c_str(), str.c_str()); out += buf; break; }
+        case 's': { const uint32_t a = nextArg(); const std::string str = a ? readString(a, 0x20000) : "(null)";
+                    const int len = std::snprintf(nullptr, 0, (spec + "s").c_str(), str.c_str());
+                    std::string shown(static_cast<size_t>(std::max(len, 0)) + 1, '\0');
+                    std::snprintf(shown.data(), shown.size(), (spec + "s").c_str(), str.c_str());
+                    shown.pop_back(); out += shown; break; }
         case '%': out += '%'; break;
         default: out += spec; out += c; break;
         }
@@ -78,7 +82,7 @@ void IopKernel::libSysmem(int fn) {
     case 14: {                                                                        // Kprintf
         int n = 1;
         const std::string s = format(arg(0), [&] { return arg(n++); });
-        if (log) log("[iop] " + s);
+        print(s);
         ret(static_cast<uint32_t>(s.size())); break; }
     default: unknownCalls_.push_back(0x100 | fn); ret(0); break;
     }
@@ -89,10 +93,22 @@ void IopKernel::libStdio(int fn) {
     case 4: {                                                                         // printf
         int n = 1;
         const std::string s = format(arg(0), [&] { return arg(n++); });
-        if (log) log("[iop] " + s);
+        print(s);
         ret(static_cast<uint32_t>(s.size())); break; }
-    case 6: if (log) log(std::string(1, static_cast<char>(arg(0)))); ret(arg(0)); break;
-    case 7: if (log) log("[iop] " + readString(arg(0)) + "\n"); ret(0); break;
+    case 6: { const std::string c(1, static_cast<char>(arg(0))); if (console) console(c); else if (log) log(c); ret(arg(0)); break; }
+    case 7: print(readString(arg(0), 0x100000) + "\n"); ret(0); break;
+    case 9: {                                                                         // fdprintf
+        int n = 2;
+        const std::string s = format(arg(1), [&] { return arg(n++); });
+        print(s);
+        ret(static_cast<uint32_t>(s.size())); break; }
+    case 11: print(std::string(1, static_cast<char>(arg(0)))); ret(arg(0)); break;    // fdputc
+    case 12: print(readString(arg(0), 0x100000)); ret(0); break;                      // fdputs
+    case 14: {                                                                        // vfdprintf
+        uint32_t ap = arg(2);
+        const std::string s = format(arg(1), [&] { const uint32_t v = cpu.read32(ap); ap += 4; return v; });
+        print(s);
+        ret(static_cast<uint32_t>(s.size())); break; }
     default: ret(0); break;
     }
 }
@@ -110,8 +126,13 @@ void IopKernel::libThbase(int fn) {
         Thread t;
         t.id = nextId_++;
         t.attr = cpu.read32(p); t.option = cpu.read32(p + 4); t.entry = cpu.read32(p + 8);
+        t.initPrio = static_cast<int>(cpu.read32(p + 16)); t.prio = 0;
+        if (t.attr & 0x1CCFFFF7u) { ret(static_cast<uint32_t>(KE_ILLEGAL_ATTR)); break; }
+        if (t.entry & 3) { ret(static_cast<uint32_t>(KE_ILLEGAL_ENTRY)); break; }
+        if (t.initPrio < 1 || t.initPrio > 126) { ret(static_cast<uint32_t>(KE_ILLEGAL_PRIORITY)); break; }
+        if (cpu.read32(p + 12) < 0x130) { ret(static_cast<uint32_t>(KE_ILLEGAL_STACK)); break; }
+        if (cpu.read32(p + 12) > 0x200000) { ret(static_cast<uint32_t>(KE_NO_MEMORY)); break; }
         t.stackSize = (cpu.read32(p + 12) + 15) & ~15u;
-        t.initPrio = t.prio = static_cast<int>(cpu.read32(p + 16));
         t.gp = cpu.gpr[28];
         t.stack = alloc(t.stackSize, 1);
         if (!t.stack) { ret(static_cast<uint32_t>(KE_NO_MEMORY)); break; }
@@ -122,6 +143,7 @@ void IopKernel::libThbase(int fn) {
         ret(static_cast<uint32_t>(t.id)); break; }
     case 5: {                                                   // DeleteThread
         Thread* t = find(arg(0));
+        if (!arg(0)) { ret(static_cast<uint32_t>(KE_ILLEGAL_THID)); break; }
         if (!t) { ret(static_cast<uint32_t>(KE_UNKNOWN_THID)); break; }
         if (t->state != TS::Dormant) { ret(static_cast<uint32_t>(KE_NOT_DORMANT)); break; }
         freeMem(t->stack);
@@ -135,16 +157,15 @@ void IopKernel::libThbase(int fn) {
         if (fn == 7) t->ctx.gpr[5] = arg(2);
         ret(KE_OK); break; }
     case 8: case 9:                                             // ExitThread / ExitDeleteThread
-        if (c) { c->state = fn == 9 ? TS::Dead : TS::Dormant; needResched_ = true; }
+        if (c) { c->state = fn == 9 ? TS::Dead : TS::Dormant; if (fn == 9) freeMem(c->stack); needResched_ = true; }
         break;
     case 10: case 11: {                                         // TerminateThread
         Thread* t = find(arg(0));
+        if (!arg(0) || (t && t == c)) { ret(static_cast<uint32_t>(KE_ILLEGAL_THID)); break; }
         if (!t) { ret(static_cast<uint32_t>(KE_UNKNOWN_THID)); break; }
-        for (auto& [id, s] : semas_) s.waiters.erase(std::remove(s.waiters.begin(), s.waiters.end(), t->id), s.waiters.end());
-        for (auto& [id, e] : events_) e.waiters.erase(std::remove(e.waiters.begin(), e.waiters.end(), t->id), e.waiters.end());
-        for (auto& [id, m] : boxes_) m.waiters.erase(std::remove(m.waiters.begin(), m.waiters.end(), t->id), m.waiters.end());
-        for (auto& [id, p] : pools_) p.waiters.erase(std::remove_if(p.waiters.begin(), p.waiters.end(), [&](const auto& w) { return w.first == t->id; }), p.waiters.end());
-        t->state = TS::Dormant; t->wait = Wait::None;
+        if (t->state == TS::Dormant) { ret(static_cast<uint32_t>(KE_DORMANT)); break; }
+        dequeue(t->id);
+        t->state = TS::Dormant; t->wait = Wait::None; t->suspended = false;
         ret(KE_OK); break; }
     case 12: case 13: ret(KE_OK); break;                        // Disable/EnableDispatchThread
     case 14: case 15: {                                         // ChangeThreadPriority(id, prio)
@@ -154,17 +175,22 @@ void IopKernel::libThbase(int fn) {
         t->readySeq = ++readySeq_;
         needResched_ = true;
         ret(KE_OK); break; }
-    case 16: case 17:                                           // RotateThreadReadyQueue
-        if (c) c->readySeq = ++readySeq_;
+    case 16: case 17: {                                         // RotateThreadReadyQueue(priority; 0 = the caller's)
+        const int prio = arg(0) ? static_cast<int>(arg(0)) : c ? c->prio : 0;
+        if (c && c->prio == prio) c->readySeq = ++readySeq_;
+        else {                                                  // the first one waiting its turn goes to the back
+            Thread* first = nullptr;
+            for (auto& [id, t] : threads_) if (t.state == TS::Ready && t.prio == prio && (!first || t.readySeq < first->readySeq)) first = &t;
+            if (first) first->readySeq = ++readySeq_;
+        }
         needResched_ = true;
-        ret(KE_OK); break;
+        ret(KE_OK); break; }
     case 18: case 19: {                                         // ReleaseWaitThread
         Thread* t = find(arg(0));
-        if (!t || t->state != TS::Waiting) { ret(static_cast<uint32_t>(KE_ERROR)); break; }
-        for (auto& [id, s] : semas_) s.waiters.erase(std::remove(s.waiters.begin(), s.waiters.end(), t->id), s.waiters.end());
-        for (auto& [id, e] : events_) e.waiters.erase(std::remove(e.waiters.begin(), e.waiters.end(), t->id), e.waiters.end());
-        for (auto& [id, m] : boxes_) m.waiters.erase(std::remove(m.waiters.begin(), m.waiters.end(), t->id), m.waiters.end());
-        for (auto& [id, p] : pools_) p.waiters.erase(std::remove_if(p.waiters.begin(), p.waiters.end(), [&](const auto& w) { return w.first == t->id; }), p.waiters.end());
+        if (!arg(0) || (t && t == c)) { ret(static_cast<uint32_t>(fn == 19 && !c ? KE_NOT_WAIT : KE_ILLEGAL_THID)); break; }
+        if (!t) { ret(static_cast<uint32_t>(KE_UNKNOWN_THID)); break; }
+        if (t->state != TS::Waiting || t->wait == Wait::Rpc || t->wait == Wait::EeRpc) { ret(static_cast<uint32_t>(KE_NOT_WAIT)); break; }
+        dequeue(t->id);
         makeReady(*t, static_cast<uint32_t>(-418));             // KE_RELEASE_WAIT
         ret(KE_OK); break; }
     case 20:                                                    // GetThreadId
@@ -176,7 +202,7 @@ void IopKernel::libThbase(int fn) {
         Thread* t = find(arg(0));
         if (!t) { ret(static_cast<uint32_t>(KE_UNKNOWN_THID)); break; }
         const uint32_t p = arg(1);
-        uint32_t status = t->state == TS::Dormant ? 0x10 : t->state == TS::Waiting ? 4 : t->state == TS::Suspended ? 8 : 2;
+        uint32_t status = t->state == TS::Dormant ? 0x10 : t->state == TS::Waiting ? (t->suspended ? 12 : 4) : t->state == TS::Suspended ? 8 : 2;
         if (t->id == current_) status = 1;
         const uint32_t waitType = t->wait == Wait::Sleep ? 1 : t->wait == Wait::Delay ? 2 : t->wait == Wait::Sema ? 3
                                 : t->wait == Wait::Event ? 4 : t->wait == Wait::Mbx ? 5 : 0;
@@ -203,12 +229,20 @@ void IopKernel::libThbase(int fn) {
         ret(t->wakeups); t->wakeups = 0; break; }
     case 29: case 30: {                                         // SuspendThread
         Thread* t = find(arg(0));
+        if (!arg(0) || (t && t == c)) { ret(static_cast<uint32_t>(KE_ILLEGAL_THID)); break; }
         if (!t) { ret(static_cast<uint32_t>(KE_UNKNOWN_THID)); break; }
+        if (t->state == TS::Dormant) { ret(static_cast<uint32_t>(KE_DORMANT)); break; }
+        if (t->suspended) { ret(static_cast<uint32_t>(KE_SUSPEND)); break; }
+        t->suspended = true;
         if (t->state == TS::Ready) { t->state = TS::Suspended; needResched_ = true; }
         ret(KE_OK); break; }
     case 31: case 32: {                                         // ResumeThread
         Thread* t = find(arg(0));
+        if (!arg(0)) { ret(static_cast<uint32_t>(KE_ILLEGAL_THID)); break; }
         if (!t) { ret(static_cast<uint32_t>(KE_UNKNOWN_THID)); break; }
+        if (t->state == TS::Dormant) { ret(static_cast<uint32_t>(KE_DORMANT)); break; }
+        if (!t->suspended) { ret(static_cast<uint32_t>(KE_NOT_SUSPEND)); break; }
+        t->suspended = false;
         if (t->state == TS::Suspended) makeReady(*t, t->ctx.gpr[2]);
         ret(KE_OK); break; }
     case 33: {                                                  // DelayThread(usec)
@@ -288,7 +322,7 @@ void IopKernel::libThsemap(int fn) {
         ret(KE_OK);
         if (it->second.count > 0) { --it->second.count; break; }
         if (!cur()) { ret(static_cast<uint32_t>(KE_ILLEGAL_CONTEXT)); break; }
-        it->second.waiters.push_back(current_);
+        enqueue(it->second.waiters, current_, it->second.attr);
         block(Wait::Sema, it->first);
         break; }
     case 9:                                                     // PollSema
@@ -348,6 +382,7 @@ void IopKernel::libThevent(int fn) {
         const uint32_t bits = arg(1), mode = arg(2), res = arg(3);
         if (!bits) { ret(static_cast<uint32_t>(KE_EVF_ILPAT)); break; }
         EventFlag& e = it->second;
+        if (!(e.attr & 2) && !e.waiters.empty()) { ret(static_cast<uint32_t>(KE_EVF_MULTI)); break; }
         const bool ok = (mode & 1) ? (e.bits & bits) != 0 : (e.bits & bits) == bits;
         if (ok) {
             if (res) cpu.write32(res, e.bits);
@@ -359,7 +394,7 @@ void IopKernel::libThevent(int fn) {
         if (!c) { ret(static_cast<uint32_t>(KE_ILLEGAL_CONTEXT)); break; }
         if (!(e.attr & 2) && !e.waiters.empty()) { ret(static_cast<uint32_t>(KE_EVF_MULTI)); break; }
         c->evBits = bits; c->evMode = mode; c->evResult = res;
-        e.waiters.push_back(current_);
+        enqueue(e.waiters, current_, e.attr);
         ret(KE_OK);
         block(Wait::Event, it->first);
         break; }
@@ -377,9 +412,16 @@ void IopKernel::libIntrman(int fn) {
     switch (fn) {
     case 4: {                                                   // RegisterIntrHandler(irq, mode, handler, arg)
         const int irq = static_cast<int>(arg(0));
+        if (arg(0) >= 64) { ret(static_cast<uint32_t>(-101)); break; }           // KE_ILLEGAL_INTRCODE
+        if (const auto it = handlers_.find(irq); it != handlers_.end() && it->second.func) { ret(static_cast<uint32_t>(-104)); break; }   // KE_FOUND_HANDLER
+        if ((irq == 0 || irq == 11) && !nextVblank_) nextVblank_ = (cycles_ / 614400 + 1) * 614400;     // the picture's start and end
         handlers_[irq] = Handler{arg(2), arg(3), cpu.gpr[28], static_cast<int>(arg(1)), false};
         ret(KE_OK); break; }
-    case 5: handlers_.erase(static_cast<int>(arg(0))); ret(KE_OK); break;
+    case 5: {                                                   // ReleaseIntrHandler(irq)
+        const auto it = handlers_.find(static_cast<int>(arg(0)));
+        const bool there = it != handlers_.end() && it->second.func;
+        if (it != handlers_.end()) handlers_.erase(it);
+        ret(arg(0) >= 64 ? static_cast<uint32_t>(-101) : there ? KE_OK : static_cast<uint32_t>(-105)); break; }   // KE_NOTFOUND_HANDLER
     case 6: {                                                   // EnableIntr(irq)
         const uint32_t irq = arg(0) & 0xFF;
         if (irq < 64) irqEnabled_ |= 1ull << irq;
@@ -390,7 +432,7 @@ void IopKernel::libIntrman(int fn) {
         if (irq < 64) irqEnabled_ &= ~(1ull << irq);
         if (arg(1)) cpu.write32(arg(1), was ? irq : 0);
         ret(was ? KE_OK : static_cast<uint32_t>(-104)); break; }
-    case 8: intrEnabled_ = false; ret(KE_OK); break;            // CpuDisableIntr
+    case 8: ret(intrEnabled_ ? KE_OK : static_cast<uint32_t>(KE_CPUDI)); intrEnabled_ = false; break;            // CpuDisableIntr
     case 9: intrEnabled_ = true; ret(KE_OK); break;             // CpuEnableIntr
     case 17: {                                                  // CpuSuspendIntr(int*)
         const bool was = intrEnabled_;
@@ -950,7 +992,10 @@ void IopKernel::libIoman(int fn) {
         }
         f.pos += n;
         ret(n); break; }
-    case 7: ret(static_cast<uint32_t>(-1)); break;              // write: read-only disc
+    case 7:                                                     // write: the console, or a read-only disc
+        if (arg(0) == 1 || arg(0) == 2) { std::string s; for (uint32_t i = 0; i < std::min<uint32_t>(arg(2), 0x10000); ++i) s += static_cast<char>(cpu.read8(arg(1) + i)); print(s); ret(arg(2)); }
+        else ret(static_cast<uint32_t>(-1));
+        break;
     case 8: {                                                   // lseek(fd, off, whence)
         auto it = files_.find(static_cast<int>(arg(0)));
         if (it == files_.end()) { ret(static_cast<uint32_t>(-9)); break; }
@@ -1102,7 +1147,7 @@ void IopKernel::libThmsgbx(int fn) {
         if (!c) { ret(static_cast<uint32_t>(KE_ILLEGAL_CONTEXT)); break; }
         ret(KE_OK);
         c->evResult = out;
-        box.waiters.push_back(current_);
+        enqueue(box.waiters, current_, box.attr);
         block(Wait::Mbx, it->first);
         break; }
     default: {                                                  // ReferMbxStatus(id, info)
@@ -1115,7 +1160,7 @@ void IopKernel::libThmsgbx(int fn) {
 }
 
 uint32_t IopKernel::Pool::take(uint32_t bytes) {
-    bytes = block ? block : (std::max<uint32_t>(bytes, 1) + 15) & ~7u;       // 8 bytes of bookkeeping, as in the real ones
+    bytes = block ? block : (bytes + 15) & ~7u;       // 8 bytes of bookkeeping, as in the real ones
     for (const auto& [base, n] : areas) {
         uint32_t at = base;
         for (auto u = used.lower_bound(base); ; ++u) {
@@ -1154,10 +1199,12 @@ void IopKernel::libPool(int fn, bool fixedSize) {
         const uint32_t p = arg(0);
         Pool pool;
         pool.attr = cpu.read32(p); pool.option = cpu.read32(p + 4);
+        if (pool.attr & ~0x201u) { ret(static_cast<uint32_t>(KE_ILLEGAL_ATTR)); return; }
         pool.block = fixedSize ? (cpu.read32(p + 8) + 3) & ~3u : 0;
         pool.size = fixedSize ? pool.block * cpu.read32(p + 12) : (cpu.read32(p + 8) + 7) & ~7u;
         const uint32_t base = pool.size ? alloc(pool.size, pool.attr & 0x200 ? 1 : 0) : 0;
         if (!base) { ret(static_cast<uint32_t>(KE_NO_MEMORY)); return; }
+        if (!fixedSize) pool.size -= std::min(pool.size, 40u);   // its own bookkeeping
         pool.areas.push_back({base, pool.size});
         const int id = nextId_++;
         pools_[static_cast<uint32_t>(id)] = pool;
@@ -1176,9 +1223,14 @@ void IopKernel::libPool(int fn, bool fixedSize) {
         pools_.erase(it);
         ret(KE_OK); break;
     case 6: case 7: case 8: {                                   // Allocate (waits) / pAllocate / ipAllocate
-        const uint32_t at = pool.waiters.empty() ? pool.take(bytes) : 0;
-        if (at || fn != 6 || !cur()) { ret(at); break; }
-        pool.waiters.push_back({current_, bytes});
+        // Errors are negative numbers, not 0.
+        if (!fixedSize && static_cast<int32_t>(bytes) > static_cast<int32_t>(pool.size)) { ret(kIllegal); break; }
+        const bool sound = fixedSize || static_cast<int32_t>((bytes + 15) & ~7u) > 0;
+        const uint32_t at = sound && pool.waiters.empty() ? pool.take(bytes) : 0;
+        if (at || fn != 6 || !cur() || !sound) { ret(at ? at : static_cast<uint32_t>(KE_NO_MEMORY)); break; }
+        auto place = pool.waiters.end();
+        if (pool.attr & 1) place = std::find_if(pool.waiters.begin(), pool.waiters.end(), [&](const auto& w) { return threads_[w.first].prio > cur()->prio; });
+        pool.waiters.insert(place, {current_, bytes});
         block(Wait::Mbx, static_cast<int>(it->first));
         break; }
     case 9: ret(giveBack(pool, arg(1)) ? KE_OK : kIllegal); break;
@@ -1327,7 +1379,7 @@ void IopKernel::libCdSC(uint32_t code, uint32_t param) {
 uint64_t IopKernel::nextTimedCall() const {
     uint64_t next = ~0ull;
     for (const Alarm& a : alarms_) next = std::min(next, a.at);
-    if (!vblankHandlers_.empty()) next = std::min(next, nextVblank_);
+    if (wantsVblank()) next = std::min(next, nextVblank_);
     return next;
 }
 
@@ -1343,8 +1395,9 @@ bool IopKernel::timedCalls() {
         });
         return true;
     }
-    if (!vblankHandlers_.empty() && cycles_ >= nextVblank_) {
+    if (wantsVblank() && cycles_ >= nextVblank_) {
         nextVblank_ = (cycles_ / 614400 + 1) * 614400;
+        raiseIrq(0); raiseIrq(11);
         for (const VblankHandler& h : vblankHandlers_)
             deferredCalls_.push_back([this, h] { callInInterrupt(h.func, h.arg, 0, 0, h.gp, nullptr); });
     }

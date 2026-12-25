@@ -86,7 +86,7 @@ void System::resetKernel(bool keepIop) {
     threads_[1].status = kRun;
     currentThread_ = 1;
     idle_ = needResched_ = false;
-    threadSeq_ = 0;
+    threadSeq_ = 0; rotateCurrent_ = false;
     bus_.write32(kThreadExitStub, 0x24030023u);      // li v1, 0x23 (ExitThread)
     bus_.write32(kThreadExitStub + 4, 0x0000000Cu);  // syscall
     bus_.write32(kThreadExitStub + 8, 0x1000FFFFu);  // b .
@@ -150,8 +150,8 @@ void System::userFunctionReturned() {
         return;
     }
     UserCall& top = userCalls_.back();
-    // An interrupt handler that returns 0 stops the rest of the chain.
-    if (!top.keepV0 && static_cast<uint32_t>(cpu_.gpr[2].lo) == 0) top.pending.clear();
+    // An interrupt handler that returns a negative number stops the rest of the chain.
+    if (!top.keepV0 && static_cast<int32_t>(cpu_.gpr[2].lo) < 0) top.pending.clear();
     if (!top.pending.empty()) {
         auto next = top.pending.front();
         top.pending.erase(top.pending.begin());
@@ -315,7 +315,10 @@ bool System::ioRead(uint32_t addr, uint64_t& v) {
     case 0x1000E060: v = dmaStadr_; return true;
     case 0x1000F520: v = dmaEnable_; return true;      // D_ENABLER
     case 0x10003000: case 0x10003010: v = 0; return true;   // GIF_CTRL / GIF_MODE
-    case 0x10003020: v = 0; return true;               // GIF_STAT: idle, FIFO empty
+    case 0x10003020:                                    // GIF_STAT: idle, FIFO empty; is PATH3 masked, and by whom
+        if (vuThreadOn_ && !vqPending_.empty()) vqPublish();
+        v = (gifMode_ & 5) | (p3MaskShown_.load(std::memory_order_relaxed) ? 2 : 0);
+        return true;
     case 0x12001080: vuSync(kVsSiglbl); v = gs_.signalId(); return true;  // SIGLBLID
     case 0x1000E010: v = pollStat(1, dmacStat_) | (dmacMask_ << 16); return true;   // D_STAT
     case 0x1000F200: v = sifMscom_; return true;       // SIF registers
@@ -397,7 +400,7 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
         if (vuThreadOn_) vqPush(4, nullptr, gifMode_ & 1, 0);
         else { p3ModeMasked_ = gifMode_ & 1; if (!p3ModeMasked_ && !p3Masked_) path3Release(true); }
         return true;
-    case 0x12001080: return true;
+    case 0x12001080: vuSync(kVsSiglbl); gs_.setSignalId(v); return true;
     case 0x1000E010:                                                        // D_STAT
         if (userCalls_.empty()) statPoll_[1].kept &= ~static_cast<uint32_t>(v);
         dmacStat_ &= ~(static_cast<uint32_t>(v) & 0xE3FF);                  // write 1: clear status
@@ -1277,7 +1280,9 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
         const bool eeMemory = (hdrAddr & 0xFFFFC000u) == 0x70000000u ||
                               ((hdrTop == 0 || hdrTop == 2 || hdrTop == 3 || hdrTop == 8 || hdrTop == 0xA) &&
                                (hdrAddr & 0x0FFFFFFFu) >= 0x1000 && (hdrAddr & 0x0FFFFFFFu) < 0x02000000);
-        const bool sce = (payload32(8) == 4 || payload32(8) == 8) && hdrSema && hdrSema <= semas_.size() && semas_[hdrSema - 1].used && eeMemory;
+        // (ps2sdk's requests are the shorter ones: a write of 4 bytes would look like Sony's header.)
+        static constexpr size_t kShort[5] = {0, 4, 16, 32, 12};
+        const bool sce = (fn > 4 || lastRpcPayload_.size() > kShort[fn]) && (payload32(8) == 4 || payload32(8) == 8) && hdrSema && hdrSema <= semas_.size() && semas_[hdrSema - 1].used && eeMemory;
         const size_t h = sce ? 12 : 0;
         auto result = [&](int64_t v) {
             reply32(0, static_cast<uint32_t>(v));
@@ -1378,6 +1383,11 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             result(static_cast<int32_t>(ef.pos));
             return true; }
         case 3:                                         // write(fd, ptr, size): text to the console
+            if (arg(0) == 1 || arg(0) == 2) {
+                std::string text;
+                for (uint32_t i = 0; i < std::min<uint32_t>(arg(2), 1u << 20); ++i) text += static_cast<char>(bus_.read8(arg(1) + i));
+                consoleText(text);
+            }
             result(arg(0) == 1 || arg(0) == 2 ? static_cast<int32_t>(arg(2)) : -9);
             return true;
         case 19: {                                      // lseek64(fd, -, 64-bit offset, whence)
@@ -1641,7 +1651,9 @@ void System::builtinSyscall(EE& ee, int32_t n) {
     case 0x10: case 0x12: {                             // AddIntcHandler / AddDmacHandler(cause, fn, next, arg, flag)
         auto& list = handlerList(num == 0x12, arg(0));
         Handler h{nextHandlerId_++, arg(1), arg(3), static_cast<uint32_t>(ee.gpr[28].lo)};
-        if (static_cast<int32_t>(arg(2)) == 0) list.insert(list.begin(), h); else list.push_back(h);
+        // next: 0 = first, -1 = last, else in front of that handler
+        const uint32_t next = arg(2);
+        list.insert(next == 0 ? list.begin() : std::find_if(list.begin(), list.end(), [&](const Handler& x) { return x.id == next; }), h);
         ret(h.id);
         break; }
     case 0x11: case 0x13: {                             // RemoveIntcHandler / RemoveDmacHandler(cause, id)
