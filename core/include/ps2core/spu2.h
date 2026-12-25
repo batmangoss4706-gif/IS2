@@ -48,7 +48,12 @@ public:
     std::string lastKeyOns;
 
 private:
+    // A volume that glides by itself (volume registers with bit 15 set).
+    struct Sweep { int32_t level = 0, counter = 0; };
     struct Voice {
+        Sweep sweep[2];
+        int32_t out = 0;                           // last sample after the envelope: bends the next voice's pitch (PMON)
+        int32_t idle = 0;                          // silent voices: 1/4096 samples into the current block
         bool on = false;
         uint32_t ssa = 0, lsa = 0, nax = 0;        // in 16-bit words
         bool lsaSet = false;                       // LSAX written while it plays: loop-start flags don't move it (until the next key on)
@@ -66,6 +71,11 @@ private:
     struct Core {
         Voice voices[24];
         uint32_t endx = 0;
+        Sweep master[2];
+        int32_t noise = 1, noiseTimer = 0;         // the noise generator, shared by the core's voices
+        // effects (reverb): worked out for every second sample
+        uint32_t effectAt = 0;
+        int32_t effectIn[2] = {}, effectOut[2] = {}, effectBefore[2] = {};
     };
     Core cores_[2];
     static constexpr uint32_t kAdmas = 0x1B0;
@@ -78,11 +88,17 @@ private:
 
     uint16_t reg(int core, uint32_t off) const { return regs_[(core * 0x400 + off) / 2]; }
     uint32_t reg32(int core, uint32_t hiOff) const { return (static_cast<uint32_t>(reg(core, hiOff)) << 16) | reg(core, hiOff + 2); }
+    uint32_t reg32le(int core, uint32_t loOff) const { return reg(core, loOff) | (static_cast<uint32_t>(reg(core, loOff + 2)) << 16); }   // voice bit sets: low half first
     void keyOn(int core, uint32_t mask);
     void keyOff(int core, uint32_t mask);
     void decodeBlock(int core, int v);
     int32_t voiceSample(int core, int v);
     void stepEnvelope(int core, int v);
+    int32_t volume(uint16_t r, Sweep& s) const;
+    void setVolume(uint16_t old, uint16_t now, Sweep& s);
+    void runSilentVoices();
+    int32_t stepNoise(int core);
+    void effects(int core, int32_t l, int32_t r, int32_t& outL, int32_t& outR);
     void checkIrq(int core, uint32_t addrWords);
     void checkIrqRange(uint32_t startWords, uint32_t words);
     void capture(uint32_t ringWords, int32_t v);

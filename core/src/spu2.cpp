@@ -1,5 +1,5 @@
 // SPU2 sound chip: ADPCM voices with ADSR envelopes, mixed to 48 kHz stereo.
-// Not yet emulated: reverb, noise, pitch modulation, volume sweeps.
+// Also noise, pitch modulation, volume sweeps, the mixer's switches and reverb.
 #include "ps2core/spu2.h"
 #include <algorithm>
 #include <cstdio>
@@ -17,7 +17,6 @@ constexpr uint32_t kIrqInfo = 0x7C2;
 constexpr int32_t kFilter[5][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
 
 int32_t fixedVolume(uint16_t v) {
-    if (v & 0x8000) return 0x7FFF;                   // sweeping volume: approximated as full
     return static_cast<int16_t>(static_cast<uint16_t>(v << 1));
 }
 int32_t clamp16(int32_t v) { return std::clamp(v, -32768, 32767); }
@@ -51,6 +50,10 @@ uint16_t Spu2::read16(uint32_t off) {
         if (r < 0x180 && (r & 0xF) == 0xA) {                          // ENVX
             return static_cast<uint16_t>(cores_[core].voices[r >> 4].level);
         }
+        if (r < 0x180 && (r & 0xF) >= 0xC) {                          // VOLX: the volume as it is now
+            const int side = (r >> 1) & 1;
+            return static_cast<uint16_t>(volume(regs_[(off & ~0xFu) / 2 + static_cast<uint32_t>(side)], cores_[core].voices[r >> 4].sweep[side]));
+        }
         if (r >= kVoiceAddr && r < kVoiceAddr + 24 * 0xC) {
             const int v = static_cast<int>((r - kVoiceAddr) / 0xC);
             const uint32_t field = (r - kVoiceAddr) % 0xC;
@@ -61,6 +64,10 @@ uint16_t Spu2::read16(uint32_t off) {
         if (r == kEndx + 2) return static_cast<uint16_t>(cores_[core].endx >> 16);
         if (r == kStatx) return statx_[core];
     }
+    for (int c = 0; c < 2; ++c) {                                     // MVOLX
+        const uint32_t mv = 0x760 + static_cast<uint32_t>(c) * 0x28;
+        if (off == mv + 0x10 || off == mv + 0x12) { const uint32_t side = (off - mv) / 2 & 1; return static_cast<uint16_t>(volume(regs_[mv / 2 + side], cores_[c].master[side])); }
+    }
     return regs_[off / 2];
 }
 
@@ -70,10 +77,15 @@ void Spu2::write16(uint32_t off, uint16_t value) {
     regs_[off / 2] = value;
     if (off >= 0x760) {
         if (off == kIrqInfo) regs_[off / 2] = old & value;            // writing clears bits
+        for (int c = 0; c < 2; ++c) { const uint32_t mv = 0x760 + static_cast<uint32_t>(c) * 0x28; if (off == mv || off == mv + 2) setVolume(old, value, cores_[c].master[(off - mv) / 2]); }
         return;
     }
     const int core = off >= 0x400 ? 1 : 0;
     const uint32_t r = off & 0x3FF;
+    if (r < 0x180) {
+        if ((r & 0xF) < 4) setVolume(old, value, cores_[core].voices[r >> 4].sweep[(r >> 1) & 1]);
+        return;
+    }
     if (r >= kVoiceAddr && r < kVoiceAddr + 24 * 0xC) {
         const int v = static_cast<int>((r - kVoiceAddr) / 0xC);
         const uint32_t field = (r - kVoiceAddr) % 0xC;
@@ -163,6 +175,116 @@ int Spu2::activeVoices() const {
     int n = 0;
     for (const Core& c : cores_) for (const Voice& v : c.voices) n += v.on ? 1 : 0;
     return n;
+}
+
+// ---- volumes that glide ----
+int32_t Spu2::volume(uint16_t r, Sweep& s) const { return r & 0x8000 ? (r & 0x1000 ? -s.level : s.level) : fixedVolume(r); }
+
+void Spu2::setVolume(uint16_t old, uint16_t now, Sweep& s) {
+    if (!(now & 0x8000)) return;
+    if (!(old & 0x8000)) s.level = std::min(std::abs(fixedVolume(old)), 0x7FFF);     // starts from where the volume was
+    s.counter = 0;
+}
+
+static void glide(uint16_t r, int32_t& level, int32_t& counter) {
+    if ((r & 0x7F) == 0x7F) return;                                   // the slowest rate stands still
+    const bool exp = r & 0x4000, down = r & 0x2000;
+    const int shift = (r >> 2) & 0x1F;
+    int32_t step = 7 - (r & 3);
+    if (down) step = ~step;
+    uint32_t inc = 0x8000u >> std::max(0, shift - 11);
+    step *= 1 << std::max(0, 11 - shift);
+    if (exp && !down && level > 0x6000) inc >>= 2;
+    if (exp && down) step = (step * level) >> 15;
+    counter += static_cast<int32_t>(std::max<uint32_t>(1, inc));
+    if (counter >= 0x8000) { counter = 0; level = std::clamp(level + step, 0, 0x7FFF); }
+}
+
+// A voice never stops on the chip: after its sound it keeps reading blocks, unheard, from the loop
+// address. The end marks still show in ENDX and the IRQ address still counts, and some sound drivers
+// use such a voice as their clock. Done for 16 samples at a time.
+void Spu2::runSilentVoices() {
+    for (int core = 0; core < 2; ++core)
+        for (int v = 0; v < 24; ++v) {
+            Voice& vc = cores_[core].voices[v];
+            if (vc.on) continue;
+            const uint32_t pitch = std::min<uint32_t>(reg(core, static_cast<uint32_t>(v) * 0x10 + 4), 0x3FFF);
+            if (!pitch) continue;
+            for (vc.idle += static_cast<int32_t>(pitch * 16); vc.idle >= 28 * 0x1000; vc.idle -= 28 * 0x1000) {
+                const uint8_t flags = ram_[(vc.nax & kRamWordsMask) * 2 + 1];
+                checkIrqRange(vc.nax, 8);
+                if ((flags & 4) && !vc.lsaSet) vc.lsa = vc.nax;
+                if (flags & 1) { cores_[core].endx |= 1u << v; vc.nax = vc.lsa; }
+                else vc.nax = (vc.nax + 8) & kRamWordsMask;
+            }
+        }
+}
+
+int32_t Spu2::stepNoise(int core) {
+    Core& c = cores_[core];
+    const uint16_t attr = reg(core, kAttr);
+    c.noiseTimer -= ((attr >> 8) & 3) + 4;
+    if (c.noiseTimer < 0) {
+        const uint32_t n = static_cast<uint32_t>(c.noise);
+        const uint32_t parity = ((n >> 15) ^ (n >> 12) ^ (n >> 11) ^ (n >> 10) ^ 1) & 1;
+        c.noise = static_cast<int16_t>(static_cast<uint16_t>(n << 1 | parity));
+        const int32_t period = 0x20000 >> ((attr >> 10) & 15);
+        c.noiseTimer += period;
+        if (c.noiseTimer < 0) c.noiseTimer += period;
+    }
+    return c.noise;
+}
+
+// Reverb: echoes kept in a stretch of the sound RAM that the game sets aside (ESA to EEA), at 24 kHz.
+void Spu2::effects(int core, int32_t l, int32_t r, int32_t& outL, int32_t& outR) {
+    Core& c = cores_[core];
+    outL = outR = 0;
+    const uint32_t start = reg32(core, 0x2E0) & kRamWordsMask, end = ((reg(core, 0x33C) & 0xFu) << 16) | 0xFFFF;
+    if (!(reg(core, kAttr) & 0x80) || end <= start) { c.effectOut[0] = c.effectOut[1] = c.effectBefore[0] = c.effectBefore[1] = c.effectIn[0] = c.effectIn[1] = 0; return; }
+    if (samples_ & 1) {                                               // the sample in between
+        c.effectIn[0] += l; c.effectIn[1] += r;
+        outL = c.effectOut[0]; outR = c.effectOut[1];
+        return;
+    }
+    const uint16_t* k = &regs_[(0x774 + static_cast<uint32_t>(core) * 0x28) / 2];
+    auto coef = [&](int i) { return static_cast<int32_t>(static_cast<int16_t>(k[i])); };
+    enum { iir, comb1, comb2, comb3, comb4, wall, apf1, apf2, inL, inR };
+    const uint32_t size = end - start + 1;
+    if (c.effectAt >= size) c.effectAt = 0;
+    // Registers from 0x2E4 on, in their order; `back`: that many words earlier.
+    auto at = [&](int i, uint32_t back) { return start + (c.effectAt + (reg32(core, 0x2E4 + static_cast<uint32_t>(i) * 4) & kRamWordsMask) + size * 32 - back) % size; };
+    auto get = [&](uint32_t w) { return static_cast<int32_t>(static_cast<int16_t>(ram_[w * 2] | ram_[w * 2 + 1] << 8)); };
+    auto put = [&](uint32_t w, int32_t v) { const auto u = static_cast<uint16_t>(clamp16(v)); ram_[w * 2] = static_cast<uint8_t>(u); ram_[w * 2 + 1] = static_cast<uint8_t>(u >> 8); };
+    auto mul = [](int32_t a, int32_t b) { return static_cast<int32_t>((static_cast<int64_t>(a) * b) >> 15); };
+    const int32_t in[2] = {clamp16((c.effectIn[0] + l) / 2), clamp16((c.effectIn[1] + r) / 2)};
+    c.effectIn[0] = c.effectIn[1] = 0;
+    int32_t out[2];
+    // index of the left register; the right one is next to it
+    enum { apf1Size, apf2Size, sameDst, sameDstR, comb1Src, comb1SrcR, comb2Src, comb2SrcR, sameSrc, sameSrcR, diffDst, diffDstR,
+           comb3Src, comb3SrcR, comb4Src, comb4SrcR, diffSrc, diffSrcR, apf1Dst, apf1DstR, apf2Dst, apf2DstR };
+    for (int s = 0; s < 2; ++s) {                                     // reflections, from the same side and across
+        const int32_t x = mul(in[s], coef(inL + s));
+        const int32_t a = get(at(sameDst + s, 1)), b = get(at(diffDst + s, 1));
+        const int32_t na = clamp16(x + mul(get(at(sameSrc + s, 0)), coef(wall))) - a, nb = clamp16(x + mul(get(at(diffSrc + (s ^ 1), 0)), coef(wall))) - b;
+        put(at(sameDst + s, 0), mul(na, coef(iir)) + a);
+        put(at(diffDst + s, 0), mul(nb, coef(iir)) + b);
+    }
+    for (int s = 0; s < 2; ++s) {
+        int32_t v = mul(get(at(comb1Src + s, 0)), coef(comb1)) + mul(get(at(comb2Src + s, 0)), coef(comb2)) +
+                    mul(get(at(comb3Src + s, 0)), coef(comb3)) + mul(get(at(comb4Src + s, 0)), coef(comb4));
+        for (int p = 0; p < 2; ++p) {                                 // two all-pass filters
+            const int32_t g = coef(p ? apf2 : apf1);
+            const int dst = (p ? apf2Dst : apf1Dst) + s;
+            const int32_t old = get(at(dst, reg32(core, p ? 0x2E8 : 0x2E4) & kRamWordsMask));
+            v = clamp16(v - mul(old, g));
+            put(at(dst, 0), v);
+            v = clamp16(mul(v, g) + old);
+        }
+        out[s] = v;
+    }
+    ++c.effectAt;
+    outL = (c.effectOut[0] + out[0]) / 2; outR = (c.effectOut[1] + out[1]) / 2;
+    c.effectOut[0] = out[0]; c.effectOut[1] = out[1];
 }
 
 void Spu2::keyOn(int core, uint32_t mask) {
@@ -284,14 +406,17 @@ void Spu2::stepEnvelope(int core, int v) {
     if ((!decr && vc.level >= target) || (decr && vc.level <= target)) {
         if (vc.phase == Voice::Attack) vc.phase = Voice::Decay;
         else if (vc.phase == Voice::Decay) vc.phase = Voice::Sustain;
-        else { vc.phase = Voice::Off; vc.on = false; vc.level = 0; }
+        else { vc.phase = Voice::Off; vc.on = false; vc.level = 0; vc.idle = vc.decodedIndex * 0x1000 - 28 * 0x1000; if (vc.blockEndsVoice) vc.nax = vc.lsa; }
     }
 }
 
 // The voice's next output sample (before volume), advancing by its pitch.
 int32_t Spu2::voiceSample(int core, int v) {
     Voice& vc = cores_[core].voices[v];
-    const uint32_t pitch = std::min<uint32_t>(reg(core, static_cast<uint32_t>(v) * 0x10 + 4), 0x3FFF);
+    uint32_t pitch = reg(core, static_cast<uint32_t>(v) * 0x10 + 4);
+    if (v && (reg32le(core, 0x180) >> v) & 1)                          // PMON: the voice before bends the pitch
+        pitch = static_cast<uint32_t>(std::max(0, (static_cast<int32_t>(static_cast<int16_t>(pitch)) * (cores_[core].voices[v - 1].out + 0x8000)) >> 15));
+    pitch = std::min<uint32_t>(pitch, 0x3FFF);
     vc.counter += pitch;
     while (vc.counter >= 0x1000) {
         vc.counter -= 0x1000;
@@ -299,6 +424,7 @@ int32_t Spu2::voiceSample(int core, int v) {
             if (vc.blockEndsVoice) {                                  // played the last block, no loop
                 vc.blockEndsVoice = false;
                 vc.on = false; vc.phase = Voice::Off; vc.level = 0;
+                vc.nax = vc.lsa; vc.idle = 0;
                 return 0;
             }
             decodeBlock(core, v);
@@ -334,47 +460,65 @@ void Spu2::checkRingIrqs() {
 }
 
 void Spu2::tick() {
-    int32_t outL = 0, outR = 0;
+    int32_t outL = 0, outR = 0;                                       // core 0's output goes into core 1, core 1's to the speakers
     checkRingIrqs();
+    if (!(samples_ & 15)) runSilentVoices();
     for (int core = 0; core < 2; ++core) {
-        const uint32_t vmixl = reg(core, kVmixl) | (static_cast<uint32_t>(reg(core, kVmixl + 2)) << 16);
-        const uint32_t vmixr = reg(core, kVmixr) | (static_cast<uint32_t>(reg(core, kVmixr + 2)) << 16);
-        const uint32_t wetl = reg(core, kVmixl + 4) | (static_cast<uint32_t>(reg(core, kVmixl + 6)) << 16);
-        const uint32_t wetr = reg(core, kVmixr + 4) | (static_cast<uint32_t>(reg(core, kVmixr + 6)) << 16);
+        Core& c = cores_[core];
+        const uint32_t vmixl = reg32le(core, kVmixl), vmixr = reg32le(core, kVmixr), wetl = reg32le(core, kVmixl + 4), wetr = reg32le(core, kVmixr + 4);
+        const uint32_t noisy = reg32le(core, 0x184);
+        const int32_t noise = noisy ? stepNoise(core) : 0;
         const uint32_t base = core ? 0x800 : 0;                        // where this core's rings start
-        int32_t l = 0, r = 0, wl = 0, wr = 0, voice1 = 0, voice3 = 0;
+        int32_t l = 0, r = 0, wl = 0, wr = 0;
         for (int v = 0; v < 24; ++v) {
-            Voice& vc = cores_[core].voices[v];
+            Voice& vc = c.voices[v];
+            vc.out = 0;
             if (!vc.on) continue;
-            const int32_t s = voiceSample(core, v);
+            int32_t s = voiceSample(core, v);
             stepEnvelope(core, v);
             if (!vc.on) continue;
-            const int32_t e = (s * vc.level) >> 15;
             const uint32_t vb = static_cast<uint32_t>(v) * 0x10, bit = 1u << v;
-            const int32_t vl = (e * fixedVolume(reg(core, vb))) >> 15, vr = (e * fixedVolume(reg(core, vb + 2))) >> 15;
+            if (noisy & bit) s = noise;
+            const int32_t e = vc.out = (s * vc.level) >> 15;
+            const uint16_t rl = reg(core, vb), rr = reg(core, vb + 2);
+            if (rl & 0x8000) glide(rl, vc.sweep[0].level, vc.sweep[0].counter);
+            if (rr & 0x8000) glide(rr, vc.sweep[1].level, vc.sweep[1].counter);
+            const int32_t vl = (e * volume(rl, vc.sweep[0])) >> 15, vr = (e * volume(rr, vc.sweep[1])) >> 15;
             if (vmixl & bit) l += vl;
             if (vmixr & bit) r += vr;
             if (wetl & bit) wl += vl;
             if (wetr & bit) wr += vr;
-            if (v == 1) voice1 = e; else if (v == 3) voice3 = e;
         }
-        capture(0x400 + base, voice1);
-        capture(0x600 + base, voice3);
+        capture(0x400 + base, c.voices[1].out);
+        capture(0x600 + base, c.voices[3].out);
         capture(0x1000 + base, l);
         capture(0x1200 + base, r);
         capture(0x1400 + base, wl);
         capture(0x1600 + base, wr);
-        if (coreInput) coreInput(core, l, r);
+        // The mixer: voices, the stream input (volume BVOL) and the other core (AVOL), each let through
+        // to the dry and to the effects side by a switch in MMIX.
+        const uint32_t mv = 0x760 + static_cast<uint32_t>(core) * 0x28;
+        const uint16_t gate = reg(core, 0x198);
+        int32_t inL = 0, inR = 0;
+        if (coreInput) coreInput(core, inL, inR);
         if (admaPos_[core] < adma_[core].size()) {                   // AutoDMA stream input
             const auto& smp = adma_[core][admaPos_[core]++];
-            l += smp.first; r += smp.second;
+            inL += smp.first; inR += smp.second;
             ++admaSamples;
         }
-        const uint32_t mv = 0x760 + static_cast<uint32_t>(core) * 0x28;
-        const int32_t ml = (clamp16(l) * fixedVolume(regs_[mv / 2])) >> 15, mr = (clamp16(r) * fixedVolume(regs_[(mv + 2) / 2])) >> 15;
-        if (core == 0) { capture(0x800, ml); capture(0xA00, mr); }    // core 0's output, on its way into core 1
-        outL += ml;
-        outR += mr;
+        inL = (clamp16(inL) * static_cast<int16_t>(regs_[(mv + 0xC) / 2])) >> 15; inR = (clamp16(inR) * static_cast<int16_t>(regs_[(mv + 0xE) / 2])) >> 15;
+        const int32_t exL = (clamp16(outL) * static_cast<int16_t>(regs_[(mv + 8) / 2])) >> 15, exR = (clamp16(outR) * static_cast<int16_t>(regs_[(mv + 0xA) / 2])) >> 15;
+        l = clamp16(l); r = clamp16(r); wl = clamp16(wl); wr = clamp16(wr);
+        auto mix = [&](int bit, int32_t voice, int32_t in, int32_t ext) { return (gate >> (bit + 8) & 1 ? voice : 0) + (gate >> (bit + 4) & 1 ? in : 0) + (gate >> bit & 1 ? ext : 0); };
+        int32_t dl = mix(3, l, inL, exL), dr = mix(2, r, inR, exR), el, er;
+        effects(core, mix(1, wl, inL, exL), mix(0, wr, inR, exR), el, er);
+        dl += (el * static_cast<int16_t>(regs_[(mv + 4) / 2])) >> 15; dr += (er * static_cast<int16_t>(regs_[(mv + 6) / 2])) >> 15;
+        const uint16_t ml = regs_[mv / 2], mr = regs_[(mv + 2) / 2];
+        if (ml & 0x8000) glide(ml, c.master[0].level, c.master[0].counter);
+        if (mr & 0x8000) glide(mr, c.master[1].level, c.master[1].counter);
+        outL = clamp16((clamp16(dl) * volume(ml, c.master[0])) >> 15);
+        outR = clamp16((clamp16(dr) * volume(mr, c.master[1])) >> 15);
+        if (core == 0) { capture(0x800, outL); capture(0xA00, outR); }    // core 0's output, on its way into core 1
     }
     output.push_back(static_cast<int16_t>(clamp16(outL)));
     output.push_back(static_cast<int16_t>(clamp16(outR)));

@@ -38,7 +38,7 @@ void IopKernel::libLibsd(int fn) {
             sdSetReg(coreBase(c) + 0x1A4, 0xFFFF); sdSetReg(coreBase(c) + 0x1A6, 0xFF);   // all keys off
             sdSetReg(coreBase(c) + 0x198, c ? 0x0FFC : 0x0FF0);   // MMIX
             for (int i = 0; i < 4; ++i) sdSetReg(coreBase(c) + 0x188 + static_cast<uint32_t>(i) * 4, 0), sdSetReg(coreBase(c) + 0x18A + static_cast<uint32_t>(i) * 4, 0);
-            sdSetReg(masterParam(c, 0), 0); sdSetReg(masterParam(c, 1), 0);
+            for (int i = 0; i < 8; ++i) sdSetReg(masterParam(c, i), c && (i == 4 || i == 5) ? 0x7FFF : 0);   // silent; core 0 goes into core 1 at full volume
         }
         sd_ = SdState{};
         ret(0); break; }

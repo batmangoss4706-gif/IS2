@@ -24,6 +24,8 @@ int main() {
     w(0x000, 0x3FFF); w(0x002, 0x3FFF);             // voice volume
     w(0x188, 0x0001); w(0x190, 0x0001);             // dry mix voice 0
     w(0x760, 0x3FFF); w(0x762, 0x3FFF);             // core 0 master volume
+    w(0x198, 0x0C00);                               // its voices go out ...
+    w(0x598, 0x0C0C); w(0x790, 0x7FFF); w(0x792, 0x7FFF); w(0x788, 0x3FFF); w(0x78A, 0x3FFF);   // ... and through core 1
     w(0x19C, 0x0000); w(0x19E, 0x2800); w(0x19A, 0x0040);   // IRQ at the block, enabled
     w(0x1A0, 0x0001);                               // key on
     for (int i = 0; i < 4800; ++i) spu.tick();
@@ -66,6 +68,52 @@ int main() {
     w(0x400 + 0x19C, 0); w(0x400 + 0x19E, 0x1234); w(0x400 + 0x19A, 0x0040);
     for (int i = 0; i < 5120; ++i) { spu.tick(); if (spu.read16(0x7C2)) { w(0x400 + 0x19A, 0); w(0x400 + 0x19A, 0x0040); } }
     if (irqs != 10) { std::printf("spu2 test FAILED: %d interrupts from the recorded output\n", irqs); return 1; }
+    w(0x400 + 0x19A, 0);
+    // A voice that has ended goes on reading blocks from its loop address: its end mark comes back.
+    w(0x400 + 0x340, 0); w(0x400 + 0x342, 0);
+    w(0x1A4, 0x0001); w(0x340, 0); w(0x342, 0);
+    for (int i = 0; i < 100; ++i) spu.tick();
+    if (!(spu.read16(0x340) & 1)) { std::printf("spu2 test FAILED: a silent voice stands still\n"); return 1; }
+    // A volume that glides up by itself, read back through VOLX.
+    w(0x000, 0); w(0x000, 0x8000 | 8 << 2); w(0x1A0, 0x0001);
+    int before = spu.read16(0x00C);
+    for (int i = 0; i < 100; ++i) spu.tick();
+    const int middle = spu.read16(0x00C);
+    for (int i = 0; i < 4000; ++i) spu.tick();
+    if (before != 0 || middle < 1000 || middle > 0x7000 || spu.read16(0x00C) != 0x7FFF) { std::printf("spu2 test FAILED: volume sweep %d %d %d\n", before, middle, spu.read16(0x00C)); return 1; }
+    // Noise instead of the voice's sound; then nothing gets through with the mixer's switch off.
+    w(0x000, 0x3FFF); w(0x184, 1); w(0x19A, 0x3F00);
+    spu.output.clear();
+    for (int i = 0; i < 2000; ++i) spu.tick();
+    int kinds = 0;
+    for (size_t i = 2; i < spu.output.size(); i += 2) kinds += spu.output[i] != spu.output[i - 2];
+    if (kinds < 1500) { std::printf("spu2 test FAILED: noise changes %d times\n", kinds); return 1; }
+    w(0x400 + 0x1A6, 0x0080);                       // (core 1's own voice off)
+    for (int i = 0; i < 48000; ++i) spu.tick();
+    w(0x184, 0); w(0x598, 0x0C00);
+    spu.output.clear();
+    for (int i = 0; i < 100; ++i) spu.tick();
+    if (spu.output[100]) { std::printf("spu2 test FAILED: the mixer's switch does nothing\n"); return 1; }
+    // Reverb: a delay line of its own, heard after the voice has stopped, and kept inside its memory.
+    w(0x598, 0x0C0C); w(0x18C, 1); w(0x194, 1); w(0x198, 0x0F00);
+    auto pair = [&](uint32_t reg, uint32_t v) { w(reg, static_cast<uint16_t>(v >> 16)); w(reg + 2, static_cast<uint16_t>(v)); };
+    pair(0x2E0, 0xF8000); w(0x33C, 0xF);
+    for (int i = 0; i < 22; ++i) pair(0x2E4 + i * 4, 0x100 + i * 0x140);
+    for (int i = 0; i < 8; ++i) w(0x774 + i * 2, i == 0 ? 0x6000 : 0x2000);
+    w(0x780, 0x2000); w(0x782, 0x2000); w(0x784, 0x7FFF); w(0x786, 0x7FFF); w(0x764, 0x7FFF); w(0x766, 0x7FFF);
+    spu.ram()[0xF7FFF * 2] = 0x55;
+    w(0x19A, 0x0080);
+    for (int i = 0; i < 20000; ++i) spu.tick();
+    w(0x008, 0x0000); w(0x1A4, 0x0001);
+    for (int i = 0; i < 200; ++i) spu.tick();
+    spu.output.clear();
+    for (int i = 0; i < 2000; ++i) spu.tick();
+    int echo = 0;
+    for (const int16_t x : spu.output) echo = std::max(echo, std::abs(static_cast<int>(x)));
+    std::printf("noise changes %d, echo %d\n", kinds, echo);
+    if (echo < 100 || spu.ram()[0xF7FFF * 2] != 0x55) { std::printf("spu2 test FAILED: reverb\n"); return 1; }
+    for (int i = 0; i < 480000; ++i) { spu.tick(); if (spu.output.size() > 9600) spu.output.clear(); }
+    if (std::abs(static_cast<int>(spu.output.back())) > 8) { std::printf("spu2 test FAILED: the echo doesn't die away (%d)\n", spu.output.back()); return 1; }
     std::printf("spu2 test passed\n");
     return 0;
 }
