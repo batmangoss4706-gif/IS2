@@ -86,12 +86,17 @@ void Bus::ioAccess(uint32_t addr, bool write) {
     }
 }
 
+static bool isGsRegister(uint32_t phys) { return (phys & 0xFFFFE000u) == 0x12000000u; }
+
 template <typename T> T Bus::readT(uint32_t addr) {
     if (uint8_t* p = resolve(addr, sizeof(T), false)) {
         T v; std::memcpy(&v, p, sizeof(T)); return v;
     }
     uint64_t v = 0;
-    if (ioRead && ioRead(addr & 0x1FFFFFFFu, v)) return static_cast<T>(v);
+    // The registers are 32 or 64 (GS) bits wide; a smaller read gets its own part of one. Crash Twinsanity
+    // waits for the end of a transfer by looking at the second byte of D0_CHCR.
+    const uint32_t phys = addr & 0x1FFFFFFFu, part = phys & (isGsRegister(phys) ? 7 : 3);
+    if (ioRead && ioRead(phys - part, v)) return static_cast<T>(v >> (part * 8));
     ioAccess(addr, false);
     return 0;
 }
@@ -104,7 +109,20 @@ template <typename T> void Bus::writeT(uint32_t addr, T v) {
     if (uint8_t* p = resolve(addr, sizeof(T), true)) {
         std::memcpy(p, &v, sizeof(T)); return;
     }
-    if (ioWrite && ioWrite(addr & 0x1FFFFFFFu, static_cast<uint64_t>(v))) return;
+    const uint32_t phys = addr & 0x1FFFFFFFu, part = phys & (isGsRegister(phys) ? 7 : 3);
+    uint64_t whole = static_cast<uint64_t>(v);
+    if (sizeof(T) < (isGsRegister(phys) ? 8 : 4) && !(phys >= 0x10004000u && phys < 0x10008000u)) {   // (not the FIFOs)
+        // Part of a register: the rest keeps its value. Where writing a 1 does something, the rest gets zeros.
+        const uint32_t reg = phys - part;
+        uint64_t old = 0;
+        const bool acts = reg == 0x1000E010u || (reg >= 0x1000F000u && reg < 0x1000F240u) || reg == 0x12001000u || reg == 0x12001080u;
+        if (!acts && ioRead && ioRead(reg, old)) {
+            if (reg >= 0x10000000u && reg < 0x10002000u && (reg & 0x7FF) == 0x10) old &= 0x3FF;      // timer mode: its two flags
+        } else old = 0;
+        const uint64_t mask = ((1ull << (sizeof(T) * 8 - 1) << 1) - 1) << (part * 8);
+        whole = (old & ~mask) | (whole << (part * 8));
+    }
+    if (ioWrite && ioWrite(phys - part, whole)) return;
     ioAccess(addr, true);
 }
 

@@ -111,6 +111,14 @@ int main(void) {
     while (REG32(0x1000D400) & 0x100) {}
     SHOW("tags in the scratchpad", spr[1] == 0x1111 && spr[4] == 0x2222 && spr[8] == 0x70000000 && spr[9] == 0x3333);
 
+    // Registers read and written a byte or half at a time (Crash Twinsanity looks at the second byte of a CHCR).
+    REG32(0x1000D410) = 0x00123450;
+    SHOW("bytes of a register", *(volatile unsigned char*)0x1000D411 == 0x34 && *(volatile unsigned char*)0x1000D412 == 0x12
+         && *(volatile unsigned short*)0x1000D412 == 0x0012);
+    *(volatile unsigned char*)0x1000D412 = 0x56;
+    SHOW("a byte written, the rest kept", REG32(0x1000D410) == 0x00563450);
+    REG32(0x1000D410) = 0;
+
     // Stall control: a transfer to VIF1 waits for what fromSPR still has to bring.
     static unsigned late[32] __attribute__((aligned(16)));
     for (int i = 0; i < 32; ++i) { late[i] = 0; spr[i] = 0; }
