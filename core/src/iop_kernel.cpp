@@ -48,7 +48,7 @@ void IopKernel::reset() {
     for (int i = 0; i < kNumHostLibs; ++i) libs_.push_back({kHostLibs[i], {}, true});
     modules_.clear(); nextModuleId_ = 2;
     servers_.clear(); eeCalls_.clear(); nextRpcId_ = 0; loggedEeCalls_ = 0; rpcQueues_.clear(); queueThread_.clear(); serving_.clear(); cmdHandlers_.clear();
-    files_.clear(); nextFd_ = 1; devices_.clear(); deviceFiles_.clear(); nested_.clear();
+    files_.clear(); devices_.clear(); deviceFiles_.clear(); nested_.clear();
     unknownCalls_.clear(); reportedCalls_.clear(); missingLibs_.clear();
     hostLibsdUsed_ = false; sd_ = SdState{};
     std::fill(ramVec_.begin(), ramVec_.end(), 0);
@@ -181,6 +181,7 @@ void IopKernel::startThread(Thread& t, uint32_t arg) {
     t.prio = t.initPrio;
     t.wakeups = 0;
     t.suspended = false;
+    t.intr = true;
     makeReady(t, 0);
     t.ctx.gpr[2] = 0;
 }
@@ -200,10 +201,12 @@ void IopKernel::schedule() {
     if (c && c->state == TS::Ready && (!best || best == c || best->prio >= c->prio)) return;
     if (c && (c->state == TS::Ready || c->state == TS::Waiting || c->state == TS::Suspended)) {
         c->ctx = cpu.save();
+        c->intr = intrEnabled_;                                // (a thread may go to sleep with interrupts off: the others have theirs on)
         if (c->state == TS::Ready) c->readySeq = ++readySeq_;  // preempted: back of its queue
     }
-    if (!best) { current_ = -1; cpu.stop(); return; }      // idle: nothing may run
+    if (!best) { current_ = -1; intrEnabled_ = true; cpu.stop(); return; }      // idle: nothing may run
     current_ = best->id;
+    intrEnabled_ = best->intr;
     cpu.restore(best->ctx);
 }
 
@@ -233,7 +236,7 @@ void IopKernel::run(uint64_t cycles) {
         while (cycles_ - spuCycles_ >= 768) { spu.tick(); spuCycles_ += 768; }   // 36.864 MHz / 48 kHz
         sdEvents();
         // wake delayed threads
-        for (auto& [id, t] : threads_)
+        if (intrEnabled_) for (auto& [id, t] : threads_)          // (by the system timer's interrupt)
             if (t.state == TS::Waiting && t.wait == Wait::Delay && cycles_ >= t.wakeAt) makeReady(t, 0);
         cdEvent();
         while (!deferredCalls_.empty() && !inInterrupt_ && intrEnabled_) {
@@ -554,28 +557,38 @@ bool IopKernel::loadModule(const std::string& name, const std::vector<uint8_t>& 
     for (size_t p = 0; p < args.size();) {
         size_t e = args.find('\0', p);
         if (e == std::string::npos) e = args.size();
-        if (e > p) argv.push_back(args.substr(p, e - p));
+        argv.push_back(args.substr(p, e - p));               // (an empty one too: some modules get binary data, whole and in one piece)
         p = e + 1;
     }
     uint32_t strBytes = 0;
     for (const auto& a : argv) strBytes += static_cast<uint32_t>(a.size()) + 1;
-    const uint32_t argBlock = alloc(strBytes + 4 * static_cast<uint32_t>(argv.size() + 1));
+    const uint32_t recordAt = (strBytes + 4 * static_cast<uint32_t>(argv.size() + 1) + 3) & ~3u;
+    const uint32_t argBlock = alloc(recordAt + 48 + static_cast<uint32_t>(internal.size()) + 1);
     uint32_t sp = argBlock + 4 * static_cast<uint32_t>(argv.size() + 1);
     for (size_t i = 0; i < argv.size(); ++i) {
         cpu.write32(argBlock + static_cast<uint32_t>(i) * 4, sp);
         for (char c : argv[i]) cpu.write8(sp++, static_cast<uint8_t>(c));
         cpu.write8(sp++, 0);
     }
+    // The module's record, which its start function gets as the fourth argument: { next, name, version | flags << 16,
+    // id | flags << 16, entry, gp, text start, text size, data size, bss size }.
+    const uint32_t record = argBlock + recordAt;
+    {
+        const uint32_t w[12] = {0, record + 48, static_cast<uint32_t>(rd16(modinfoOff + 24)) | 2u << 16, static_cast<uint32_t>(id), base + entryRel, base + gpRel, base,
+                                textSize, dataSize, bssSize, 0, 0};
+        for (uint32_t i = 0; i < 12; ++i) cpu.write32(record + i * 4, w[i]);
+        for (uint32_t i = 0; i <= internal.size(); ++i) cpu.write8(record + 48 + i, i < internal.size() ? static_cast<uint8_t>(internal[i]) : 0);
+    }
     modules_.push_back({id, name, internal, base, total, base + entryRel, base + gpRel, argBlock,
-                        rd16(modinfoOff + 24), textSize, dataSize, bssSize});
-    runModuleThread(name + " start", base + entryRel, base + gpRel, static_cast<uint32_t>(argv.size()), argBlock, id,
+                        rd16(modinfoOff + 24), textSize, dataSize, bssSize, record});
+    runModuleThread(name + " start", base + entryRel, base + gpRel, static_cast<uint32_t>(argv.size()), argBlock, record, id,
                     std::move(done));
     return true;
 }
 
 // Runs a module's entry point on a thread of its own at high priority; kModuleReturn
 // reports the result.
-void IopKernel::runModuleThread(const std::string& label, uint32_t entry, uint32_t gp, uint32_t argc, uint32_t argv,
+void IopKernel::runModuleThread(const std::string& label, uint32_t entry, uint32_t gp, uint32_t argc, uint32_t argv, uint32_t record,
                                 int moduleId, std::function<void(int32_t, int32_t)> done) {
     Thread t;
     t.id = nextId_++;
@@ -589,6 +602,7 @@ void IopKernel::runModuleThread(const std::string& label, uint32_t entry, uint32
     Thread& th = threads_[t.id];
     startThread(th, argc);
     th.ctx.gpr[5] = argv;
+    th.ctx.gpr[7] = record;
     th.ctx.gpr[31] = stubAddr(kModuleReturn);
     th.option = static_cast<uint32_t>(moduleId);
     pendingModuleDone_[th.id] = std::move(done);
@@ -624,7 +638,7 @@ bool IopKernel::stopModule(int id, std::function<void(int32_t)> done) {
     for (const Module& m : modules_) {
         if (m.id != id) continue;
         if (!m.size) { if (done) done(1); return true; }          // built in: "stopped"
-        runModuleThread(m.name + " stop", m.entry, m.gp, static_cast<uint32_t>(-1), m.argBlock, id,
+        runModuleThread(m.name + " stop", m.entry, m.gp, static_cast<uint32_t>(-1), m.argBlock, m.record, id,
                         [done](int32_t, int32_t r) { if (done) done(r); });
         return true;
     }
@@ -695,6 +709,7 @@ bool IopKernel::syscall(uint32_t code) {
         const Interrupted back = intrStack_.back();
         intrStack_.pop_back();
         inInterrupt_ = !intrStack_.empty();
+        intrEnabled_ = true;                                    // as before it (or it couldn't have come)
         cpu.restore(back.ctx);
         current_ = back.thread;
         if (current_ == -2) current_ = -1;

@@ -123,6 +123,7 @@ private:
         Wait wait = Wait::None;
         int waitId = 0;
         uint32_t wakeups = 0;
+        bool intr = true;                               // interrupts on or off while it runs (part of its processor state)
         uint64_t wakeAt = 0;
         uint32_t evBits = 0, evMode = 0, evResult = 0;
         uint64_t readySeq = 0;
@@ -193,7 +194,7 @@ private:
     std::map<int, Handler> handlers_;
     uint64_t irqEnabled_ = 0;          // interrupt lines unmasked with EnableIntr (independent of handlers)
     uint64_t pendingIrqs_ = 0;
-    bool intrEnabled_ = true;       // CpuSuspendIntr / CpuResumeIntr
+    bool intrEnabled_ = true;       // CpuSuspendIntr / CpuResumeIntr, for the code running now
     bool inInterrupt_ = false;
     struct Interrupted { IopCpu::Context ctx; int thread; };
     std::vector<Interrupted> intrStack_;
@@ -226,7 +227,7 @@ private:
     void registerExports(uint32_t table);
 
     // modules
-    struct Module { int id; std::string name, internalName; uint32_t text, size, entry, gp, argBlock; uint32_t version = 0, textSize = 0, dataSize = 0, bssSize = 0; };
+    struct Module { int id; std::string name, internalName; uint32_t text, size, entry, gp, argBlock; uint32_t version = 0, textSize = 0, dataSize = 0, bssSize = 0, record = 0; };
     std::vector<Module> modules_;
     int nextModuleId_ = 2, forcedModuleId_ = 0;
     struct LoadedModule { std::string name; std::vector<uint8_t> image; };
@@ -256,7 +257,7 @@ private:
     // files
     struct File { uint32_t lsn, size, pos; };
     std::map<int, File> files_;
-    int nextFd_ = 1;
+    int freeFd() const { int fd = 2; while (files_.count(fd) || deviceFiles_.count(fd)) ++fd; return fd; }   // the lowest free one; 0 and 1 are the console's text
     // Device drivers that modules register (ioman AddDrv): their open/read/... are IOP code.
     struct Device { std::string name; uint32_t addr, gp; };
     std::vector<Device> devices_;
@@ -283,7 +284,7 @@ private:
     void callHostLib(int lib, int fn);
     std::vector<uint64_t> reportedCalls_;
     std::vector<std::string> missingLibs_;      // imported libraries nobody provides (stubbed)
-    void runModuleThread(const std::string& label, uint32_t entry, uint32_t gp, uint32_t argc, uint32_t argv,
+    void runModuleThread(const std::string& label, uint32_t entry, uint32_t gp, uint32_t argc, uint32_t argv, uint32_t record,
                          int moduleId, std::function<void(int32_t, int32_t)> done);
     uint32_t arg(int i);
     void ret(uint32_t v) { cpu.gpr[2] = v; }

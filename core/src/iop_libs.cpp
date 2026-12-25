@@ -938,7 +938,7 @@ void IopKernel::libIoman(int fn) {
             static constexpr int op[] = {opOpen, 0, 0, 0, 0, 0, opRemove, opMkdir, opRmdir, opDopen, 0, 0, opGetstat, opChstat, opFormat};
             auto done = [this, d, file, opens](uint32_t r) {
                 if (opens && static_cast<int32_t>(r) >= 0) {
-                    const int fd = nextFd_++;
+                    const int fd = freeFd();
                     deviceFiles_[fd] = DeviceFile{d, file};
                     ret(static_cast<uint32_t>(fd));
                 } else { freeMem(file); ret(r); }
@@ -970,7 +970,7 @@ void IopKernel::libIoman(int fn) {
             if (log) log("[iop] open(\"" + name + "\") failed\n");
             ret(static_cast<uint32_t>(-2)); break;
         }
-        const int fd = nextFd_++;
+        const int fd = freeFd();
         files_[fd] = File{lsn, size, 0};
         if (log && fileReads_ < 1000) log("[iop] open(\"" + name + "\") ok\n");
         ret(static_cast<uint32_t>(fd)); break; }
@@ -1011,7 +1011,7 @@ void IopKernel::libIoman(int fn) {
         if (!findFile || !findFile(path, lsn, size)) { ret(static_cast<uint32_t>(-2)); break; }
         for (uint32_t i = 0; i < 40; i += 4) cpu.write32(arg(1) + i, 0);
         cpu.write32(arg(1), 0x2000 | 0x124); cpu.write32(arg(1) + 8, size);
-        ret(0); break; }
+        ret(1); break; }                                        // (the disc's driver says 1 for success)
     default: unknownCalls_.push_back(0xB00 | fn); ret(static_cast<uint32_t>(-1)); break;
     }
 }

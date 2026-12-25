@@ -93,6 +93,7 @@ int _start(int argc, char** argv) {
     sceCdCallback(onCd); CHECK(sceCdRead(3, 1, buf, 0) == 1);
     CHECK(!cdDone && sceCdSync(1) == 1 && sceCdRead(4, 1, buf, 0) == 0);                 // a read takes a moment, and only one at a time
     CHECK(sceCdSync(0) == 0 && cdDone == 1 && buf[0] == 3 && sceCdSync(1) == 0);
+    { int s, now; CpuSuspendIntr(&s); DelayThread(200); CpuSuspendIntr(&now); CHECK(now == 0); CpuResumeIntr(s); CpuSuspendIntr(&now); CHECK(now != 0); CpuResumeIntr(now); }   // each thread has its own
     { int s; cdDone = 0; CHECK(sceCdRead(3, 1, buf, 0) == 1); CpuSuspendIntr(&s); for (t = 0; t < 20000; ++t) got = t; CHECK(!cdDone); CpuResumeIntr(s);
       DelayThread(100); CHECK(cdDone == 1); }                                          // not while interrupts are off
     sceCdStInit(16, 2, 0); sceCdStStart(10, 0); a = 1; CHECK(sceCdStRead(2, buf, 1, &a) == 2 && !a && buf[0] == 10 && buf[512] == 11);

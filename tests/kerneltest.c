@@ -150,6 +150,14 @@ int main(void) {
     SHOW("custom syscall", kcall(0x5A, 1, 2, 3, 0));
     SHOW("memory size MB", kcall(0x7F, 0, 0, 0, 0) >> 20);
 
+    kcall(0x74, 0xFFFFC402u, 0x0C01D126u, 0, 0);                // a patch for the kernel's own code, not a syscall
+    SHOW("a patch outside the table changes no syscall", kcall(0x5B, 0xFE, 0, 0, 0) != 0x0C01D126);
+    static volatile int flag; static volatile unsigned csr[2] __attribute__((aligned(8)));
+    kcall(0x73, (unsigned)&flag, (unsigned)csr, 0, 0);          // SetVSyncFlag: tells of the next vblank, and only of that
+    while (!flag) {}
+    flag = 0;
+    for (int i = 0; i < 3; ++i) { *(volatile unsigned*)0x1000F000 = 4; while (!(*(volatile unsigned*)0x1000F000 & 4)) {} }
+    SHOW("vsync flag set once", flag == 0);
     kcall(0x74, 0x83, (unsigned)findAddress, 0, 0);
     unsigned entry = kcall(0x83, 0x80000000u, 0x80080000u, (unsigned)findAddress, 0);
     SHOW("table entry found in kernel memory", entry >= 0x80000000u && entry < 0x80080000u);

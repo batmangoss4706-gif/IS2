@@ -81,7 +81,7 @@ static int files(void) {
     ask[0] = first; request(5, ask, 4, at, 4);
     ask[0] = 0x78000; request(4, ask, 12, at, 4);
     ps2_print(first >= 0x10000 && at[0] == first ? "iop memory ok\n" : "iop memory FAILED\n");
-    return fd > 0 && got == 16 && data[0] == 0x07070707u && !found && size == 100 && kind == 2 && none == -2 && entries > 40
+    return fd > 0 && got == 16 && data[0] == 0x07070707u && found == 1 && size == 100 && kind == 2 && none == -2 && entries > 40
         && first >= 0x10000 && at[0] == first;
 }
 

@@ -102,6 +102,15 @@ int main(void) {
     REG32(0x1000B400) = 0x105; while (REG32(0x1000B400) & 0x100) {}
     SHOW("the second part came from the next tag", REG32(0x1000B410) == (unsigned)(unsigned long)tex + 16);
 
+    // A chain to the scratchpad with its tags: the end tag gets there too, though it has no data.
+    static u64 packed[6] __attribute__((aligned(16)));
+    packed[0] = 1 | 1ull << 28 | (u64)0x1111 << 32; packed[1] = 0; packed[2] = 0x2222; packed[3] = 0;   // CNT, one quadword
+    packed[4] = 7ull << 28 | (u64)0x3333 << 32; packed[5] = 0;                                             // END
+    for (int i = 0; i < 16; ++i) spr[i] = 0;
+    REG32(0x1000D480) = 0x100; REG32(0x1000D430) = (unsigned)(unsigned long)packed; REG32(0x1000D420) = 0; REG32(0x1000D400) = 0x144;
+    while (REG32(0x1000D400) & 0x100) {}
+    SHOW("tags in the scratchpad", spr[1] == 0x1111 && spr[4] == 0x2222 && spr[8] == 0x70000000 && spr[9] == 0x3333);
+
     // Stall control: a transfer to VIF1 waits for what fromSPR still has to bring.
     static unsigned late[32] __attribute__((aligned(16)));
     for (int i = 0; i < 32; ++i) { late[i] = 0; spr[i] = 0; }

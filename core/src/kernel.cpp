@@ -579,6 +579,22 @@ std::string System::threadReport() {
             ++shown;
         }
     }
+    // The main thread in more detail: the functions it called last, and its stack.
+    if (threads_.size() > 1 && threads_[1].used && threads_[1].status != kDormant) {
+        const auto& g = currentThread_ == 1 && !idle_ ? cpu_.gpr : threads_[1].ctx.gpr;
+        const uint32_t ra = static_cast<uint32_t>(g[31].lo) & ~3u;
+        std::vector<uint32_t> told;
+        for (uint32_t a = ra - 8; a >= ra - 128 && told.size() < 6; a -= 4) {
+            const uint8_t* p = bus_.hostPointer(a, 4);
+            uint32_t w = 0;
+            if (p) std::memcpy(&w, p, 4);
+            const uint32_t to = (a & 0xF0000000u) | (w & 0x3FFFFFF) << 2;
+            if ((w >> 26) != 3 || std::find(told.begin(), told.end(), to) != told.end()) continue;
+            told.push_back(to);
+            code("  calls", to, 0, 256);
+        }
+        code("  stack", static_cast<uint32_t>(g[29].lo) - 64, 0, 256);
+    }
     out += "the EE was at, oldest first (address<-caller/thread, * in a handler):";
     for (uint32_t i = 0; i < 32; ++i) {
         const Slice& t = trail_[(trailPos_ + i) & 31];
@@ -1330,7 +1346,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             DiscFile f;
             if (std::string rom = romFile(lower); !rom.empty()) {
-                const int fd = nextEeFd_++;
+                const int fd = freeEeFd();
                 eeFiles_[fd] = EeFile{0, static_cast<uint32_t>(rom.size()), 0, rom};
                 emit("[file] open(\"" + name + "\") ok\n");
                 result(fd);
@@ -1342,7 +1358,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
                 result(-2);                             // ENOENT
                 return true;
             }
-            const int fd = nextEeFd_++;
+            const int fd = freeEeFd();
             eeFiles_[fd] = EeFile{f.lba, f.size, 0, {}};
             if (fileLogged_ < 80) { ++fileLogged_; emit("[file] open(\"" + name + "\") ok\n"); }
             result(fd);
@@ -1404,8 +1420,11 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             DiscFile f;
             const bool ok = onDisc(name, f);
             say("getstat(\"" + name + (ok ? "\") ok" : "\") failed"));
-            if (ok && arg(0)) writeStat(arg(0), f);
-            result(ok ? 0 : -2);
+            if (ok && arg(0)) {
+                writeStat(arg(0), f);
+                if (sce) for (uint32_t i = 40; i < 64; i += 4) bus_.write32(arg(0) + i, 0);
+            }
+            result(ok ? 1 : -2);                        // the disc's driver says 1, not 0 (Shadow of the Colossus checks)
             return true; }
         case 9: {                                       // dopen(name)
             const std::string name = pathFrom(0, 3);
@@ -1413,7 +1432,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             const bool ok = onDisc(name, f) && f.isDirectory;
             say("dopen(\"" + name + (ok ? "\") ok" : "\") failed"));
             if (!ok) { result(-2); return true; }
-            const int fd = nextEeFd_++;
+            const int fd = freeEeFd();
             eeDirs_[fd] = EeDir{iso_->list(f), 0};
             result(fd);
             return true; }
@@ -1432,7 +1451,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
                 for (uint32_t i = 40; i < nameAt - to; i += 4) bus_.write32(to + i, 0);
                 for (uint32_t i = 0; i < 256; ++i) bus_.write8(nameAt + i, i < 255 && i < f.name.size() ? static_cast<uint8_t>(f.name[i]) : 0);
             }
-            result(static_cast<int32_t>(f.name.size()));
+            result(1);                                  // one more
             return true; }
         default:
             if (std::find(fileCallsLogged_.begin(), fileCallsLogged_.end(), fn) == fileCallsLogged_.end()) {
@@ -1854,8 +1873,10 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         vsyncCsrPtr_ = arg(1);
         break;
     case 0x74: {                                        // SetSyscall(index, address)
-        uint32_t index = static_cast<uint32_t>(std::abs(static_cast<int32_t>(arg(0)))) & 0xFF;
-        uint32_t fn = arg(1);
+        // Sony's library also patches the kernel's own code this way, with an index far outside the table
+        // (a jump instruction, not a handler). That code isn't here: nothing to patch.
+        const uint32_t index = arg(0), fn = arg(1);
+        if (index > 0xFF) break;
         bus_.write32(kSyscallTable + index * 4, fn ? fn : stubFor(static_cast<int32_t>(index)));
         char buf[96];
         std::snprintf(buf, sizeof buf, "[kernel] game installed its own syscall 0x%X at 0x%08X\n", index, fn);

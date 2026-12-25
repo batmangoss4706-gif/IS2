@@ -438,7 +438,8 @@ private:
     struct EeDir { std::vector<DiscFile> files; size_t next; };
     std::map<int, EeDir> eeDirs_;                    // folders being read
     std::vector<uint32_t> fileCallsLogged_;
-    int nextEeFd_ = 3, fileLogged_ = 0;
+    int fileLogged_ = 0;
+    int freeEeFd() const { int fd = 3; while (eeFiles_.count(fd) || eeDirs_.count(fd)) ++fd; return fd; }   // the lowest free one, as on the console
 public:
     // Host time spent per part (seconds), for finding what to speed up.
     // wait = EE thread time spent waiting for the VU1 thread to catch up.

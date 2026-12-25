@@ -286,10 +286,8 @@ void System::dmaStart(int ch) {
             break; }
         default: end = true; break;                                                 // end
         }
+        if (ch == 9 && tte) dmaDeliver(ch, tp, 1);                                  // toSPR copies the tag too, also one without data (Vice City's end mark)
         if (qwc) {
-            if (ch == 9 && tte) {                                                   // toSPR copies the tag too
-                dmaDeliver(ch, tp, 1);
-            }
             if (id == 4) {                                                          // refs: may have to wait for its data
                 c.madr = dataAt; c.qwc = qwc;
                 if (dmaStalls(ch, true)) { c.tadr = next; return; }
