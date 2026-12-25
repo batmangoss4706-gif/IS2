@@ -385,7 +385,7 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
         return true;
     }
     switch (addr) {
-    case 0x1000E000: dmaCtrl_ = static_cast<uint32_t>(v); return true;
+    case 0x1000E000: dmaCtrl_ = static_cast<uint32_t>(v); dmaStallMoved(); return true;   // (stall control may be off now)
     case 0x1000E020: dmaPcr_ = static_cast<uint32_t>(v); return true;
     case 0x1000E030: dmaSqwc_ = static_cast<uint32_t>(v); return true;
     case 0x1000E040: dmaRbsr_ = static_cast<uint32_t>(v); return true;

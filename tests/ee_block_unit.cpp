@@ -80,9 +80,9 @@ bool same(const EE& a, const EE& b, std::string& why) {
     if (a.pc != b.pc || a.nextPc != b.nextPc) { std::snprintf(buf, sizeof buf, "pc %08x/%08x vs %08x/%08x", a.pc, a.nextPc, b.pc, b.nextPc); why = buf; return false; }
     if (a.hi.lo != b.hi.lo || a.lo.lo != b.lo.lo || a.hi.hi != b.hi.hi || a.lo.hi != b.lo.hi) { why = "hi/lo"; return false; }
     if (a.sa != b.sa) { why = "sa"; return false; }
-    if (std::memcmp(a.fpr, b.fpr, sizeof a.fpr) || a.acc != b.acc || a.fcr31 != b.fcr31) { why = "fpu"; return false; }
+    if (std::memcmp(a.fpr, b.fpr, sizeof a.fpr) || std::memcmp(&a.acc, &b.acc, 4) || a.fcr31 != b.fcr31) { why = "fpu"; return false; }
     if (std::memcmp(a.vu0.vf, b.vu0.vf, sizeof a.vu0.vf) || std::memcmp(a.vu0.vi, b.vu0.vi, sizeof a.vu0.vi) ||
-        std::memcmp(a.vu0.acc, b.vu0.acc, sizeof a.vu0.acc) || a.vu0.q != b.vu0.q || a.vu0.clip != b.vu0.clip) { why = "vu0"; return false; }
+        std::memcmp(a.vu0.acc, b.vu0.acc, sizeof a.vu0.acc) || std::memcmp(&a.vu0.q, &b.vu0.q, 4) || a.vu0.clip != b.vu0.clip) { why = "vu0"; return false; }
     if (std::memcmp(a.cop0, b.cop0, sizeof a.cop0)) { why = "cop0"; return false; }
     if (a.instructionCount != b.instructionCount) {
         std::snprintf(buf, sizeof buf, "cycles %llu vs %llu", (unsigned long long)a.instructionCount, (unsigned long long)b.instructionCount);

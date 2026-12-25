@@ -391,7 +391,7 @@ void Spu2::stepEnvelope(int core, int v) {
     default: return;
     }
     uint32_t counterInc = 0x8000u >> std::max(0, shift - 11);
-    int32_t levelInc = step << std::max(0, 11 - shift);
+    int32_t levelInc = step * (1 << std::max(0, 11 - shift));
     if (exp) {
         if (!decr && vc.level > 0x6000) counterInc >>= 2;
         if (decr) levelInc = static_cast<int16_t>((levelInc * vc.level) >> 15);

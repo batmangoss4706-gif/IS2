@@ -209,8 +209,7 @@ void System::dmaStart(int ch) {
         if (feeds) dmaStadr_ = c.madr;                             // stall address follows the source
         dmaFinish(ch);
         if (feeds) dmaStallMoved();
-        if (ring) {
-            const int drain = mfifoChannel();
+        if (const int drain = mfifoChannel(); ring && drain >= 0) {
             if ((dma_[drain].chcr & 0x100) && !vifFull(drain)) mfifoDrain(drain);
         }
         return;
