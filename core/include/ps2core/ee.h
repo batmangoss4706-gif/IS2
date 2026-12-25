@@ -57,6 +57,10 @@ public:
     float    acc = 0.f;        // FPU accumulator
     uint32_t fcr31 = 0;
 
+    uint64_t countZero_ = 0;                 // when COP0's Count was 0
+    uint32_t perfCount(int n) const;
+    void perfWrite(uint32_t op, uint32_t v);
+    uint64_t perfBase_[2] = {}, perfStart_ = 0;
     uint64_t instructionCount = 0;           // EE cycles
     // Cycles each instruction takes, in eighths (8 = 1 cycle). Real R5900 code averages
     // well above one cycle per instruction (cache misses, stalls); a higher rate gives
@@ -72,7 +76,7 @@ public:
         float q = 0.f, i = 0.f;
         uint32_t r = 0x3F800000u;  // random register (23-bit mantissa)
         uint32_t status = 0, mac = 0, clip = 0;
-        uint32_t cmsar0 = 0, fbrst = 0;
+        uint32_t cmsar0 = 0, cmsar1 = 0, tpc = 0;
     } vu0;
     // Whether anything the game runs looks at VU0's MAC/status flags. Until such code turns up
     // the block engine doesn't work them out (most games never read them).

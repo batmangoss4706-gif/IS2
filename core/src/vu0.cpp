@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include "ps2core/ee.h"
+#include "ps2core/ps2float.h"
 
 namespace ps2 {
 
@@ -40,7 +41,6 @@ inline float vuMaxMin(float a, float b, bool wantMax) {
     const int64_t kb = (ub & 0x80000000u) ? -static_cast<int64_t>(ub & 0x7FFFFFFFu) : static_cast<int64_t>(ub);
     return wantMax ? (ka >= kb ? a : b) : (ka <= kb ? a : b);
 }
-inline float bitsf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return vclamp(f); }
 inline uint64_t sext32(uint32_t v) { return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v))); }
 }
 
@@ -69,8 +69,12 @@ void EE::execCop2(uint32_t op) {
             case 20: val = v.r & 0x7FFFFF; break;
             case 21: val = fbits(v.i); break;
             case 22: val = fbits(v.q); break;
+            case 19: val = 0x2E30; break;               // the unit's revision
+            case 26: val = v.tpc; break;                // where the last program stopped
             case 27: val = v.cmsar0; break;
-            case 28: val = v.fbrst; break;
+            case 31: val = v.cmsar1; break;
+            case 24: val = 0x0C0C; break;               // (what the console answers for it)
+            case 28: val = 0; break;                    // FBRST: the reset bits don't stay
             case 29: val = 0; break;                    // VPU_STAT: VU0/VU1 idle
             default: val = 0; break;
         }
@@ -91,11 +95,12 @@ void EE::execCop2(uint32_t op) {
             case 17: break;                             // MAC flags are read-only
             case 18: v.clip = val & 0xFFFFFF; break;
             case 20: v.r = 0x3F800000u | (val & 0x7FFFFF); break;
-            case 21: v.i = bitsf(val); break;
-            case 22: v.q = bitsf(val); break;
+            case 21: std::memcpy(&v.i, &val, 4); break;
+            case 22: std::memcpy(&v.q, &val, 4); break;
             case 27: v.cmsar0 = val & 0xFFFF; break;
-            case 28: v.fbrst = val & 0x0C0C; break;     // reset bits act immediately; nothing to reset yet
+            case 28: break;                             // FBRST: resets act at once; programs here have ended by now
             case 31:                                    // CMSAR1: starts VU1
+                v.cmsar1 = val & 0xFFFF;
                 if (onVu1Micro) onVu1Micro((val & 0xFFFF) * 8);
                 break;
             default: break;
@@ -337,14 +342,10 @@ void EE::vu0Macro(uint32_t op) {
         if (!pre && ireg) v.vi[ireg] = static_cast<uint16_t>(v.vi[ireg] + 1);
         return; }
     case 0x38: {                                        // VDIV Q = fs.fsf / ft.ftf
-        const float a = S[(op >> 21) & 3], b = T[(op >> 23) & 3];
-        v.q = b == 0.f ? ((std::signbit(a) != std::signbit(b)) ? -FLT_MAX : FLT_MAX) : vclamp(a / b);
+        v.q = fpu::vuDiv(S[(op >> 21) & 3], T[(op >> 23) & 3], v.status);
         return; }
-    case 0x39: v.q = vclamp(std::sqrt(std::fabs(T[(op >> 23) & 3]))); return;     // VSQRT
-    case 0x3A: {                                        // VRSQRT Q = fs.fsf / sqrt(ft.ftf)
-        const float a = S[(op >> 21) & 3], b = std::sqrt(std::fabs(T[(op >> 23) & 3]));
-        v.q = b == 0.f ? (std::signbit(a) ? -FLT_MAX : FLT_MAX) : vclamp(a / b);
-        return; }
+    case 0x39: v.q = fpu::vuRoot(T[(op >> 23) & 3], v.status); return;                                // VSQRT
+    case 0x3A: v.q = fpu::vuDivRoot(S[(op >> 21) & 3], T[(op >> 23) & 3], v.status); return;          // VRSQRT Q = fs.fsf / sqrt(ft.ftf)
     case 0x3B: return;                                  // VWAITQ
     case 0x3C: {                                        // VMTIR it, fs.fsf
         const uint32_t it = (op >> 16) & 15;

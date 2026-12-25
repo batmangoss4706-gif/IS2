@@ -45,10 +45,10 @@ uint8_t* Bus::resolve(uint32_t addr, uint32_t size, bool write) {
         }
         return nullptr;
     }
-    if ((phys & 0xFFFFF000u) == 0x11000000u) return vu0Code.data() + (phys & 0xFFF);   // VU0 micro memory
+    if ((phys & 0xFFFFF000u) == 0x11000000u) { if (onVuCode) onVuCode(0); return vu0Code.data() + (phys & 0xFFF); }   // VU0 micro memory
     if ((phys & 0xFFFFF000u) == 0x11004000u) return vu0Data.data() + (phys & 0xFFF);   // VU0 data memory
     if ((phys & 0xFFFF8000u) == 0x11008000u && onVu1Access) onVu1Access();
-    if ((phys & 0xFFFFC000u) == 0x11008000u) return vu1Code.data() + (phys & 0x3FFF);  // VU1 micro memory
+    if ((phys & 0xFFFFC000u) == 0x11008000u) { if (onVuCode) onVuCode(1); return vu1Code.data() + (phys & 0x3FFF); }  // VU1 micro memory
     if ((phys & 0xFFFFC000u) == 0x1100C000u) return vu1Data.data() + (phys & 0x3FFF);  // VU1 data memory
     if (phys >= 0x1C000000u && phys < 0x1C000000u + kIopRamSize) {   // IOP RAM
         uint32_t off = phys - 0x1C000000u;

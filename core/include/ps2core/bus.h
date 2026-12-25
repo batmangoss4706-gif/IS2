@@ -71,6 +71,7 @@ public:
     std::function<bool(uint32_t addr, uint64_t value)> ioWrite;
     // Called before the CPU reads or writes VU1 micro/data memory directly.
     std::function<void()> onVu1Access;
+    std::function<void(int unit)> onVuCode;       // the EE is about to read or write a VU's program memory directly
 
     std::vector<uint8_t> ram;
     std::vector<uint8_t> scratch;

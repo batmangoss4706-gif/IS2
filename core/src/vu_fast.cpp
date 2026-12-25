@@ -13,6 +13,7 @@
 // Anything unusual (a branch in a delay slot, sticky status flags) goes to the
 // interpreter, which picks up from any block boundary.
 #include "ps2core/vu.h"
+#include "ps2core/ps2float.h"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -237,8 +238,11 @@ template <int Shift, bool Full> struct Ftoi {
 struct Abs { BODY { stv(at(c, op->d), sel((v4u)ldv(at(c, op->m)), (v4f)((v4u)ldv(at(c, op->s)) & 0x7FFFFFFFu), ldv(at(c, op->d)))); } };
 struct Clip {
     BODY {
-        const v4f s = ldv(at(c, op->s));
-        const float w = std::fabs(rdf(at(c, op->t)));
+        v4f s = ldv(at(c, op->s));
+        float w = std::fabs(rdf(at(c, op->t)));
+        // (exponent 255 would compare as "not a number")
+        if (__builtin_expect(orLanes((v4u)(((v4u)s & 0x7F800000u) == 0x7F800000u)) != 0, 0)) for (int k = 0; k < 4; ++k) s[k] = huge1(s[k]);
+        w = huge1(w);
         const v4f hi = {w, w, w, w}, lo = -hi;
         const v4u bh = {1, 4, 16, 0}, bl = {2, 8, 32, 0};
         const uint32_t f = orLanes(((v4u)(s > hi) & bh) | ((v4u)(s < lo) & bl));
@@ -299,16 +303,10 @@ struct Mfir { BODY { const int32_t v = static_cast<int16_t>(viAt(c, op->s));
 struct Loi { BODY { wr32(at(c, X::i), op->raw); } };
 // The divider writes `d`: Q itself when nothing looks at the old Q meanwhile, else the
 // pending value that Land copies when it is due.
-VU_INLINE void divide(const Op* op, VU* c, float a, float b) {
-    float v;
-    if (__builtin_expect(b == 0.0f, 0)) { v = (std::signbit(a) != std::signbit(b)) ? -FLT_MAX : FLT_MAX; c->status |= 0x20 | 0x800; }
-    else v = huge1(a / b);
-    std::memcpy(at(c, op->d), &v, 4);
-}
-struct Div { BODY { divide(op, c, rdf(at(c, op->s)), rdf(at(c, op->t))); } };
-struct Sqrt { BODY { const float v = huge1(std::sqrt(std::fabs(rdf(at(c, op->t))))); std::memcpy(at(c, op->d), &v, 4); } };
-struct Rsqrt { BODY { const float b = std::sqrt(std::fabs(rdf(at(c, op->t))));
-                      const float v = b == 0.0f ? FLT_MAX : huge1(rdf(at(c, op->s)) / b); std::memcpy(at(c, op->d), &v, 4); } };
+VU_INLINE void putQ(const Op* op, VU* c, float v) { std::memcpy(at(c, op->d), &v, 4); }
+struct Div { BODY { putQ(op, c, fpu::vuDiv(rdf(at(c, op->s)), rdf(at(c, op->t)), c->status)); } };
+struct Sqrt { BODY { putQ(op, c, fpu::vuRoot(rdf(at(c, op->t)), c->status)); } };
+struct Rsqrt { BODY { putQ(op, c, fpu::vuDivRoot(rdf(at(c, op->s)), rdf(at(c, op->t)), c->status)); } };
 struct Land { BODY { wr32(at(c, op->d), rd32(at(c, op->s))); } };                               // Q / P arrive
 struct SaveVi { BODY { viAt(c, X::viOld) = viAt(c, op->s); } };
 struct Slow { BODY { X::lowerSlow(c, op->raw); } };                                             // rare ops, as in the interpreter
@@ -843,7 +841,7 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
                            else if (m) add(h1<IswN>, 0, viOff(is), viOff(it), mo);
                            break;
                 case 0x41: if (it && m) { add(h1<Splat>, vfOff(it), X::r, 0, mo); newVec(15); } break;
-                case 0x64: if (it && m) { add(h1<Splat>, vfOff(it), X::p, 0, mo); newVec(15); } break;
+                case 0x64: if (it && m) { add(h1<Splat>, vfOff(it), X::p, 0, mo); newVec(0); } break;
                 case 0x68: if (it & 15) add(h1<Top>, viOff(it)); break;
                 case 0x69: if (it & 15) add(h1<Itop>, viOff(it)); break;
                 case 0x6C: add(hKick, 0, viOff(is)); break;

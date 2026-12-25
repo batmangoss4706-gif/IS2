@@ -26,6 +26,7 @@ System::System() : cpu_(bus_) {
     bus_.ioRead = [this](uint32_t a, uint64_t& v) { return ioRead(a, v); };
     bus_.ioWrite = [this](uint32_t a, uint64_t v) { return ioWrite(a, v); };
     bus_.onVu1Access = [this]() { vuSync(kVsVu1Mem); };          // the EE looks at VU1 memory: let the VU1 thread catch up
+    bus_.onVuCode = [this](int unit) { VU* v = unit ? vu1_.get() : vu0Micro_.get(); if (v) v->codeChanged(); };
     if (const char* c = std::getenv("PS2_EE_CPI")) cpu_.cycleRate8 = static_cast<uint32_t>(std::max(8.0, std::atof(c) * 8));
     if (const char* fs = std::getenv("PS2_FRAMESKIP")) frameSkip_ = fs[0] == '1';
     if (const char* bh = std::getenv("PS2_BEHIND")) setBehind(bh[0] == '1');            // test: always skip every second frame

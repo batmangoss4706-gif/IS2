@@ -12,6 +12,7 @@
 // drop those blocks: their first record then leads to a fresh translation, so links from
 // other blocks stay valid.
 #include "ps2core/ee.h"
+#include "ps2core/ps2float.h"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -205,44 +206,33 @@ struct Divu { BODY {
     wr<uint64_t>(e, X::lo, sext(q)); wr<uint64_t>(e, X::hi, sext(r)); } };
 
 // ---- FPU ----
-// No infinities, NaNs or denormals: exponent 255 is held at +-FLT_MAX, exponent 0 is zero.
-EE_INLINE bool oddExp(uint32_t u) { return ((u + 0x00800000u) & 0x7F800000u) <= 0x00800000u; }
-EE_INLINE float operand(uint32_t u) {
-    if (__builtin_expect(oddExp(u), 0)) u = (u & 0x7F800000u) ? ((u & 0x80000000u) | 0x7F7FFFFFu) : (u & 0x80000000u);
+// The arithmetic itself is in ps2float.h.
+EE_INLINE float operand(uint32_t u) {               // for VU0: exponent 255 held at +-FLT_MAX, exponent 0 is zero
+    if (__builtin_expect(((u + 0x00800000u) & 0x7F800000u) <= 0x00800000u, 0)) u = (u & 0x7F800000u) ? ((u & 0x80000000u) | 0x7F7FFFFFu) : (u & 0x80000000u);
     float f; std::memcpy(&f, &u, 4); return f;
 }
-EE_INLINE void result(EE* e, uint32_t off, float f) {
-    uint32_t u; std::memcpy(&u, &f, 4);
-    if (__builtin_expect((u & 0x7F800000u) == 0x7F800000u, 0)) u = (u & 0x80000000u) | 0x7F7FFFFFu;
-    wr<uint32_t>(e, off, u);
-}
-#define FS operand(S32)
-#define FT operand(T32)
-#define FA operand(rd<uint32_t>(e, X::acc))
-#define FPU(name, expr) struct name { BODY { result(e, op->d, (expr)); } }
-FPU(AddS, FS + FT);
-FPU(SubS, FS - FT);
-FPU(MulS, FS * FT);
-FPU(MaddS, FA + FS * FT);
-FPU(MsubS, FA - FS * FT);
-struct DivS { BODY { const float a = FS, b = FT;
-                     result(e, op->d, b == 0.f ? (std::signbit(a) != std::signbit(b) ? -FLT_MAX : FLT_MAX) : a / b); } };
-struct SqrtS { BODY { wr<float>(e, op->d, std::sqrt(std::fabs(FT))); } };
-struct AbsS { BODY { wr<float>(e, op->d, std::fabs(FS)); } };
-struct MovS { BODY { wr<float>(e, op->d, FS); } };
-struct NegS { BODY { wr<float>(e, op->d, -FS); } };
-struct MaxS { BODY { const float a = FS, b = FT; wr<float>(e, op->d, a > b ? a : b); } };
-struct MinS { BODY { const float a = FS, b = FT; wr<float>(e, op->d, a < b ? a : b); } };
-struct CvtW { BODY { const float a = FS;
-                     wr<int32_t>(e, op->d, a >= 2147483648.0f ? std::numeric_limits<int32_t>::max()
-                                         : a <= -2147483648.0f ? std::numeric_limits<int32_t>::min() : static_cast<int32_t>(a)); } };
+#define FA rd<uint32_t>(e, X::acc)
+#define FPU(name, expr) struct name { BODY { wr<uint32_t>(e, op->d, (expr)); } }
+FPU(AddS, fpu::add(S32, T32));
+FPU(SubS, fpu::sub(S32, T32));
+FPU(MulS, fpu::mul(S32, T32));
+FPU(MaddS, fpu::madd(FA, S32, T32));
+FPU(MsubS, fpu::madd(FA, S32, T32, fpu::kSign));
+FPU(DivS, fpu::div(S32, T32, e->fcr31));
+FPU(SqrtS, fpu::root(T32, e->fcr31));
+FPU(AbsS, S32 & fpu::kMost);                       // these four only move bits: a register may hold a whole number
+FPU(MovS, S32);
+FPU(NegS, S32 ^ fpu::kSign);
+FPU(MaxS, fpu::most(S32, T32));
+FPU(MinS, fpu::least(S32, T32));
+FPU(CvtW, fpu::toWord(S32));
 struct CvtS { BODY { wr<float>(e, op->d, static_cast<float>(rd<int32_t>(e, op->s))); } };
 struct Mfc1 { BODY { wr<uint64_t>(e, op->d, sext(S32)); } };
 struct Mtc1 { BODY { wr<uint32_t>(e, op->d, S32); } };
 EE_INLINE void setCond(EE* e, bool c) { e->fcr31 = (e->fcr31 & ~(1u << 23)) | (static_cast<uint32_t>(c) << 23); }
-struct CLt { BODY { setCond(e, FS < FT); } };
-struct CLe { BODY { setCond(e, FS <= FT); } };
-struct CEq { BODY { setCond(e, FS == FT); } };
+struct CLt { BODY { setCond(e, fpu::less(S32, T32)); } };
+struct CLe { BODY { setCond(e, !fpu::less(T32, S32)); } };
+struct CEq { BODY { setCond(e, fpu::same(S32, T32)); } };
 
 // ---- memory ----
 // RAM through any of its mirrors is handled here, the rest (scratchpad, hardware) by the bus.
@@ -379,7 +369,7 @@ template <bool Sub> struct VOuter { BODY {
     wr<U4>(e, op->d, result4(r)); wr<uint32_t>(e, op->d + 12u, keep); } };
 struct VClip { BODY {
     const V4 a = operand4(rd<U4>(e, op->s));
-    const float w = std::fabs(FT);
+    const float w = std::fabs(operand(T32));
     const uint32_t c = static_cast<uint32_t>(a[0] > w) | static_cast<uint32_t>(a[0] < -w) << 1 | static_cast<uint32_t>(a[1] > w) << 2 |
                        static_cast<uint32_t>(a[1] < -w) << 3 | static_cast<uint32_t>(a[2] > w) << 4 | static_cast<uint32_t>(a[2] < -w) << 5;
     wr<uint32_t>(e, X::clip, ((rd<uint32_t>(e, X::clip) << 6) | c) & 0xFFFFFFu); } };

@@ -1,4 +1,5 @@
 #include "ps2core/ee.h"
+#include "ps2core/ps2float.h"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -16,12 +17,6 @@ inline int32_t  IMM(uint32_t op) { return static_cast<int16_t>(op & 0xFFFF); }
 inline uint32_t UIMM(uint32_t op) { return op & 0xFFFF; }
 inline uint64_t sext32(uint32_t v) { return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v))); }
 
-// The R5900 FPU is not IEEE: it has no infinities or NaNs and clamps to +-FLT_MAX.
-inline float clampf(float f) {
-    if (std::isnan(f)) return std::signbit(f) ? -FLT_MAX : FLT_MAX;
-    if (std::isinf(f)) return f > 0 ? FLT_MAX : -FLT_MAX;
-    return f;
-}
 // PS2 floats have no infinities, NaNs or denormals: exponent 255 is an ordinary (huge)
 // number and exponent 0 is zero. Operands read from registers that were loaded with raw
 // bits (LWC1, LQC2, MTC1, VIF unpacks) go through this before arithmetic, like on hardware.
@@ -46,6 +41,7 @@ void EE::reset(uint32_t entry) {
     for (auto& r : gpr) r = {};
     hi = lo = {};
     sa = 0;
+    countZero_ = perfStart_ = 0; perfBase_[0] = perfBase_[1] = 0;
     for (auto& c : cop0) c = 0;
     cop0[15] = 0x00002E20; // PRId: R5900
     cop0[12] = 0x00010001; // Status: interrupts enabled (IE, EIE), as the kernel starts user threads
@@ -321,8 +317,8 @@ __attribute__((always_inline)) inline void EE::execSpecial(uint32_t op) {
     case 0x25: rd.lo = s | t; break;                                                          // OR
     case 0x26: rd.lo = s ^ t; break;                                                          // XOR
     case 0x27: rd.lo = ~(s | t); break;                                                       // NOR
-    case 0x28: rd.lo = sa; break;                                                             // MFSA
-    case 0x29: sa = s; break;                                                                 // MTSA
+    case 0x28: rd.lo = sa & 15; break;                                                             // MFSA
+    case 0x29: sa = s & 15; break;                                                                 // MTSA
     case 0x2A: rd.lo = static_cast<int64_t>(s) < static_cast<int64_t>(t); break;              // SLT
     case 0x2B: rd.lo = s < t; break;                                                          // SLTU
     case 0x2C:                                                                                // DADD
@@ -550,14 +546,31 @@ void EE::execRegimm(uint32_t op) {
     }
 }
 
+// The two performance counters. Whatever they are told to count, they count cycles.
+uint32_t EE::perfCount(int n) const {
+    const uint32_t set = cop0[25] >> (n ? 10 : 0), event = (set >> 5) & 31;
+    const bool runs = (cop0[25] >> 31) && (set & 0x1C) && event && event != 16;
+    return static_cast<uint32_t>(perfBase_[n] + (runs ? instructionCount - perfStart_ : 0));
+}
+
+void EE::perfWrite(uint32_t op, uint32_t v) {
+    for (int n = 0; n < 2; ++n) perfBase_[n] = perfCount(n);
+    perfStart_ = instructionCount;
+    if (op & 1) perfBase_[(op >> 1) & 1] = v;
+    else if (!((op >> 1) & 31)) cop0[25] = v & 0x800FFBFEu;
+}
+
 void EE::execCop0(uint32_t op) {
     switch (RS(op)) {
     case 0x00: {                                                                             // MFC0
         uint32_t r = RD(op);
-        uint32_t v = (r == 9) ? static_cast<uint32_t>(instructionCount) : cop0[r];
+        uint32_t v = (r == 9) ? static_cast<uint32_t>(instructionCount - countZero_) : cop0[r];
+        if (r == 25) v = (op & 1) ? perfCount((op >> 1) & 1) : cop0[25];                      // MFPC / MFPS
         gpr[RT(op)].lo = sext32(v);
         break; }
     case 0x04:                                                                               // MTC0
+        if (RD(op) == 9) { countZero_ = instructionCount - static_cast<uint32_t>(gpr[RT(op)].lo); break; }
+        if (RD(op) == 25) { perfWrite(op, static_cast<uint32_t>(gpr[RT(op)].lo)); break; }    // MTPC / MTPS
         cop0[RD(op)] = static_cast<uint32_t>(gpr[RT(op)].lo);
         if (RD(op) == 12 && onInterruptEnable) onInterruptEnable();
         break;
@@ -601,9 +614,9 @@ void EE::execCop1(uint32_t op) {
     const uint32_t ft = RT(op), fs = RD(op), fd = SA(op);
     switch (fmt) {
     case 0x00: gpr[ft].lo = sext32(fbits(fpr[fs])); return;                                  // MFC1
-    case 0x02: gpr[ft].lo = sext32(fs == 31 ? fcr31 : (fs == 0 ? 0x2E00u : 0u)); return;     // CFC1
+    case 0x02: gpr[ft].lo = sext32(fpu::readControl(fs, fcr31)); return;                    // CFC1
     case 0x04: fpr[fs] = bitsf(static_cast<uint32_t>(gpr[ft].lo)); return;                   // MTC1
-    case 0x06: if (fs == 31) fcr31 = static_cast<uint32_t>(gpr[ft].lo); return;              // CTC1
+    case 0x06: if (fs == 31) fcr31 = static_cast<uint32_t>(gpr[ft].lo) & 0x0083C078u; return;              // CTC1
     case 0x08: {                                                                             // BC1F/BC1T/BC1FL/BC1TL
         bool c = (fcr31 & kFcrCond) != 0;
         switch (ft) {
@@ -621,19 +634,18 @@ void EE::execCop1(uint32_t op) {
     default: fail("unknown COP1 instruction", op); return;
     }
 
-    const float a = ps2operand(fpr[fs]), b = ps2operand(fpr[ft]);
-    const float accIn = ps2operand(acc);
+    const uint32_t s = fbits(fpr[fs]), t = fbits(fpr[ft]), sum = fbits(acc);
+    const float a = ps2operand(fpr[fs]);
     auto setCond = [&](bool c) { if (c) fcr31 |= kFcrCond; else fcr31 &= ~kFcrCond; };
-    switch (op & 0x3F) {
-    case 0x00: fpr[fd] = clampf(a + b); break;                                               // ADD.S
-    case 0x01: fpr[fd] = clampf(a - b); break;                                               // SUB.S
-    case 0x02: fpr[fd] = clampf(a * b); break;                                               // MUL.S
-    case 0x03: fpr[fd] = b == 0.f ? (std::signbit(a) != std::signbit(b) ? -FLT_MAX : FLT_MAX)
-                                  : clampf(a / b); break;                                    // DIV.S
-    case 0x04: fpr[fd] = std::sqrt(std::fabs(b)); break;                                     // SQRT.S
-    case 0x05: fpr[fd] = std::fabs(a); break;                                                // ABS.S
-    case 0x06: fpr[fd] = a; break;                                                           // MOV.S
-    case 0x07: fpr[fd] = -a; break;                                                          // NEG.S
+    switch (op & 0x3F) {                                                                     // (the arithmetic is in ps2float.h)
+    case 0x00: fpr[fd] = bitsf(fpu::add(s, t)); break;                                       // ADD.S
+    case 0x01: fpr[fd] = bitsf(fpu::sub(s, t)); break;                                       // SUB.S
+    case 0x02: fpr[fd] = bitsf(fpu::mul(s, t)); break;                                       // MUL.S
+    case 0x03: fpr[fd] = bitsf(fpu::div(s, t, fcr31)); break;                                // DIV.S
+    case 0x04: fpr[fd] = bitsf(fpu::root(t, fcr31)); break;                                  // SQRT.S
+    case 0x05: fpr[fd] = bitsf(s & fpu::kMost); break;                                       // ABS.S
+    case 0x06: fpr[fd] = bitsf(s); break;                                                    // MOV.S
+    case 0x07: fpr[fd] = bitsf(s ^ fpu::kSign); break;                                       // NEG.S
     // ROUND/TRUNC/CEIL/FLOOR.W.S are not R5900 instructions (games use CVT.W.S),
     // but standard MIPS compilers emit them, so homebrew built with clang needs them.
     case 0x0C: case 0x0D: case 0x0E: case 0x0F: {
@@ -643,29 +655,23 @@ void EE::execCop1(uint32_t op) {
                   : r <= -2147483648.0f ? std::numeric_limits<int32_t>::min() : static_cast<int32_t>(r);
         fpr[fd] = bitsf(static_cast<uint32_t>(v));
         break; }
-    case 0x16: fpr[fd] = clampf(a / std::sqrt(std::fabs(b))); break;                         // RSQRT.S
-    case 0x18: acc = clampf(a + b); break;                                                   // ADDA.S
-    case 0x19: acc = clampf(a - b); break;                                                   // SUBA.S
-    case 0x1A: acc = clampf(a * b); break;                                                   // MULA.S
-    case 0x1C: fpr[fd] = clampf(accIn + a * b); break;                                         // MADD.S
-    case 0x1D: fpr[fd] = clampf(accIn - a * b); break;                                         // MSUB.S
-    case 0x1E: acc = clampf(accIn + a * b); break;                                             // MADDA.S
-    case 0x1F: acc = clampf(accIn - a * b); break;                                             // MSUBA.S
-    case 0x24: {                                                                             // CVT.W.S (truncates, saturates)
-        int32_t v;
-        if (a >= 2147483648.0f) v = std::numeric_limits<int32_t>::max();
-        else if (a <= -2147483648.0f) v = std::numeric_limits<int32_t>::min();
-        else v = static_cast<int32_t>(a);
-        fpr[fd] = bitsf(static_cast<uint32_t>(v));
-        break; }
-    case 0x28: fpr[fd] = a > b ? a : b; break;                                               // MAX.S
-    case 0x29: fpr[fd] = a < b ? a : b; break;                                               // MIN.S
+    case 0x16: fpr[fd] = bitsf(fpu::divRoot(s, t, fcr31)); break;                            // RSQRT.S
+    case 0x18: acc = bitsf(fpu::add(s, t)); break;                                           // ADDA.S
+    case 0x19: acc = bitsf(fpu::sub(s, t)); break;                                           // SUBA.S
+    case 0x1A: acc = bitsf(fpu::mul(s, t)); break;                                           // MULA.S
+    case 0x1C: fpr[fd] = bitsf(fpu::madd(sum, s, t)); break;                                 // MADD.S
+    case 0x1D: fpr[fd] = bitsf(fpu::madd(sum, s, t, fpu::kSign)); break;                     // MSUB.S
+    case 0x1E: acc = bitsf(fpu::madd(sum, s, t)); break;                                     // MADDA.S
+    case 0x1F: acc = bitsf(fpu::madd(sum, s, t, fpu::kSign)); break;                         // MSUBA.S
+    case 0x24: fpr[fd] = bitsf(fpu::toWord(s)); break;                                       // CVT.W.S (cuts off, saturates)
+    case 0x28: fpr[fd] = bitsf(fpu::most(s, t)); break;                                      // MAX.S
+    case 0x29: fpr[fd] = bitsf(fpu::least(s, t)); break;                                     // MIN.S
     // C.cond.S: bit 1 = equal, bit 2 = less. The R5900 has no NaNs, so the
     // "unordered" variants clang emits behave like the ordered ones.
     case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
     case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: case 0x3F: {
         uint32_t c = op & 0x3F;
-        setCond(((c & 4) && a < b) || ((c & 2) && a == b));
+        setCond(((c & 4) && fpu::less(s, t)) || ((c & 2) && fpu::same(s, t)));
         break; }
     default: fail("unknown COP1.S instruction", op); break;
     }

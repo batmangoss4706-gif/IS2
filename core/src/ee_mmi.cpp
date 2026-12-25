@@ -249,6 +249,9 @@ void EE::execMmi(uint32_t op) {
         case 0x11: case 0x15: {                                           // PHMADH / PHMSBH
             auto p = [&](int i) { return int32_t(s.sh(i)) * int32_t(t.sh(i)); };
             auto f = [&](int i) { return uint32_t(sub == 0x11 ? p(2 * i + 1) + p(2 * i) : p(2 * i + 1) - p(2 * i)); };
+            auto odd = [&](int i) { return sub == 0x11 ? uint32_t(p(2 * i + 1)) : ~uint32_t(p(2 * i + 1)); };    // left over in the upper halves
+            L.set<uint32_t>(1, odd(0)); H.set<uint32_t>(1, odd(1));
+            L.set<uint32_t>(3, odd(2)); H.set<uint32_t>(3, odd(3));
             L.set<uint32_t>(0, f(0)); H.set<uint32_t>(0, f(1));
             L.set<uint32_t>(2, f(2)); H.set<uint32_t>(2, f(3));
             d.set<uint32_t>(0, f(0)); d.set<uint32_t>(1, f(1)); d.set<uint32_t>(2, f(2)); d.set<uint32_t>(3, f(3));

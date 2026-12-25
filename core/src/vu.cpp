@@ -1,5 +1,6 @@
 // VU micro mode interpreter (see vu.h).
 #include "ps2core/vu.h"
+#include "ps2core/ps2float.h"
 #include <algorithm>
 #include <array>
 #include <type_traits>
@@ -170,6 +171,19 @@ __attribute__((always_inline)) inline void VU::upper(uint32_t op, Pending& out) 
             // PS2 operand rules change nothing and the four lanes are plain float math.
             v4u oddv = oddMask(ld4u(S)) | oddMask(ld4u(b.data()));
             if constexpr (kind == 2 || kind == 3) oddv |= oddMask(ld4u(acc));
+            // VU0: the adder's lost bits matter (tri-Ace's games decode their data with them).
+            if (exactAdd_) {
+                for (int c = 0; c < 4; ++c) {
+                    const uint32_t x = fpu::asBits(ps2operand(S[c])), y = fpu::asBits(ps2operand(b[c]));
+                    uint32_t r;
+                    if constexpr (kind == 0) r = fpu::add(x, y);
+                    else if constexpr (kind == 1) r = fpu::sub(x, y);
+                    else if constexpr (kind == 6) r = fpu::mul(x, y);
+                    else r = fpu::madd(fpu::asBits(ps2operand(acc[c])), x, y, kind == 3 ? fpu::kSign : 0);
+                    out.v[c] = fpu::held(r);
+                }
+                return;
+            }
             const bool odd = orLanes(oddv) != 0;
             if (__builtin_expect(!odd, 1)) {
                 const v4f sv = ld4f(S), bv = ld4f(b.data());
@@ -261,14 +275,15 @@ __attribute__((always_inline)) inline void VU::upper(uint32_t op, Pending& out) 
         out.reg = ft; out.setsFlags = false; break;
     case 0x1E: apply(std::integral_constant<int, 6>{}, scalar(i)); toAcc(); break;            // MULAi
     case 0x1F: {                                               // CLIP fs.xyz against |ft.w|
-        const float w = std::fabs(T[3]);
+        const float w = std::fabs(ps2operand(T[3]));
+        const float held[3] = {ps2operand(S[0]), ps2operand(S[1]), ps2operand(S[2])};
         uint32_t f = 0;
-        if (S[0] > w) f |= 1;
-        if (S[0] < -w) f |= 2;
-        if (S[1] > w) f |= 4;
-        if (S[1] < -w) f |= 8;
-        if (S[2] > w) f |= 16;
-        if (S[2] < -w) f |= 32;
+        if (held[0] > w) f |= 1;
+        if (held[0] < -w) f |= 2;
+        if (held[1] > w) f |= 4;
+        if (held[1] < -w) f |= 8;
+        if (held[2] > w) f |= 16;
+        if (held[2] < -w) f |= 32;
         out.clipWrite = true;
         out.clipValue = f;
         out.setsFlags = false; break; }
@@ -340,16 +355,9 @@ __attribute__((always_inline)) inline void VU::lower(uint32_t op, uint32_t& next
         case 0x35: storeVec(viS(it), vf[fs]); backupVi(it); setVi(it, viS(it) + 1); break;   // SQI
         case 0x36: backupVi(is); setVi(is, viS(is) - 1); loadVec(ft, viS(is)); break;        // LQD
         case 0x37: backupVi(it); setVi(it, viS(it) - 1); storeVec(viS(it), vf[fs]); break;   // SQD
-        case 0x38: {                                                           // DIV
-            const float a = vf[fs][fsf], b = vf[ft][ftf];
-            if (b == 0.0f) { if (flagsStale_) resolveFlags(); qPending_ = (std::signbit(a) != std::signbit(b)) ? -FLT_MAX : FLT_MAX; status |= 0x20 | 0x800; }
-            else qPending_ = vclamp(a / b);
-            qWait_ = 7; break; }
-        case 0x39: qPending_ = vclamp(std::sqrt(std::fabs(vf[ft][ftf]))); qWait_ = 7; break;   // SQRT
-        case 0x3A: {                                                           // RSQRT
-            const float b = std::sqrt(std::fabs(vf[ft][ftf]));
-            qPending_ = b == 0.0f ? FLT_MAX : vclamp(vf[fs][fsf] / b);
-            qWait_ = 13; break; }
+        case 0x38: if (flagsStale_) resolveFlags(); qPending_ = fpu::vuDiv(vf[fs][fsf], vf[ft][ftf], status); qWait_ = 7; break;       // DIV
+        case 0x39: if (flagsStale_) resolveFlags(); qPending_ = fpu::vuRoot(vf[ft][ftf], status); qWait_ = 7; break;   // SQRT
+        case 0x3A: if (flagsStale_) resolveFlags(); qPending_ = fpu::vuDivRoot(vf[fs][fsf], vf[ft][ftf], status); qWait_ = 13; break;   // RSQRT
         case 0x3B: if (qWait_) { q = qPending_; qWait_ = 0; } break;           // WAITQ
         case 0x3C: backupVi(it); setVi(it, fbits(vf[fs][fsf]) & 0xFFFF); break;              // MTIR
         case 0x3D: if (ft) for (int c = 0; c < 4; ++c) if (field(mask, c)) {   // MFIR
@@ -378,22 +386,11 @@ __attribute__((always_inline)) inline void VU::lower(uint32_t op, uint32_t& next
         case 0x69: setVi(it, readItop ? readItop() : 0); break;                // XITOP
         case 0x6C: if (onXgkick) onXgkick(static_cast<uint32_t>(viS(is)) * 16); break;   // XGKICK
         // EFU (result in P after a latency)
-        case 0x70: { const float* s = vf[fs]; pPending_ = vclamp(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]); pWait_ = 11; break; }   // ESADD
-        case 0x71: { const float* s = vf[fs]; const float d = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-                     pPending_ = d == 0 ? FLT_MAX : vclamp(1.0f / d); pWait_ = 18; break; }                                       // ERSADD
-        case 0x72: { const float* s = vf[fs]; pPending_ = vclamp(std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2])); pWait_ = 18; break; }   // ELENG
-        case 0x73: { const float* s = vf[fs]; const float d = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
-                     pPending_ = d == 0 ? FLT_MAX : vclamp(1.0f / d); pWait_ = 24; break; }                                       // ERLENG
-        case 0x74: { const float* s = vf[fs]; pPending_ = vclamp(std::atan2(s[1], s[0])); pWait_ = 54; break; }   // EATANxy
-        case 0x75: { const float* s = vf[fs]; pPending_ = vclamp(std::atan2(s[2], s[0])); pWait_ = 54; break; }   // EATANxz
-        case 0x76: { const float* s = vf[fs]; pPending_ = vclamp(s[0] + s[1] + s[2] + s[3]); pWait_ = 12; break; }   // ESUM
-        case 0x78: pPending_ = vclamp(std::sqrt(std::fabs(vf[fs][fsf]))); pWait_ = 12; break;   // ESQRT
-        case 0x79: { const float d = std::sqrt(std::fabs(vf[fs][fsf])); pPending_ = d == 0 ? FLT_MAX : vclamp(1.0f / d); pWait_ = 18; break; }   // ERSQRT
-        case 0x7A: { const float d = vf[fs][fsf]; pPending_ = d == 0 ? FLT_MAX : vclamp(1.0f / d); pWait_ = 12; break; }   // ERCPR
+        case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A:
+        case 0x7C: case 0x7D: case 0x7E: {
+            static constexpr uint8_t wait[15] = {11, 18, 18, 24, 54, 54, 12, 0, 12, 18, 12, 0, 29, 54, 44};
+            pPending_ = fpu::asFloat(fpu::elementary(f2, vf[fs], static_cast<int>(fsf))); pWait_ = wait[f2 - 0x70]; break; }
         case 0x7B: if (pWait_) { p = pPending_; pWait_ = 0; } break;           // WAITP
-        case 0x7C: pPending_ = vclamp(std::sin(vf[fs][fsf])); pWait_ = 29; break;    // ESIN
-        case 0x7D: pPending_ = vclamp(std::atan(vf[fs][fsf])); pWait_ = 54; break;   // EATAN
-        case 0x7E: pPending_ = vclamp(std::exp(-vf[fs][fsf])); pWait_ = 44; break;   // EEXP
         default: break;                                                        // NOP etc.
         }
         return;

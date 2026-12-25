@@ -776,6 +776,7 @@ void System::runVu0Micro(uint32_t pc) {
     std::memcpy(r.acc, m.acc, sizeof m.acc);
     r.q = m.q; r.i = m.i; r.r = m.r; r.status = m.status; r.mac = m.mac; r.clip = m.clip;
     r.vf[0][0] = r.vf[0][1] = r.vf[0][2] = 0.f; r.vf[0][3] = 1.f; r.vi[0] = 0;
+    r.tpc = m.pc() / 8;
     if (m.hitLimit() && !dmaStats_.vu0LimitNoticed) {
         dmaStats_.vu0LimitNoticed = true;
         char buf[128];

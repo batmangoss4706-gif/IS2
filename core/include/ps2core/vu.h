@@ -18,7 +18,7 @@ struct VuFast;                                                    // translated 
 class VU {
 public:
     VU(uint8_t* code, uint32_t codeSize, uint8_t* data, uint32_t dataSize)
-        : code_(code), codeSize_(codeSize), data_(data), dataSize_(dataSize) { reset(); }
+        : code_(code), codeSize_(codeSize), data_(data), dataSize_(dataSize) { exactAdd_ = codeSize == 4096; reset(); }
     void reset();
 
     // Runs from byte address `pc` until the end flag (E bit) or `maxInstr`.
@@ -53,6 +53,7 @@ public:
     std::function<void(const char*)> traceOut;
 
 private:
+    bool exactAdd_ = false;             // VU0: add the way the hardware does, to the last bit
     uint8_t* code_; uint32_t codeSize_;
     uint8_t* data_; uint32_t dataSize_;
     uint32_t pc_ = 0;
