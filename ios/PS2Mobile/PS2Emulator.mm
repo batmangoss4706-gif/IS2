@@ -73,14 +73,11 @@ using ps2::AudioRing;
     if ((self = [super init])) {
         self.analog = 0x80808080u;   // sticks centred
         _display = [[GameDisplay alloc] initWithFrame:CGRectZero];
-        _sys = std::make_unique<ps2::System>();
         // Memory card saves live in the app's Documents folder (visible in the Files app).
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         _cardFolder = [(docs ?: NSTemporaryDirectory()) stringByAppendingPathComponent:@"memcards"];
         [[NSFileManager defaultManager] createDirectoryAtPath:_cardFolder withIntermediateDirectories:YES attributes:nil error:nil];
-        _sys->memcards.root = std::string(_cardFolder.fileSystemRepresentation);
-        _sys->memcards.insert(0, "");
-        _sys->memcards.insert(1, "");
+        [self newMachine];
         _stopFlag = false;
         _mips = 0.0; _fps = 0.0; _speed = 0.0;
         self.multithreadedVU = YES;
@@ -90,22 +87,35 @@ using ps2::AudioRing;
         self.eeBlocks = YES;
         self.vuLag = YES;
         self.autoSkip = YES;
-        __weak PS2Emulator *weakSelf = self;
-        _sys->onLog = [weakSelf](const std::string &s) {
-            CrashLogNote(s.c_str());
-            CrashLogAppend(s.c_str());
-            NSString *text = ToNSString(s);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                PS2Emulator *strongSelf = weakSelf;
-                if (strongSelf.logHandler) strongSelf.logHandler(text);
-            });
-        };
     }
     return self;
 }
 
 - (void)dealloc {
     _stopFlag = true;
+}
+
+// A console that was just switched on, with the memory cards of the last one. Every game gets its own:
+// what the last game left behind in one (in the graphics and sound chips, the threads' queues, the
+// translated code) made the next one misbehave, or the app close. Only while nothing runs.
+- (void)newMachine {
+    std::string folder[2];
+    if (_sys) for (int i = 0; i < 2; ++i) folder[i] = _sys->memcards.cardFolder[i];
+    _sys.reset();                                // first: two of them would need twice the memory
+    _sys = std::make_unique<ps2::System>();
+    _gpuFailed = NO;
+    _sys->memcards.root = std::string(_cardFolder.fileSystemRepresentation);
+    for (int i = 0; i < 2; ++i) _sys->memcards.insert(i, folder[i]);
+    __weak PS2Emulator *weakSelf = self;
+    _sys->onLog = [weakSelf](const std::string &s) {
+        CrashLogNote(s.c_str());
+        CrashLogAppend(s.c_str());
+        NSString *text = ToNSString(s);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PS2Emulator *strongSelf = weakSelf;
+            if (strongSelf.logHandler) strongSelf.logHandler(text);
+        });
+    };
 }
 
 - (uint32_t)buttons { return _held.load(); }
@@ -147,6 +157,7 @@ using ps2::AudioRing;
     const uint8_t *p = static_cast<const uint8_t *>(data.bytes);
     std::vector<uint8_t> bytes(p, p + data.length);
     std::string why;
+    [self newMachine];
     if (!_sys->loadElf(bytes, &why)) {
         if (error) {
             *error = [NSError errorWithDomain:@"PS2Emulator" code:1
@@ -209,6 +220,8 @@ using ps2::AudioRing;
                  [attrs fileSize] / 1073741824.0);
         CrashLogAppend(b);
     }
+    CrashLogAppend("[app] new console\n");
+    [self newMachine];
     _sys->recordTo = self.recordPath.length ? self.recordPath.fileSystemRepresentation : "";
     if (!_sys->bootDisc(path.fileSystemRepresentation, &why)) {
         CrashLogAppend(("boot failed: " + why + "\n").c_str());

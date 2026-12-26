@@ -36,7 +36,9 @@ public:
         MTLCompileOptions* opt = [MTLCompileOptions new];
         if (@available(macOS 15.0, iOS 18.0, *)) opt.mathMode = MTLMathModeSafe;
         else opt.fastMathEnabled = NO;
-        id<MTLLibrary> lib = [dev_ newLibraryWithSource:[NSString stringWithUTF8String:kGsShader] options:opt error:&err];
+        static id<MTLLibrary> kept = nil;                // compiling takes a while, and every game gets a renderer of its own
+        if (!kept) kept = [dev_ newLibraryWithSource:[NSString stringWithUTF8String:kGsShader] options:opt error:&err];
+        id<MTLLibrary> lib = kept;
         if (!lib) { if (why) *why = std::string("shader: ") + err.localizedDescription.UTF8String; return false; }
         lib_ = lib;
         id<MTLFunction> full = kernelFor(kGsAllFeatures, &err);

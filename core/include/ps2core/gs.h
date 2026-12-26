@@ -190,7 +190,7 @@ private:
     void startTransfer();
     void transferWords(const uint64_t* data, size_t n);
     void transferPixel(uint32_t v);
-    Trx rd_{}; bool rdFlushed_ = false;           // local -> host transfer being read
+    Trx rd_{}; public: size_t readTransferLeft() const; private: bool rdFlushed_ = false;           // local -> host transfer being read
     void localToLocal();
 
     // CLUT cache

@@ -640,6 +640,20 @@ void GS::transferWords(const uint64_t* data, size_t n) {
 }
 
 // Local -> host (TRXDIR 1): the next quadwords of the rectangle, packed as the source format has them.
+// Quadwords that a local -> host transfer still has to give.
+size_t GS::readTransferLeft() const {
+    const Trx& t = rd_;
+    uint64_t left = static_cast<uint64_t>(t.pendingBits);
+    if (t.active) {
+        static constexpr uint8_t kBits[8] = {32, 24, 16, 8, 4, 32, 32, 32};      // PSMCT32/24/16, T8, T4
+        const uint32_t psm = bits(t.bitbltbuf, 24, 6), w = bits(t.trxreg, 0, 12), h = bits(t.trxreg, 32, 12);
+        const uint32_t bpp = psm == PSMT8H ? 8 : psm == PSMT4HL || psm == PSMT4HH ? 4 : kBits[psm == PSMCT16S || psm == PSMZ16S ? 2 : psm & 7];
+        const uint64_t done = static_cast<uint64_t>(t.y - bits(t.trxpos, 16, 11)) * w + (t.x - bits(t.trxpos, 0, 11));
+        left += (static_cast<uint64_t>(w) * h - done) * bpp;
+    }
+    return static_cast<size_t>((left + 127) / 128);
+}
+
 void GS::readTransfer(uint32_t* out, size_t qwords) {
     std::memset(out, 0, qwords * 16);
     Trx& t = rd_;

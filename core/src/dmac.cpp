@@ -940,7 +940,15 @@ void System::startVu1(uint32_t pc) {
 bool System::vifRead(int n, uint32_t reg, uint64_t& v) {
     const VifFront& front = vifFront_[n];
     switch (reg) {
-    case 0x00: v = vifStat_[n] | (front.stopped ? 2 : front.need ? 1 : 0); return true;
+    case 0x00:
+        v = vifStat_[n] | (front.stopped ? 2 : front.need ? 1 : 0);
+        // Turned round (FDR) to bring a picture back from the GS: FQC says how much of it waits in the
+        // FIFO. Sony's sceGsExecStoreImage looks before it takes the last part out by hand.
+        if (n == 1 && (vifRegs_[1][0] & (1u << 23))) {
+            vuSync(kVsGifReset);
+            v |= (1u << 23) | static_cast<uint64_t>(std::min<size_t>(gs_.readTransferLeft(), 16)) << 24;
+        }
+        return true;
     case 0x30: v = vifMark_[n]; return true;
     case 0x60:                                             // NUM: what an unfinished code still waits for
         v = front.need ? (front.code >> 16) & 0xFF : 0;
@@ -973,6 +981,7 @@ void System::vifWrite(int n, uint32_t reg, uint32_t v) {
     if (reg == 0x10) {                                     // FBRST
         if (v & 1) {                                       // reset: drops the command it was in
             if (n == 1) vuSync();
+            vifRegs_[n][0] = 0;
             vif_[n].need = 0; vif_[n].buf.clear();
             vifStat_[n] = 0; vifMark_[n] = 0;
             const int paused = vifFront_[n].paused;

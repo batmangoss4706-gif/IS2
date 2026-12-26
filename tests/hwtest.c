@@ -74,6 +74,20 @@ int main(void) {
     SHOW("first texture", readBack(0x1100) == 0x11223344);
     SHOW("second texture", readBack(0x1200) == 0x55667788);
 
+    // The same way back as Sony's sceGsExecStoreImage: FDR, the bulk by DMA, the rest out of the FIFO by hand.
+    { int i = 0;
+      tag(pkt, &i, 4, 0, 0xE);
+      ad(pkt, &i, 0x50, 0x1200 | (1 << 16)); ad(pkt, &i, 0x51, 0); ad(pkt, &i, 0x52, 6 | (6ull << 32)); ad(pkt, &i, 0x53, 1);   // 6x6: nine quadwords
+      dma(0x1000A000, pkt, i / 2, 0x101); while (REG32(0x1000A000) & 0x100) {}
+      REG32(0x10003C00) = 1 << 23;
+      SHOW("quadwords waiting in the FIFO", (REG32(0x10003C00) >> 24) & 31);
+      dma(0x10009000, back, 8, 0x100); while (REG32(0x10009000) & 0x100) {}
+      SHOW("and after eight were taken", (REG32(0x10003C00) >> 24) & 31);
+      const unsigned lo = REG32(0x10005000), hi = REG32(0x10005008);
+      SHOW("the last one by hand", lo == 0x55667788 && hi == lo && back[31] == 0x55667788);
+      SHOW("nothing left", ((REG32(0x10003C00) >> 24) & 31) == 0);
+      REG32(0x10003C00) = 0; }
+
     vif[0] = 0x80000042; vif[1] = 0; vif[2] = 0; vif[3] = 0x07004321;                    // NOP with an interrupt: the VIF stops
     dma(0x10009000, vif, 1, 0x101);
     while (!(REG32(0x1000F000) & 32)) {}

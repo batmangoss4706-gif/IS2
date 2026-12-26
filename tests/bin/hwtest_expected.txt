@@ -5,6 +5,10 @@ GIF DMA done: bc0t taken: 1
 VIF1 mark arrived: 1
 first texture: 1
 second texture: 1
+quadwords waiting in the FIFO: 9
+and after eight were taken: 1
+the last one by hand: 1
+nothing left: 1
 VIF1 interrupt code: 66
 stopped after it: 1
 mark not reached: 1
