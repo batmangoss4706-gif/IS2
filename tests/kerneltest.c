@@ -14,6 +14,10 @@ static volatile int vblanks, vblankEnds, lastCause, lastArg;
 static int onVBlank(int cause, unsigned arg) { ++vblanks; lastCause = cause; lastArg = (int)arg; return -1; }
 static volatile unsigned handlerGp, handlerSp;
 static int onVBlankGp(int cause) { unsigned g, s; (void)cause; __asm__("move %0, $28\n move %1, $29" : "=r"(g), "=r"(s)); handlerGp = g; handlerSp = s; return 0; }
+static void waitVblanks(int n) {                                  // by the flag, whether the interrupt is on or not
+    volatile unsigned* stat = (volatile unsigned*)0x1000F000;
+    while (n--) { *stat = 4; while (!(*stat & 4)) {} }
+}
 static int onVBlankEnd(int cause) { (void)cause; ++vblankEnds; return -1; }
 static int addThree(int a, int b, int c) { return a * 100 + b * 10 + c; }   // installed as a syscall
 
@@ -273,6 +277,26 @@ int main(void) {
     unsigned probe[6] = {0x1234, (unsigned)name, 0, 0, 0, 0};
     rpcCall(2, 99, probe, sizeof probe, 0, 0);                  // function 99 doesn't exist
     SHOW("unimplemented call still completes", 1);
+
+    // Controllers: a buffer gets new data at each vblank while its port (or its multitap slot) is open.
+    // After the end command the memory is the game's again.
+    static unsigned padArea[2][64] __attribute__((aligned(64)));
+    static unsigned padCmd[32] __attribute__((aligned(16)));
+    rpcBind(2, 0x80000100u);
+    for (int slot = 0; slot < 2; ++slot) {
+        padCmd[0] = 1; padCmd[1] = 0; padCmd[2] = slot; padCmd[4] = (unsigned)padArea[slot];
+        rpcCall(2, 1, padCmd, 128, padCmd, 128);
+    }
+    waitVblanks(3);
+    SHOW("pad there, nothing in the multitap", ((unsigned char*)padArea[0])[112] == 6 && ((unsigned char*)padArea[1])[112] == 0);
+    SHOW("both slots written", padArea[0][22] && padArea[1][22]);
+    padCmd[0] = 0x0F;
+    rpcCall(2, 1, padCmd, 128, padCmd, 128);
+    for (int i = 0; i < 128; ++i) (&padArea[0][0])[i] = 0;
+    waitVblanks(3);
+    unsigned any = 0;
+    for (int i = 0; i < 128; ++i) any |= (&padArea[0][0])[i];
+    SHOW("nothing written after the end", any == 0);
 
     // IOP reboot, as sceSifRebootIop does: send RESET, clear BOOTEND, wait for it.
     static unsigned resetPkt[32] __attribute__((aligned(16)));

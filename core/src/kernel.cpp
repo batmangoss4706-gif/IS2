@@ -960,6 +960,8 @@ void System::iopReboot(const std::string& image) {
     iopReplies_.clear();
     iopRebootDoneAt_ = now() + 2 * kCyclesPerFrame;
     if (iopk_) iopk_->reset();          // modules loaded before the reboot are gone
+    for (Pad& p : pads_) p = Pad{};     // PADMAN too: the game may use its buffers for something else now
+    padStatBuf_ = 0;
     iopActive_ = false;
     iopServices_.erase(std::remove_if(iopServices_.begin(), iopServices_.end(),
                                       [](const IopService& s) { return s.server < 0x00200000u; }), iopServices_.end());
@@ -1524,12 +1526,17 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
         case 0x0C: result(2); return true;              // ports
         case 0x0D: result(1); return true;              // slots per port
         case 0x0E: pads_[port].open = false; result(1); return true;   // close
+        case 0x0F:                                      // end: nothing is written to the EE any more
+            for (Pad& p : pads_) p = Pad{};
+            padStatBuf_ = 0;
+            result(1);
+            return true;
         case 0x10:                                      // init: status buffer for open slots
             padStatBuf_ = payload32(16) & 0x01FFFFC0u;
             result(1);
             return true;
         case 0x12: reply32(12, 0x0400); return true;    // padman version: libpad 4.0 checks for major 4
-        default: result(1); return true;                // actuators, vref, end...
+        default: result(1); return true;                // actuators, vref...
         }
     }
     case 0x80000901: case 0x80000902: case 0x80000903:  // multitap: open port, close port, is one there? { port, answer }

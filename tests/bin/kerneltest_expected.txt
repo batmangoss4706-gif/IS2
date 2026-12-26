@@ -43,6 +43,9 @@ IOP heap alloc gave an address: 1
 module loaded: 1
 loader version is the wildcard: 1
 unimplemented call still completes: 1
+pad there, nothing in the multitap: 1
+both slots written: 1
+nothing written after the end: 1
 flags cleared for reboot: 1
 IOP reboot finished: 1
 done
