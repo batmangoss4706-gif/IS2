@@ -2285,7 +2285,8 @@ uint32_t GS::texelVram(const PixSetup& p, uint64_t texa, const uint32_t* pal, in
         return expand16(readPixelAt(from, p.tpsm, p.tbp, p.tbw, ux, vy), texa, true);
     default: {
         uint32_t idx = readPixelAt(from, p.tpsm, p.tbp, p.tbw, ux, vy);
-        if (p.tpsm == PSMT4 || p.tpsm == PSMT4HL || p.tpsm == PSMT4HH) idx = (p.csa * 16 + idx) & 255;
+        if (p.tpsm == PSMT4 || p.tpsm == PSMT4HL || p.tpsm == PSMT4HH) idx += p.csa * 16;
+        idx &= 255;                                      // (a format that doesn't exist gives whole words)
         if (pal) return pal[idx];                        // converted when the primitive was queued
         const uint32_t e = clut_[idx];
         return p.cpsm == 0 ? e : expand16(e, texa, true);

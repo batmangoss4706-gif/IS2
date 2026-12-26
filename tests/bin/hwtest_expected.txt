@@ -19,6 +19,8 @@ interleaved back: 1
 next tag after the first part: 1
 the second part came from the next tag: 1
 tags in the scratchpad: 1
+a big block moved through the scratchpad: wrong quadwords: 0
+a big one into the scratchpad ends: 1
 bytes of a register: 1
 a byte written, the rest kept: 1
 waits for its data: 1

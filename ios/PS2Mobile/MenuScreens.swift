@@ -157,7 +157,7 @@ struct MoreMenu: View {
     var body: some View {
         Menu {
             Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
-            ShareLink(item: model.sessionLogURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+            Button { model.makeReport() } label: { Label("Report a problem", systemImage: "square.and.arrow.up") }
         } label: { RoundIcon(symbol: "ellipsis") }
         .accessibilityLabel("More")
     }
@@ -638,6 +638,7 @@ private struct SettingsScreen: View {
     @AppStorage("vuThread") private var vuThread = true
     @AppStorage("eeCycleRate") private var eeCycleRate = 2.0
     @AppStorage("autoSkip") private var autoSkip = true
+    @AppStorage("coolWhenHot") private var coolWhenHot = true
     @AppStorage("eeFast") private var eeBlocks = true
     @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
     @AppStorage("ownPadDriver") private var ownPadDriver = false
@@ -679,13 +680,14 @@ private struct SettingsScreen: View {
                 }
                 Section {
                     Toggle("Skip frames when needed", isOn: $autoSkip)
+                    Toggle("Cool down when hot", isOn: $coolWhenHot)
                     Picker("Game speed or accuracy", selection: $eeCycleRate) {
                         Text("Fastest").tag(2.0)
                         Text("Balanced").tag(1.5)
                         Text("Most accurate").tag(1.0)
                     }
                 } header: { Text("Speed") } footer: {
-                    Text("Frames are only skipped when the graphics chip can't keep up.")
+                    Text("Frames are only skipped when the iPhone can't keep up. When it is hot, games that run at 60 pictures a second are shown at 30 until it has cooled down.")
                 }
                 Section {
                     Toggle("Original disc speed", isOn: $originalDiscSpeed)
@@ -710,8 +712,11 @@ private struct SettingsScreen: View {
                     Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
                 }
                 Group {
-                    Section("Help") {
-                        ShareLink(item: model.sessionLogURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+                    Section {
+                        Button { model.makeReport() } label: { Label("Report a problem", systemImage: "square.and.arrow.up") }.disabled(model.makingReport)
+                        ShareLink(item: model.sessionLogURL) { Label("Share only the log", systemImage: "doc.text") }
+                    } header: { Text("Help") } footer: {
+                        Text("Do it while the game is paused or stuck. The report is one ZIP file with the logs and the console's memory. Send it only to whoever fixes the app: it contains parts of the game.")
                     }
                     recordings
                 }
@@ -724,6 +729,7 @@ private struct SettingsScreen: View {
         .tint(accent)
         .onChange(of: smoothPicture) { _, on in model.setSmoothPicture(on) }
         .onChange(of: autoSkip) { _, on in model.setAutoSkip(on) }
+        .onChange(of: coolWhenHot) { _, on in model.setCoolWhenHot(on) }
         .onChange(of: eeCycleRate) { _, rate in model.setEeCycleRate(rate) }
         .onChange(of: gpuRenderer) { _, on in model.setGpuRenderer(on) }
         .onChange(of: gpuRaster) { _, on in model.setGpuRaster(on) }

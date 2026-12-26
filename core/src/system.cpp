@@ -23,7 +23,7 @@ System::System() : cpu_(bus_) {
     cpu_.onVu0Sync = [this](EE::Vu0Sync how) { vu0Sync(how); };
     bus_.onVu0Access = [this]() { if (cpu_.vu0Live) vu0Sync(EE::CatchUp); };
     cpu_.onVu1Micro = [this](uint32_t pc) { startVu1(pc); };
-    cpu_.dmaCondition = [this] { return ((~dmaPcr_ | dmacStat_) & 0x3FF) == 0x3FF; };
+    cpu_.dmaCondition = [this] { toSprCheck(); return ((~dmaPcr_ | dmacStat_) & 0x3FF) == 0x3FF; };
     bus_.log = [this](const std::string& s) { emit("[hw] " + s + "\n"); };
     // (deliverPendingIntc looks at ioDepth_: an interrupt waits for the end of the load or store)
     bus_.ioRead = [this](uint32_t a, uint64_t& v) { ++ioDepth_; const bool ok = ioRead(a, v); --ioDepth_; return ok; };
@@ -197,6 +197,7 @@ StopReason System::runFrame() {
             timerEvents();
             iopTick();
             processIopReplies();
+            toSprCheck();
             deliverPendingIntc();
             dbgSlice_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tm).count();
         }
@@ -402,6 +403,32 @@ std::string System::profileReport() const {
         threads += "\n";
     }
     return h + threads + top(profPc_, "EE pc (64-byte blocks)") + top(profPcMain_, "thread 1 pc") + top(profRa_, "return address register") + calls;
+}
+
+std::vector<uint8_t> System::memoryImage() {
+    vuSync();
+    std::vector<uint8_t> out;
+    auto bytes = [&](const void* p, size_t n) { out.insert(out.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n); };
+    auto add = [&](const char* name, const void* p, size_t n) {
+        char label[8] = {};
+        std::strncpy(label, name, sizeof label);
+        const uint32_t size = static_cast<uint32_t>(n);
+        bytes(label, 8); bytes(&size, 4); bytes(p, n);
+    };
+    out.reserve((40u << 20) + 65536);
+    bytes("IS2MEM1", 8);
+    const std::string state = threadReport() + debugState() + "\n" + dmaSummary(false) + "\n";
+    add("state", state.data(), state.size());
+    add("cpu", &cpu_.gpr, sizeof cpu_.gpr);
+    add("ram", bus_.ram.data(), bus_.ram.size());
+    add("iopram", bus_.iopRam.data(), bus_.iopRam.size());
+    add("scratch", bus_.scratch.data(), bus_.scratch.size());
+    add("vu0code", bus_.vu0Code.data(), bus_.vu0Code.size());
+    add("vu0data", bus_.vu0Data.data(), bus_.vu0Data.size());
+    add("vu1code", bus_.vu1Code.data(), bus_.vu1Code.size());
+    add("vu1data", bus_.vu1Data.data(), bus_.vu1Data.size());
+    add("vram", gs_.vram.data(), gs_.vram.size() * sizeof(gs_.vram[0]));
+    return out;
 }
 
 } // namespace ps2

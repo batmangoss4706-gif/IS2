@@ -110,6 +110,9 @@ public:
     // Call about once a second with the number of pictures shown. When a game has shown nothing new
     // for a while, returns once (a few times per game) what it is waiting for: the code around each
     // thread's position, registers, and the hardware registers it keeps reading. Otherwise empty.
+    // The console's memories as they are now (only while nothing runs), to look into away from the phone why a
+    // game stopped: "IS2MEM1", then for each its name (8 bytes), size (32-bit) and contents.
+    std::vector<uint8_t> memoryImage();
     std::string stuckReport(uint64_t pictures, bool leaving = false);   // leaving: the player closes the game now
     // The same details at this moment (added to the log when a game crashes).
     std::string threadReport();
@@ -370,6 +373,11 @@ private:
     bool dmaWrite(int ch, uint32_t reg, uint32_t v);
     void dmaStart(int ch);
     void dmaFinish(int ch);
+    // A transfer to the scratchpad that is bigger than it goes on while fromSPR empties it (see dmac.cpp).
+    void toSprRun(uint32_t room);
+    void toSprCheck();
+    bool toSprOn_ = false, toSprLast_ = false;
+    uint64_t toSprSince_ = 0;
     void dmaDeliver(int ch, const uint8_t* data, uint32_t qwords);
     void gifPath(const uint64_t* q, size_t count, int path);
     uint8_t* vuMem(int unit, bool code);

@@ -329,7 +329,7 @@ bool System::ioRead(uint32_t addr, uint64_t& v) {
         v = (gifMode_ & 5) | (p3MaskShown_ ? 2 : 0);
         return true;
     case 0x12001080: vuSync(kVsSiglbl); v = gs_.signalId(); return true;  // SIGLBLID
-    case 0x1000E010: v = pollStat(1, dmacStat_) | (dmacMask_ << 16); return true;   // D_STAT
+    case 0x1000E010: toSprCheck(); v = pollStat(1, dmacStat_) | (dmacMask_ << 16); return true;   // D_STAT
     case 0x1000F200: v = sifMscom_; return true;       // SIF registers
     case 0x1000F210: v = sifSmcom_; return true;
     case 0x1000F220: v = sifMsflg_; return true;

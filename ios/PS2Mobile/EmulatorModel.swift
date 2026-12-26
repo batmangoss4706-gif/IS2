@@ -26,6 +26,7 @@ final class EmulatorModel: ObservableObject {
     func setVuThread(_ on: Bool) { emulator.multithreadedVU = on }
     func setEeCycleRate(_ rate: Double) { emulator.eeCycleRate = rate }
     func setAutoSkip(_ on: Bool) { emulator.autoSkip = on }
+    func setCoolWhenHot(_ on: Bool) { emulator.coolWhenHot = on }
     func setEeBlocks(_ on: Bool) { emulator.eeBlocks = on }
     func setOwnPadDriver(_ on: Bool) { emulator.ownPadDriver = on }
     func setOriginalDiscSpeed(_ on: Bool) { emulator.originalDiscSpeed = on }
@@ -50,9 +51,10 @@ final class EmulatorModel: ObservableObject {
         emulator.stoppedHandler = { [weak self] reason in
             guard let self else { return }
             self.status = "Stopped: \(reason)"
+            self.marksRunning(false)
             CrashLogAppend("[app] the game stopped: \(reason)\n")
-            if reason != "Program exited." { self.alertMessage = "The game stopped:\n\(reason)" }
-            else if self.playing != nil { self.alertMessage = "The game closed itself, as if going back to the console's own menu. Settings > Share log shows what it was doing." }
+            if reason != "Program exited." { self.alertMessage = "The game stopped:\n\(reason)"; self.alertOffersReport = true }
+            else if self.playing != nil { self.alertMessage = "The game closed itself, as if going back to the console's own menu. A report shows what it was doing."; self.alertOffersReport = true }
         }
 
         NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] note in
@@ -74,6 +76,79 @@ final class EmulatorModel: ObservableObject {
         }
         setUpMemoryCards()
         loadLibrary()
+        // Still marked as running: the last time, the app went away in the middle of a game.
+        if let game = UserDefaults.standard.string(forKey: Self.runningKey) {
+            UserDefaults.standard.removeObject(forKey: Self.runningKey)
+            CrashLogAppend("[app] the last run ended by itself, during \(game)\n")
+            // (Once the menu is there to show it over.)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                self.alertOffersReport = true
+                self.alertMessage = "IS2 closed by itself while you were playing \(game). A report shows why."
+            }
+        }
+    }
+
+    // MARK: Problem reports
+
+    private static let runningKey = "gameRunning"
+    /// Remembers that a game is on, so that the next start can tell whether the app closed by itself.
+    private func marksRunning(_ on: Bool) {
+        let name = library.first { $0.id == playing }?.name ?? "a game"
+        if on { UserDefaults.standard.set(name, forKey: Self.runningKey) } else { UserDefaults.standard.removeObject(forKey: Self.runningKey) }
+    }
+    /// The pop-up gets a button that makes a report.
+    @Published var alertOffersReport = false
+
+    struct Report: Identifiable { let id = UUID(); let file: URL }
+    /// Made and ready to send: the share sheet opens.
+    @Published var report: Report?
+    @Published private(set) var makingReport = false
+
+    /// One ZIP file with everything needed to find out what went wrong: the last logs, crash files, and
+    /// the console's memory as it is now.
+    func makeReport() {
+        guard !makingReport else { return }
+        makingReport = true
+        // (A moment later, so that the screen can say so first: a running game is stopped for the copy.)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [self] in
+            let memory = emulator.memoryImage()
+            let game = library.first { $0.id == playing }?.name ?? emulator.gameID ?? "IS2"
+            DispatchQueue.global(qos: .userInitiated).async {
+                let file = Self.packReport(game: game, memory: memory)
+                DispatchQueue.main.async {
+                    self.makingReport = false
+                    if let file { self.report = Report(file: file) } else { self.alertMessage = "Couldn't make the report. Is the iPhone's storage full?" }
+                }
+            }
+        }
+    }
+
+    private static func packReport(game: String, memory: Data?) -> URL? {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let letters = game.unicodeScalars.filter { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
+        let name = "Report-" + (letters.isEmpty ? "IS2" : String(String.UnicodeScalarView(letters.prefix(24))))
+        let folder = fm.temporaryDirectory.appendingPathComponent(name), zip = fm.temporaryDirectory.appendingPathComponent(name + ".zip")
+        try? fm.removeItem(at: folder)
+        try? fm.removeItem(at: zip)
+        guard (try? fm.createDirectory(at: folder, withIntermediateDirectories: true)) != nil else { return nil }
+        defer { try? fm.removeItem(at: folder) }
+        func newest(_ dir: String, _ prefix: String, _ count: Int) -> [URL] {
+            let all = (try? fm.contentsOfDirectory(at: docs.appendingPathComponent(dir), includingPropertiesForKeys: nil)) ?? []
+            return Array(all.filter { $0.lastPathComponent.hasPrefix(prefix) }.sorted { $0.lastPathComponent > $1.lastPathComponent }.prefix(count))
+        }
+        // (The names hold the time. This run's log and the one before it, which is the one that matters after a crash.)
+        for file in newest("Logs", "session-", 2) + newest("CrashLogs", "crash-", 3) + newest("CrashLogs", "last-session", 1) {
+            try? fm.copyItem(at: file, to: folder.appendingPathComponent(file.lastPathComponent))
+        }
+        if let memory, let packed = try? (memory as NSData).compressed(using: .zlib) {
+            try? packed.write(to: folder.appendingPathComponent("memory.z"))
+        }
+        var made: URL?, trouble: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: &trouble) { ready in
+            if (try? fm.copyItem(at: ready, to: zip)) != nil { made = zip }
+        }
+        return made
     }
 
     // MARK: Memory cards
@@ -204,10 +279,14 @@ final class EmulatorModel: ObservableObject {
 
     /// iOS may close the app while it is in the background: keep what there is.
     func wentToBackground() {
+        marksRunning(false)
         noteSession()
         playingSince = nil
     }
-    func cameBack() { if inGame && playing != nil && playingSince == nil { playingSince = Date() } }
+    func cameBack() {
+        if inGame && playing != nil && emulator.isRunning { marksRunning(true) }
+        if inGame && playing != nil && playingSince == nil { playingSince = Date() }
+    }
 
     @Published var library: [Game] = []
     /// Games added just now, until the menu has put them on the shelf.
@@ -447,7 +526,7 @@ final class EmulatorModel: ObservableObject {
         playing = nil
         playingSince = nil
         bootDisc(url: url)
-        if inGame { playing = game.id; playingSince = Date() }
+        if inGame { playing = game.id; playingSince = Date(); marksRunning(true) }
     }
 
     /// The home button: back to the games, with this one kept as it is until it is continued,
@@ -461,6 +540,7 @@ final class EmulatorModel: ObservableObject {
         playingSince = nil
         paused = playing
         inGame = false
+        marksRunning(false)
         refreshRecordings()
         CrashLogAppend("[library] paused, back to the games\n")
     }
@@ -481,10 +561,12 @@ final class EmulatorModel: ObservableObject {
         emulator.start()
         inGame = true
         playingSince = Date()
+        marksRunning(true)
     }
 
     /// Stops the game and goes back to the menu.
     func backToLibrary() {
+        marksRunning(false)
         releaseDisc()
         noteSession()
         playing = nil

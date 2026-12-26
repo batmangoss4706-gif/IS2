@@ -69,6 +69,7 @@ void MemoryCards::reset() {
     nextFd_ = 1;
     infoSeen_[0] = infoSeen_[1] = false;
     curDir_[0] = curDir_[1] = "/";
+    dirAt_ = 0;
 }
 
 void MemoryCards::writeEe(uint32_t addr, const void* data, uint32_t size) {
@@ -235,13 +236,20 @@ bool MemoryCards::call(uint32_t fn, const std::vector<uint8_t>& in, std::vector<
         const std::string hostDir = hostPath(port, dir == "/" ? "" : dir);
         std::error_code ec;
         fs::create_directories(hostPath(port, ""), ec);
+        // A folder that isn't there is an error, not an empty folder: Crash Twinsanity took "." and ".." for
+        // a save of its own and never made the folder. (Nothing in an existing folder fits: 0.)
+        if (!fs::is_directory(hostDir, ec)) { result(kNoEntry); return true; }
         std::vector<std::pair<std::string, bool>> names;        // name, is directory
         if (dir != "/") { names.push_back({".", true}); names.push_back({"..", true}); }
         for (const auto& e : fs::directory_iterator(hostDir, ec)) names.push_back({e.path().filename().string(), e.is_directory()});
+        // Mode 1 goes on where the last call stopped (for lists longer than the game's table).
+        if (!(rd32(in, 8) & 1)) dirAt_ = 0;
         int count = 0;
+        size_t fits = 0;
         for (const auto& [name, isDir] : names) {
             if (count >= maxent) break;
             if (!match(pattern.c_str(), name.c_str())) continue;
+            if (fits++ < dirAt_) continue;
             uint8_t ent[64] = {};
             const fs::path item = name == "." ? fs::path(hostDir) : name == ".." ? fs::path(hostDir).parent_path() : fs::path(hostDir) / name;
             const std::time_t when = modified(item, isDir);
@@ -259,6 +267,7 @@ bool MemoryCards::call(uint32_t fn, const std::vector<uint8_t>& in, std::vector<
             if (table) writeEe(table + static_cast<uint32_t>(count) * 64, ent, 64);
             ++count;
         }
+        dirAt_ += static_cast<size_t>(count);
         result(count);
         return true; }
     case 0x0F: {                                                // delete(port, slot, flags, name)

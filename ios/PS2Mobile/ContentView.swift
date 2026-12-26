@@ -14,6 +14,7 @@ struct ContentView: View {
     @AppStorage("vuThread") private var vuThread = true
     @AppStorage("eeCycleRate") private var eeCycleRate = 2.0
     @AppStorage("autoSkip") private var autoSkip = true
+    @AppStorage("coolWhenHot") private var coolWhenHot = true
     @AppStorage("eeFast") private var eeBlocks = true
     @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
     @AppStorage("ownPadDriver") private var ownPadDriver = false
@@ -31,6 +32,13 @@ struct ContentView: View {
             }
         }
         .overlay { if let job = model.unpacking { unpackingView(job) } }
+        .overlay {
+            if model.makingReport {
+                HStack(spacing: 12) { ProgressView(); Text("Making the report").font(.subheadline) }
+                    .padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)).environment(\.colorScheme, .dark)
+            }
+        }
+        .sheet(item: $model.report) { ShareSheet(file: $0.file).presentationDetents([.medium, .large]) }
         .sheet(isPresented: $showCards) { MemoryCardsView(model: model).preferredColorScheme(.dark) }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.wentToBackground() }
@@ -46,8 +54,9 @@ struct ContentView: View {
             get: { model.alertMessage != nil },
             set: { if !$0 { model.alertMessage = nil } })
         ) {
-            Button("Copy details") { UIPasteboard.general.string = model.reportText }
-            Button("OK", role: .cancel) {}
+            if model.alertOffersReport { Button("Make a report") { model.alertOffersReport = false; model.makeReport() } }
+            else { Button("Copy details") { UIPasteboard.general.string = model.reportText } }
+            Button("OK", role: .cancel) { model.alertOffersReport = false }
         } message: {
             Text(model.alertMessage ?? "")
         }
@@ -61,7 +70,7 @@ struct ContentView: View {
         } message: { _ in
             Text("This game is paused. Continue where you left off, or start it over? Starting over loses anything you haven't saved in the game.")
         }
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setOriginalDiscSpeed(originalDiscSpeed); model.setOwnPadDriver(ownPadDriver); model.setRetroFilter(retroLook, amount: retroAmount) }
+        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setCoolWhenHot(coolWhenHot); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setOriginalDiscSpeed(originalDiscSpeed); model.setOwnPadDriver(ownPadDriver); model.setRetroFilter(retroLook, amount: retroAmount) }
         .onChange(of: retroLook) { _, look in model.setRetroFilter(look, amount: retroAmount) }
         .onChange(of: retroAmount) { _, amount in model.setRetroFilter(retroLook, amount: amount) }
     }
@@ -146,10 +155,8 @@ struct ContentView: View {
             Button { UIPasteboard.general.string = model.reportText } label: {
                 Label("Copy log", systemImage: "doc.on.doc")
             }
-            // The whole session log file (everything since the app started), ready to send.
-            ShareLink(item: model.sessionLogURL) {
-                Label("Share log", systemImage: "square.and.arrow.up")
-            }
+            // The logs and the console's memory as it is now, ready to send.
+            Button { model.makeReport() } label: { Label("Report a problem", systemImage: "square.and.arrow.up") }
             Button { showControls.toggle() } label: {
                 Label("Touch", systemImage: showControls ? "hand.tap.fill" : "hand.tap")
             }
@@ -331,4 +338,13 @@ struct MemoryCardsView: View {
             }
         }
     }
+}
+
+/// iOS's own sheet for sending a file.
+private struct ShareSheet: UIViewControllerRepresentable {
+    let file: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [file], applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

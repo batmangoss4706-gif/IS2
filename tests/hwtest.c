@@ -125,6 +125,28 @@ int main(void) {
     while (REG32(0x1000D400) & 0x100) {}
     SHOW("tags in the scratchpad", spr[1] == 0x1111 && spr[4] == 0x2222 && spr[8] == 0x70000000 && spr[9] == 0x3333);
 
+    // A big piece of memory moved through the scratchpad as Vice City does it: toSPR brings pieces with their
+    // tags, fromSPR runs right behind it and finds in each tag where the piece goes. 40 KB, 16 KB of scratchpad.
+    static u64 from[2 * 2700] __attribute__((aligned(16))), moved[2 * 2700] __attribute__((aligned(16)));
+    { unsigned at = 0, out = 0, piece = 1;
+      while (at < 2560) {
+          from[2 * at] = piece | 1ull << 28 | (u64)(unsigned)(unsigned long)&moved[2 * out] << 32; from[2 * at + 1] = 0;
+          for (unsigned i = 1; i <= piece; ++i) { from[2 * (at + i)] = out + i; from[2 * (at + i) + 1] = ~(u64)(out + i); }
+          at += piece + 1; out += piece; piece = piece * 3 % 101 + 1;
+      }
+      from[2 * at] = 7ull << 28; from[2 * at + 1] = 0;
+      REG32(0x1000D480) = 0x200; REG32(0x1000D430) = (unsigned)(unsigned long)from; REG32(0x1000D420) = 0; REG32(0x1000D400) = 0x144;
+      REG32(0x1000D080) = 0x200; REG32(0x1000D020) = 0; REG32(0x1000D000) = 0x104;
+      while (REG32(0x1000D000) & 0x100) {}
+      while (REG32(0x1000D400) & 0x100) {}
+      unsigned wrong = 0;
+      for (unsigned i = 0; i < out; ++i) if (moved[2 * i] != i + 1 || moved[2 * i + 1] != ~(u64)(i + 1)) ++wrong;
+      SHOW("a big block moved through the scratchpad: wrong quadwords", wrong + (moved[2 * out] != 0)); }
+    // The same without anyone taking it out: it runs over itself and ends.
+    REG32(0x1000D480) = 0; dma(0x1000D400, from, 1500, 0x100);
+    while (REG32(0x1000D400) & 0x100) {}
+    SHOW("a big one into the scratchpad ends", REG32(0x1000D480) == (1500 * 16 & 0x3FF0) && *(volatile u64*)0x70000000 == from[2 * 1024] && *(volatile u64*)0x70003FF0 == from[2 * 1023]);
+
     // Registers read and written a byte or half at a time (Crash Twinsanity looks at the second byte of a CHCR).
     REG32(0x1000D410) = 0x00123450;
     SHOW("bytes of a register", *(volatile unsigned char*)0x1000D411 == 0x34 && *(volatile unsigned char*)0x1000D412 == 0x12

@@ -29,6 +29,7 @@ uint8_t* System::dmaPointer(uint32_t addr, uint32_t bytes) {
 }
 
 bool System::dmaRead(int ch, uint32_t reg, uint64_t& v) {
+    if (ch >= 8) toSprCheck();
     const DmaChannel& c = dma_[ch];
     if (ch == 4 && ipuDumpLog_ && reg <= 0x30 && vblanks_ >= ipuDumpFrom_)
         std::fprintf(ipuDumpLog_, "game reads D4 %s (chcr %08x madr %08x qwc %u tadr %08x) fed=%llu held=%zu pc=%08x vblank=%llu\n",
@@ -60,7 +61,7 @@ bool System::dmaWrite(int ch, uint32_t reg, uint32_t v) {
         // it; turning a paused chain into normal mode made Midnight Club 3's movie player
         // lose the chain's next tag (skipped video data: blocky pictures, then a freeze).
         if (c.chcr & 0x100) {
-            if (!(v & 0x100)) c.chcr &= ~0x100u;
+            if (!(v & 0x100)) { c.chcr &= ~0x100u; if (ch == 9) toSprOn_ = false; }
             return true;
         }
         const bool start = (v & 0x100) != 0;
@@ -141,6 +142,62 @@ void System::dmaStallMoved() {
         if ((ch == k || ch < 0) && (dma_[k].chcr & 0x100) && dma_[k].qwc) dmaStart(k);
 }
 
+// toSPR, up to `room` quadwords of it. The scratchpad holds 1024. Games move bigger pieces of memory by
+// starting toSPR and, right behind it, fromSPR: the two run at the same time, and fromSPR takes out what
+// toSPR brings before it comes round to that place again. (Vice City moves whole blocks of its heap like
+// that, the way out in tags that come along; with all of it copied in first, fromSPR found pixels where the
+// tags had been and wrote them over the kernel.) So toSPR stops when the scratchpad is full and goes on as
+// fromSPR reads. If nothing reads, it runs over what it brought, a little later: see toSprCheck.
+void System::toSprRun(uint32_t room) {
+    DmaChannel& c = dma_[9];
+    const bool tte = ((c.chcr >> 6) & 1) && ((c.chcr >> 2) & 3) == 1, tie = (c.chcr >> 7) & 1;
+    for (int guard = 0; guard < 1 << 20; ++guard) {
+        if (c.qwc) {
+            const uint32_t n = std::min(room, c.qwc);
+            if (!n) return;
+            if (const uint8_t* p = dmaPointer(c.madr, n * 16)) dmaDeliver(9, p, n);
+            c.madr += n * 16; c.qwc -= n; room -= n;
+            if (c.qwc) return;
+        }
+        if (toSprLast_) break;
+        if (tte && !room) return;
+        const uint8_t* tp = dmaPointer(c.tadr, 16);
+        if (!tp) break;
+        uint64_t tag; std::memcpy(&tag, tp, 8);
+        const uint32_t qwc = tag & 0xFFFF, id = (tag >> 28) & 7, asp = (c.chcr >> 4) & 3;
+        const uint32_t addr = static_cast<uint32_t>(tag >> 32) & 0xFFFFFFF0u, after = c.tadr + 16;
+        c.chcr = (c.chcr & 0xFFFF) | (static_cast<uint32_t>(tag) & 0xFFFF0000u);
+        if (tte) { dmaDeliver(9, tp, 1); --room; }                 // the tag too, also one without data (Vice City's end mark)
+        c.madr = id == 0 || id == 3 || id == 4 ? addr : after;
+        c.qwc = qwc;
+        toSprLast_ = ((tag >> 31) & 1) && tie;
+        switch (id) {
+        case 0: c.tadr = after; toSprLast_ = true; break;                               // refe
+        case 1: c.tadr = after + qwc * 16; break;                                       // cnt
+        case 2: c.tadr = addr; break;                                                   // next
+        case 3: case 4: c.tadr = after; break;                                          // ref, refs
+        case 5:                                                                         // call
+            if (asp < 2) c.asr[asp] = after + qwc * 16;
+            c.chcr = (c.chcr & ~0x30u) | (std::min<uint32_t>(asp + 1, 2) << 4);
+            c.tadr = addr;
+            break;
+        case 6:                                                                         // ret
+            if (asp > 0) { c.tadr = c.asr[asp - 1]; c.chcr = (c.chcr & ~0x30u) | ((asp - 1) << 4); }
+            else toSprLast_ = true;
+            break;
+        default: toSprLast_ = true; break;                                              // end
+        }
+    }
+    toSprOn_ = false;
+    dmaFinish(9);
+}
+
+// A toSPR that is still waiting for fromSPR after the time it would have taken: it doesn't wait on the
+// console either. Looked at when the game asks for the state of these channels, and between slices.
+void System::toSprCheck() {
+    if (toSprOn_ && now() - toSprSince_ > 20000) toSprRun(~0u);
+}
+
 void System::dmaStart(int ch) {
     const auto tStart = std::chrono::steady_clock::now();
     struct Timer { double& acc; std::chrono::steady_clock::time_point t; ~Timer() { acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); } } timer{dbgDma_, tStart};
@@ -182,6 +239,7 @@ void System::dmaStart(int ch) {
                 if (ring) c.madr = ringAddr(c.madr);
                 if (uint8_t* dst = dmaPointer(c.madr, 16)) std::memcpy(dst, bus_.scratch.data() + (c.sadr & 0x3FF0), 16);
                 c.madr += 16; c.sadr = (c.sadr + 16) & 0x3FF0;
+                if (__builtin_expect(toSprOn_, 0)) toSprRun(((c.sadr - dma_[9].sadr) & 0x3FF0) / 16);
             }
             if (skip && inBlock == block) c.madr += skip * 16;    // the last one's gap counts too
         };
@@ -195,6 +253,7 @@ void System::dmaStart(int ch) {
             for (int guard = 0; guard < 4096; ++guard) {
                 uint64_t tag; std::memcpy(&tag, bus_.scratch.data() + (c.sadr & 0x3FF0), 8);
                 c.sadr = (c.sadr + 16) & 0x3FF0;
+                if (toSprOn_) toSprRun(((c.sadr - dma_[9].sadr) & 0x3FF0) / 16);
                 const uint32_t qwc = tag & 0xFFFF, id = (tag >> 28) & 7;
                 const bool irq = (tag >> 31) & 1;
                 c.chcr = (c.chcr & 0xFFFF) | (static_cast<uint32_t>(tag) & 0xFFFF0000u);
@@ -219,6 +278,13 @@ void System::dmaStart(int ch) {
         c.qwc = 0; dmaFinish(ch); return;
     }
 
+    if (ch == 9 && mode < 2) {
+        const uint32_t lastId = (c.chcr >> 28) & 7;
+        toSprLast_ = mode == 0 || (c.qwc && (lastId == 0 || lastId == 7 || ((c.chcr >> 31) & 1 && ((c.chcr >> 7) & 1))));
+        toSprOn_ = true; toSprSince_ = now();
+        toSprRun(1024);
+        return;
+    }
     if (mode == 2 && ch == 9 && (dmaSqwc_ & 0xFF) && ((dmaSqwc_ >> 16) & 0xFF)) {   // interleave: leaves parts out
         const uint32_t skip = dmaSqwc_ & 0xFF, block = (dmaSqwc_ >> 16) & 0xFF;
         ++dmaStats_.interleaved;
@@ -286,7 +352,6 @@ void System::dmaStart(int ch) {
             break; }
         default: end = true; break;                                                 // end
         }
-        if (ch == 9 && tte) dmaDeliver(ch, tp, 1);                                  // toSPR copies the tag too, also one without data (Vice City's end mark)
         if (qwc) {
             if (id == 4) {                                                          // refs: may have to wait for its data
                 c.madr = dataAt; c.qwc = qwc;
@@ -1096,6 +1161,7 @@ void System::resetDma() {
     vuSync();
     for (DmaChannel& c : dma_) c = DmaChannel{};
     for (Vif& v : vif_) v = Vif{};
+    toSprOn_ = false;
     dmaWaits_ = false; dmaCtrl_ = dmaPcr_ = dmaSqwc_ = dmaRbsr_ = dmaRbor_ = dmaStadr_ = 0;
     dmaEnable_ = 0x1201;
     std::memset(fifoBuf_, 0, sizeof fifoBuf_);

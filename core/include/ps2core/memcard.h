@@ -41,6 +41,7 @@ private:
     struct Handle { int port; std::string path; uint32_t pos; bool write; };
     std::map<int, Handle> handles_;
     int nextFd_ = 1;
+    size_t dirAt_ = 0;                      // how much of a folder's list has been given (getdir, mode 1)
     bool infoSeen_[2] = {false, false};
     std::string curDir_[2] = {"/", "/"};
     std::string hostPath(int port, const std::string& psPath) const;

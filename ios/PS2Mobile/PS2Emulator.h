@@ -19,6 +19,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// When drawing can't keep up, leave out every second game frame so the game itself (and its
 /// sound) stays at full speed.
 @property (atomic) BOOL autoSkip;
+/// While the phone is hot, a game that draws 60 pictures a second only draws every other one: the
+/// graphics chip then does about half the work, and the game keeps its speed.
+@property (atomic) BOOL coolWhenHot;
 /// EE block engine: game code decoded once per block (applied between frames).
 @property (atomic) BOOL eeBlocks;
 // The disc drive at the console's own speed (long loading times) instead of a quick one.
@@ -87,6 +90,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)loadBIOSData:(NSData *)data;
 /// The last picture that was shown, as a JPEG (4:3); nil if there is none or it is all but black.
 - (nullable NSData *)snapshotJPEG;
+/// The console's memories at this moment (some 40 MB), for a problem report (a running game pauses
+/// for a moment). nil if nothing was started. Not for sharing beyond that: it holds parts of the game.
+- (nullable NSData *)memoryImage;
 - (void)start;
 - (void)stop;
 

@@ -56,10 +56,13 @@ using ps2::AudioRing;
     std::atomic<double> _mips, _fps, _speed;
     std::atomic<double> _pEe, _pVu, _pGs, _pIop, _pWait;
     NSThread *_thread;
+    std::atomic<int> _pressLines;                // how many button changes are in the log for this game
+    std::atomic<uint64_t> _shownVblank;
     std::mutex _cardMutex;
     std::vector<std::pair<int, std::string>> _cardRequests;   // applied between frames
     NSString *_cardFolder;
     BOOL _gpuFailed;
+    BOOL _booted;                                // a game was loaded into this console
     BOOL _hadPicture;
     std::mutex _pictureMutex;                    // for the two below: the menu takes a copy
     size_t _lastW, _lastH;
@@ -87,6 +90,7 @@ using ps2::AudioRing;
         self.eeBlocks = YES;
         self.vuLag = YES;
         self.autoSkip = YES;
+        self.coolWhenHot = YES;
     }
     return self;
 }
@@ -104,6 +108,7 @@ using ps2::AudioRing;
     _sys.reset();                                // first: two of them would need twice the memory
     _sys = std::make_unique<ps2::System>();
     _gpuFailed = NO;
+    _booted = NO; _pressLines = 0; _shownVblank = 0;
     _sys->memcards.root = std::string(_cardFolder.fileSystemRepresentation);
     for (int i = 0; i < 2; ++i) _sys->memcards.insert(i, folder[i]);
     __weak PS2Emulator *weakSelf = self;
@@ -122,6 +127,14 @@ using ps2::AudioRing;
 - (void)setButtons:(uint32_t)now {
     const uint32_t before = _held.exchange(now);
     if (now & ~before) _tapped.fetch_or(now & ~before);
+    // (In the log, so that a report shows whether a game that waits for a button got it.)
+    if (now != before && _sys && self.running && _pressLines.fetch_add(1) < 600) {
+        static const char *const names[16] = {"select", "L3", "R3", "start", "up", "right", "down", "left",
+                                              "L2", "R2", "L1", "R1", "triangle", "circle", "cross", "square"};
+        std::string line = "[pad] vblank " + std::to_string(_shownVblank.load()) + ":";
+        for (int i = 0; i < 16; ++i) if (now >> i & 1) line += std::string(" ") + names[i];
+        CrashLogAppend((line + (now ? "\n" : " nothing held\n")).c_str());
+    }
 }
 
 - (double)mips { return _mips.load(); }
@@ -231,7 +244,18 @@ using ps2::AudioRing;
         }
         return NO;
     }
+    _booted = YES;
     return YES;
+}
+
+- (nullable NSData *)memoryImage {
+    if (!_sys || !_booted) return nil;
+    const BOOL was = self.running;
+    [self stop];
+    const std::vector<uint8_t> all = _sys->memoryImage();
+    NSData *copy = [NSData dataWithBytes:all.data() length:all.size()];
+    if (was) [self start];
+    return copy;
 }
 
 - (NSString *)gameID {
@@ -305,6 +329,7 @@ using ps2::AudioRing;
     _thread = [[NSThread alloc] initWithTarget:self selector:@selector(runLoop) object:nil];
     _thread.name = @"PS2 Emotion Engine";
     _thread.qualityOfService = NSQualityOfServiceUserInteractive;
+    _thread.stackSize = 8 << 20;                 // (512 KB otherwise)
     [_thread start];
 }
 
@@ -330,6 +355,11 @@ using ps2::AudioRing;
     // Pacing: how much of late the emulator thread waits for drawing (seconds per vblank).
     double drawWait = 0, lastWait = statHost.wait + statHost.disp;
     bool behind = false;
+    // Help for a phone that can't keep up (it runs its chip slower when it is hot). `relief` is added to the
+    // EE's cycle rate: the game then finds itself on a somewhat slower processor and leaves out pictures of its
+    // own, as it does on the console, instead of everything running slow with stretched sound.
+    double relief = 0; int slowFor = 0, easyFor = 0;
+    bool cool = false; int coolBad = 0;                // every other picture, while the phone is hot
     // The GPU's share of the time, twice a second: skipping frames only helps if that is the limit.
     double gpuShare = 0, gsShare = 0, gsBusy0 = _sys->hostTimes().gs, gpuBusy0 = _sys->gpuBusySeconds(), filter0 = _display.gpuSeconds; auto gpuTime = Clock::now();
     uint64_t energy0 = 0; double filterStat = filter0;
@@ -355,7 +385,7 @@ using ps2::AudioRing;
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
-            if (_sys->eeCycleRate() != self.eeCycleRate) _sys->setEeCycleRate(self.eeCycleRate);
+            if (const double rate = self.eeCycleRate + relief; _sys->eeCycleRate() != rate) _sys->setEeCycleRate(rate);
             if (_sys->eeBlocks() != (bool)self.eeBlocks) _sys->setEeBlocks(self.eeBlocks);
             if (_sys->vuLag() != (bool)self.vuLag) _sys->setVuLag(self.vuLag);
             _sys->setGpuRaster(self.gpuRaster);
@@ -380,6 +410,7 @@ using ps2::AudioRing;
             _sys->padState = _held.load() | tapBits;
             if (tapLeft > 0 && --tapLeft == 0) tapBits = 0;
             _sys->padAnalog = self.analog;
+            _shownVblank.store(_sys->vblankCount(), std::memory_order_relaxed);
             const auto runStart = Clock::now();
             ps2::StopReason r = _sys->runFrame();
             busy += std::chrono::duration<double>(Clock::now() - runStart).count();
@@ -442,6 +473,31 @@ using ps2::AudioRing;
                 const int heat = (int)NSProcessInfo.processInfo.thermalState;
                 // While the phone is hot, the picture filter does less. Back after a minute of cooler running.
                 const int light = std::min(heat, 2);
+                // The EE thread is what takes too long: two slow seconds in a row, one step of relief. Back again
+                // when there would be room for it for ten seconds.
+                {
+                    const double rate = self.eeCycleRate + relief, share = _pEe.load() + _pIop.load();
+                    slowFor = self.autoSkip && _speed < 96 && share > 86 ? slowFor + 1 : 0;
+                    easyFor = relief > 0 && _speed > 98.5 && share * rate / (rate - 0.25) < 82 ? easyFor + 1 : 0;
+                    const double before = relief;
+                    if (slowFor >= 2 && rate < 3.0) { relief += 0.25; slowFor = 0; }
+                    if (easyFor >= 10) { relief -= 0.25; easyFor = 0; }
+                    if (!self.autoSkip) relief = 0;
+                    if (relief != before) {
+                        char b[100]; snprintf(b, sizeof b, "[app] the phone %s: EE rate %.2f\n", relief > before ? "can't keep up" : "has room again", self.eeCycleRate + relief);
+                        CrashLogAppend(b);
+                    }
+                }
+                // Hot, and a game with 60 pictures a second: every other one. (While that is on, half of the
+                // game's pictures are seen, so its own rate is twice the number.)
+                {
+                    const double own = cool ? 2 * _fps : _fps.load();
+                    const bool want = self.coolWhenHot && heat >= 2 && !(behind && !cool);
+                    if (!want) { cool = false; coolBad = 0; }
+                    else if (!cool) { if (own > 50) { cool = true; coolBad = 0; CrashLogAppend("[app] hot: every other picture\n"); } }
+                    else if (own < 50) { if (++coolBad >= 2) { cool = false; CrashLogAppend("[app] every picture again\n"); } }
+                    else coolBad = 0;
+                }
                 if (light >= _display.economy) { coolFor = 0; _display.economy = light; }
                 else if (++coolFor > 60) { coolFor = 0; _display.economy = _display.economy - 1; }
                 // Energy the app's processor cores used (watts) and their time on the fast cores.
@@ -497,7 +553,7 @@ using ps2::AudioRing;
                 // (While skipping, the GPU does a little over half the work.)
                 if (!behind) behind = self.autoSkip && late > 0.012 && drawWait > 0.001 && (gpuShare > 0.92 || gsShare > 0.88);
                 else if ((gpuShare < 0.55 && gsShare < 0.45) || !self.autoSkip) behind = false;
-                _sys->setBehind(behind);
+                _sys->setBehind(behind || cool);
                 if (late < 0) std::this_thread::sleep_until(nextFrame);
                 else if (late > 0.066) nextFrame = now - std::chrono::milliseconds(66);
             }

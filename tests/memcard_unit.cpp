@@ -54,6 +54,10 @@ int main() {
     check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/BASLUS-21355/*")) == 3, "getdir lists . .. SAVE.DAT");
     check(std::strcmp(reinterpret_cast<char*>(&ee[0x5000 + 2 * 64 + 32]), "SAVE.DAT") == 0, "getdir name");
     check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/*")) == 1, "root lists the save folder");
+    check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/BASLUS-20909/*")) == -4, "a folder that isn't there");
+    check(call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/BASLUS-20909")) == 0, "no such name in the root");
+    check(call(mc, 0x0D, nameParam(0, 0, 2, 0x5000, "/BASLUS-21355/*")) == 2 && call(mc, 0x0D, nameParam(0, 1, 2, 0x5000, "/BASLUS-21355/*")) == 1 &&
+          std::strcmp(reinterpret_cast<char*>(&ee[0x5000 + 32]), "SAVE.DAT") == 0 && call(mc, 0x0D, nameParam(0, 1, 2, 0x5000, "/BASLUS-21355/*")) == 0, "a list in two parts");
     // The same through the numbers of the early libraries, which also have a smaller block for extra answers.
     ee[0x6000 + 48] = 0xAA;
     check(call(mc, 0x78, desc(0, 0, 1, 1, 1, 0, 0x6000)) == 0 && ee[0x6000] == 2 && ee[0x6000 + 48] == 0xAA, "early get info");
