@@ -135,8 +135,8 @@ private:
     bool mounted_ = false;
 };
 
-// Lists a disc's files, and reads the small ones and the first `startOfBig` sectors of the big ones
-// (up to `bytes` in all), so that a recording of the disc has them: the game can then be played on a
+// Lists a disc's files, and reads the first `startOfBig` sectors of each and then the rest of those
+// of up to 8 MB (up to `bytes` in all), so that a recording of the disc has them: the game can then be played on a
 // little further from it when what stopped it is fixed.
 std::string scoutDisc(Disc& disc, Iso9660& fs, uint64_t bytes, uint32_t startOfBig);
 

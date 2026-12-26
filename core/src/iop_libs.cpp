@@ -941,7 +941,7 @@ void IopKernel::libIoman(int fn) {
                     const int fd = freeFd();
                     deviceFiles_[fd] = DeviceFile{d, file};
                     ret(static_cast<uint32_t>(fd));
-                } else { freeMem(file); ret(r); }
+                } else { freeMem(file); ret(!opens && static_cast<int32_t>(r) > 0 ? 0 : r); }     // ioman makes 0 of any success
             };
             if (!callDevice(d, op[fn - 4], file, path, a1, a2, done)) done(kUnsupported);
             return;
@@ -1011,7 +1011,7 @@ void IopKernel::libIoman(int fn) {
         if (!findFile || !findFile(path, lsn, size)) { ret(static_cast<uint32_t>(-2)); break; }
         for (uint32_t i = 0; i < 40; i += 4) cpu.write32(arg(1) + i, 0);
         cpu.write32(arg(1), 0x2000 | 0x124); cpu.write32(arg(1) + 8, size);
-        ret(1); break; }                                        // (the disc's driver says 1 for success)
+        ret(0); break; }                                        // (the disc's driver says 1; ioman makes 0 of any success)
     default: unknownCalls_.push_back(0xB00 | fn); ret(static_cast<uint32_t>(-1)); break;
     }
 }

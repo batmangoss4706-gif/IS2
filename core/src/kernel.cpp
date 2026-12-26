@@ -1306,7 +1306,9 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
         const bool sce = (fn > 4 || lastRpcPayload_.size() > kShort[fn]) && (payload32(8) == 4 || payload32(8) == 8) && hdrSema && hdrSema <= semas_.size() && semas_[hdrSema - 1].used && eeMemory;
         const size_t h = sce ? 12 : 0;
         auto result = [&](int64_t v) {
-            reply32(0, static_cast<uint32_t>(v));
+            // Sony's library gets two answers: this one says that the request was accepted (0 means refused,
+            // whatever the result), the result itself goes to the address in the request.
+            reply32(0, sce ? 1 : static_cast<uint32_t>(v));
             if (!sce) return;
             bus_.write32(hdrAddr, static_cast<uint32_t>(v));
             if (payload32(8) == 8) bus_.write32(hdrAddr + 4, static_cast<uint32_t>(v >> 32));
@@ -1430,7 +1432,7 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
                 writeStat(arg(0), f);
                 if (sce) for (uint32_t i = 40; i < 64; i += 4) bus_.write32(arg(0) + i, 0);
             }
-            result(ok ? 1 : -2);                        // the disc's driver says 1, not 0 (Shadow of the Colossus checks)
+            result(ok ? 0 : -2);                        // (the disc's driver says 1, IOMAN makes 0 of any success; Shadow of the Colossus checks)
             return true; }
         case 9: {                                       // dopen(name)
             const std::string name = pathFrom(0, 3);

@@ -43,7 +43,7 @@ static void request(unsigned fn, const void* data, unsigned bytes, volatile void
 
 // The file service as games built with later libraries call it: each request says which semaphore to
 // signal and where to put the result, which may be a stack in the scratchpad (Crash Twinsanity).
-static int fileSema;
+static int fileSema, accepted = 1;
 static unsigned filePacket[262] __attribute__((aligned(64))), fileAnswer[4] __attribute__((aligned(16)));
 static int fileCall(unsigned fn, unsigned words, const char* path, unsigned size) {
     volatile int* result = (volatile int*)0x70003D20;
@@ -51,6 +51,7 @@ static int fileCall(unsigned fn, unsigned words, const char* path, unsigned size
     filePacket[0] = fileSema; filePacket[1] = (unsigned)result; filePacket[2] = 4;
     if (path) { char* to = (char*)(filePacket + words); while ((*to++ = *path++)) {} }
     request(fn, filePacket, size, fileAnswer, 4);
+    if (!fileAnswer[0]) accepted = 0;                       // the service says it took the request, also when the result is 0
     kcall(0x44, fileSema, 0, 0, 0);
     return *result;
 }
@@ -81,7 +82,7 @@ static int files(void) {
     ask[0] = first; request(5, ask, 4, at, 4);
     ask[0] = 0x78000; request(4, ask, 12, at, 4);
     ps2_print(first >= 0x10000 && at[0] == first ? "iop memory ok\n" : "iop memory FAILED\n");
-    return fd > 0 && got == 16 && data[0] == 0x07070707u && found == 1 && size == 100 && kind == 2 && none == -2 && entries > 40
+    return fd > 0 && got == 16 && data[0] == 0x07070707u && !found && size == 100 && accepted && kind == 2 && none == -2 && entries > 40
         && first >= 0x10000 && at[0] == first;
 }
 

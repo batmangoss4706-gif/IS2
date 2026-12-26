@@ -519,14 +519,18 @@ std::string scoutDisc(Disc& disc, Iso9660& fs, uint64_t bytes, uint32_t startOfB
     std::stable_sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.second.size < b.second.size; });
     uint64_t left = bytes / Disc::kSectorSize;
     std::vector<uint8_t> buf(64 * Disc::kSectorSize);
-    for (const auto& f : files) {
-        uint32_t todo = static_cast<uint32_t>(std::min<uint64_t>((uint64_t(f.second.size) + Disc::kSectorSize - 1) / Disc::kSectorSize, startOfBig)), at = f.second.lba;
+    auto read = [&](uint32_t at, uint32_t todo) {
         while (todo && left) {
             const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(left, std::min<uint32_t>(todo, 64)));
             if (!disc.readSectors(at, n, buf.data())) break;
             at += n; todo -= n; left -= n;
         }
-    }
+    };
+    auto sectors = [](const DiscFile& f) { return static_cast<uint32_t>((uint64_t(f.size) + Disc::kSectorSize - 1) / Disc::kSectorSize); };
+    for (const auto& f : files) read(f.second.lba, std::min(sectors(f.second), startOfBig));
+    // then the rest of the ones that can be a program or a part of one: only half of one is of no use
+    for (const auto& f : files)
+        if (const uint32_t n = sectors(f.second); n > startOfBig && n <= 4096) read(f.second.lba + startOfBig, n - startOfBig);
     return out;
 }
 
