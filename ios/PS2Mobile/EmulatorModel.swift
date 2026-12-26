@@ -144,6 +144,12 @@ final class EmulatorModel: ObservableObject {
         if let memory, let packed = try? (memory as NSData).compressed(using: .zlib) {
             try? packed.write(to: folder.appendingPathComponent("memory.z"))
         }
+        // What was kept when games stopped or hung by themselves in the last days (the three newest).
+        func when(_ file: URL) -> Date { (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast }
+        let kept = ((try? fm.contentsOfDirectory(at: docs.appendingPathComponent("CrashLogs"), includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("memory-") && when($0) > Date().addingTimeInterval(-3 * 86400) }
+            .sorted { when($0) > when($1) }.prefix(3)
+        for file in kept { try? fm.copyItem(at: file, to: folder.appendingPathComponent(file.lastPathComponent)) }
         var made: URL?, trouble: NSError?
         NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: &trouble) { ready in
             if (try? fm.copyItem(at: ready, to: zip)) != nil { made = zip }

@@ -142,10 +142,37 @@ int main(void) {
       unsigned wrong = 0;
       for (unsigned i = 0; i < out; ++i) if (moved[2 * i] != i + 1 || moved[2 * i + 1] != ~(u64)(i + 1)) ++wrong;
       SHOW("a big block moved through the scratchpad: wrong quadwords", wrong + (moved[2 * out] != 0)); }
+    // The two started while the DMA controller stands still, the way out first: they go together.
+    { for (unsigned i = 0; i < 2 * 2700; ++i) moved[i] = 0;
+      const unsigned en = REG32(0x1000F520);
+      REG32(0x1000F590) = en | 1 << 16;
+      REG32(0x1000D080) = 0x300; REG32(0x1000D020) = 0; REG32(0x1000D000) = 0x104;
+      REG32(0x1000D480) = 0x300; REG32(0x1000D430) = (unsigned)(unsigned long)from; REG32(0x1000D420) = 0; REG32(0x1000D400) = 0x144;
+      SHOW("both wait", (REG32(0x1000D000) & 0x100) && (REG32(0x1000D400) & 0x100) && !moved[0]);
+      REG32(0x1000F590) = en;
+      while (REG32(0x1000D000) & 0x100) {}
+      while (REG32(0x1000D400) & 0x100) {}
+      unsigned wrong = 0, out = 0; while (out < 2600 && moved[2 * out]) ++out;
+      for (unsigned i = 0; i < out; ++i) if (moved[2 * i] != i + 1 || moved[2 * i + 1] != ~(u64)(i + 1)) ++wrong;
+      SHOW("the block moved: wrong quadwords", wrong + (out < 2000)); }
     // The same without anyone taking it out: it runs over itself and ends.
     REG32(0x1000D480) = 0; dma(0x1000D400, from, 1500, 0x100);
     while (REG32(0x1000D400) & 0x100) {}
     SHOW("a big one into the scratchpad ends", REG32(0x1000D480) == (1500 * 16 & 0x3FF0) && *(volatile u64*)0x70000000 == from[2 * 1024] && *(volatile u64*)0x70003FF0 == from[2 * 1023]);
+
+    // A chain that waits at a tag leading back to itself, until the program changes the tag.
+    { static u64 loop[8] __attribute__((aligned(16)));
+      const unsigned at = (unsigned)(unsigned long)loop;
+      volatile unsigned* tag0 = (volatile unsigned*)(0x20000000u | at);
+      tag0[0] = 2u << 28; tag0[1] = at; tag0[2] = tag0[3] = 0;
+      tag0[4] = 7u << 28 | 1; tag0[5] = tag0[6] = tag0[7] = 0;
+      tag0[8] = 0x07000777; tag0[9] = tag0[10] = tag0[11] = 0;                                     // END: VIF code MARK
+      REG32(0x10009030) = at; REG32(0x10009020) = 0; REG32(0x10009000) = 0x145;
+      for (volatile int i = 0; i < 3000; ++i) {}
+      SHOW("waits at its tag", (REG32(0x10009000) & 0x100) && REG32(0x10003C30) != 0x777);
+      tag0[1] = at + 16;
+      while (REG32(0x10009000) & 0x100) {}
+      SHOW("goes on when it is changed", REG32(0x10003C30) == 0x777); }
 
     // Registers read and written a byte or half at a time (Crash Twinsanity looks at the second byte of a CHCR).
     REG32(0x1000D410) = 0x00123450;

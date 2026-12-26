@@ -87,6 +87,8 @@ public:
     // (which waits for the GPU) and showing it once is enough.
     bool displayChanged(const uint64_t* priv);
     void forgetDisplay() { dispKey_ = 0; }
+    // Bytes of textures and queued work held: the cache, versions kept for reuse, the batch being made.
+    size_t held(int what) const { return what == 0 ? texCacheBytes_ : what == 1 ? texStoreBytes_ : batchHeld_; }
     bool displayPending() const { return dispPending_; }
     bool takeDisplay(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h, bool wait);
 
@@ -196,6 +198,7 @@ private:
     // CLUT cache
     uint32_t clut_[256] = {};
     void loadClut(uint64_t tex0);
+    uint32_t cbp_[2] = {~0u, ~0u};                // CBP0 / CBP1: where the palettes last loaded came from
 
     // Drawing
     uint64_t primAttr() const { return (prmodecont_ & 1) ? prim_ : prmode_; }
@@ -272,6 +275,9 @@ private:
     void protectPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1);   // read by queued drawing: not to be overwritten yet
     bool rectDirty(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) const;   // drawn by queued prims?
     std::vector<std::unique_ptr<TexEntry>> retired_;
+    size_t batchHeld_ = 0;                        // bytes kept for the batch being queued: retired textures and uploads
+    void retireTexture(std::unique_ptr<TexEntry> e);
+    void boundBatch(bool now);
     // Decoded textures kept by content: games re-upload the same textures every frame
     // (MC3 streams hundreds per frame through a small area of VRAM), so a texture whose
     // pages hold exactly what they held when it was decoded is reused, not decoded again.

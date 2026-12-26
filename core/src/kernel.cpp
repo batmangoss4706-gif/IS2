@@ -394,13 +394,17 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
         return true;
     }
     switch (addr) {
-    case 0x1000E000: dmaCtrl_ = static_cast<uint32_t>(v); dmaStallMoved(); return true;   // (stall control may be off now)
+    case 0x1000E000:
+        dmaOff_ = !(v & 1) && ((dmaCtrl_ & 1) || dmaOff_);                  // (it was on when the program began)
+        dmaCtrl_ = static_cast<uint32_t>(v); dmaStallMoved();
+        if (dmaHeld_) dmaLetGo();
+        return true;   // (stall control may be off now)
     case 0x1000E020: dmaPcr_ = static_cast<uint32_t>(v); return true;
     case 0x1000E030: dmaSqwc_ = static_cast<uint32_t>(v); return true;
     case 0x1000E040: dmaRbsr_ = static_cast<uint32_t>(v); return true;
     case 0x1000E050: dmaRbor_ = static_cast<uint32_t>(v); return true;
     case 0x1000E060: dmaStadr_ = static_cast<uint32_t>(v) & 0x7FFFFFFF; dmaStallMoved(); return true;
-    case 0x1000F590: dmaEnable_ = static_cast<uint32_t>(v); return true;   // D_ENABLEW
+    case 0x1000F590: dmaEnable_ = static_cast<uint32_t>(v); if (dmaHeld_) dmaLetGo(); return true;   // D_ENABLEW
     case 0x10003000: if (v & 1) { vuSync(kVsGifReset); gs_.gifReset(); } return true;  // GIF_CTRL
     case 0x10003010:                                                        // GIF_MODE: bit 0 masks PATH3
         if (gifMode_ == (v & 5)) return true;
@@ -428,6 +432,7 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
         return true;
     case 0x12001000: if (vuLag_ && vuThreadOn_) applyVuEvents(); gsCsr_ &= ~(v & 0x1F); return true;                     // write 1 to clear events
     case 0x12001010: gsImr_ = v; return true;
+    case 0x12001040: return true;                         // GS_BUSDIR: a picture is read back by what TRXDIR says
     default: return false;
     }
 }
@@ -631,6 +636,19 @@ std::string System::threadReport() {
     for (int c = 0; c < 10; ++c) {
         std::snprintf(b, sizeof b, "D%d chcr=%08X madr=%08X qwc=%X tadr=%08X\n", c, dma_[c].chcr, dma_[c].madr, dma_[c].qwc, dma_[c].tadr);
         if (dma_[c].chcr || dma_[c].madr) out += b;
+    }
+    if (spMovePos_) {                                              // who moved what through the scratchpad last
+        out += "scratchpad DMA, oldest first:\n";
+        std::vector<uint32_t> from;
+        for (uint32_t i = 0; i < 16; ++i) {
+            const SpMove& m = spMoves_[(spMovePos_ + i) & 15];
+            if (!m.ch) continue;
+            std::snprintf(b, sizeof b, "  f%u D%u chcr=%X madr=%X qwc=%X tadr=%X sadr=%X enable=%X by %X<-%X\n", m.vblank, m.ch, m.chcr, m.madr, m.qwc,
+                          m.tadr, m.sadr, m.enable, m.pc, m.ra);
+            out += b;
+            for (uint32_t a : {m.pc, m.ra}) if (std::find(from.begin(), from.end(), a & ~63u) == from.end()) from.push_back(a & ~63u);
+        }
+        for (size_t i = from.size() > 6 ? from.size() - 6 : 0; i < from.size(); ++i) code("  mover", from[i], 128, 320);
     }
     for (size_t i = 0; i < semas_.size(); ++i) {
         const Sema& s = semas_[i];
@@ -938,6 +956,7 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
         iopReboot(image);
         return;
     }
+    if (cid == 0x80000001 && size >= 24) { if (iopk_) iopk_->setSreg(bus_.read32(src + 16), bus_.read32(src + 20)); return; }
     if (iopActive_ && !(cid & 0x80000000u)) {
         std::vector<uint32_t> words(std::min<uint32_t>(size, 128) / 4);
         for (size_t i = 0; i < words.size(); ++i) words[i] = bus_.read32(src + static_cast<uint32_t>(i) * 4);
@@ -1083,7 +1102,10 @@ void System::setupIopKernel() {
             for (size_t i = 2; i < p.size() && i < 12; ++i) { std::snprintf(b, sizeof b, " %08X", p[i]); l += b; }
             emit(l + "\n");
         }
-        queueIopReply(p[2], std::vector<uint32_t>(p.begin() + 4, p.end()));
+        // As the module made it, the header's fourth word (free for its own use) too: RAD's sound driver
+        // (The Incredible Hulk) says there what the message is, and the game waited for it for ever.
+        iopReplies_.push_back(p);
+        if (!(p[0] & 0xFF)) iopReplies_.back()[0] = static_cast<uint32_t>(p.size() * 4);
     };
 }
 

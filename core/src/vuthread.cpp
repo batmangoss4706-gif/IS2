@@ -58,7 +58,8 @@ void System::gqPush(int path, const uint64_t* q, size_t count) {
 void System::gqPublish() {
     if (gqPending_.empty()) return;
     {
-        std::lock_guard<std::mutex> lk(gqMutex_);
+        std::unique_lock<std::mutex> lk(gqMutex_);
+        if (gq_.size() >= kMaxGq) gqDone_.wait(lk, [&] { return gq_.size() < kMaxGq; });
         ++chunksOut_;
         gq_.push_back(std::move(gqPending_));
     }
@@ -96,7 +97,7 @@ void System::gsThreadLoop() {
         lk.lock();
         chunksOut_.fetch_sub(1, std::memory_order_release);
         gqBusy_ = false;
-        if (gq_.empty()) gqDone_.notify_all();
+        if (gq_.empty() || gq_.size() == kMaxGq - 1) gqDone_.notify_all();
     }
 }
 
@@ -122,7 +123,9 @@ void System::vqPush(uint8_t kind, const void* data, uint32_t count, uint32_t byt
 void System::vqPublish() {
     if (vqPending_.empty()) return;
     {
-        std::lock_guard<std::mutex> lk(vqMutex_);
+        // A program that sends drawing faster than it can be drawn has to wait at some point.
+        std::unique_lock<std::mutex> lk(vqMutex_);
+        if (vq_.size() >= kMaxVq) vqDone_.wait(lk, [&] { return vq_.size() < kMaxVq; });
         ++chunksOut_;
         vq_.push_back(std::move(vqPending_));
     }
@@ -247,7 +250,7 @@ void System::vuThreadLoop() {
         lk.lock();
         chunksOut_.fetch_sub(1, std::memory_order_release);        // (after its GIF packets were counted)
         vqBusy_ = false;
-        if (vq_.empty()) vqDone_.notify_all();
+        if (vq_.empty() || vq_.size() == kMaxVq - 1) vqDone_.notify_all();
     }
 }
 

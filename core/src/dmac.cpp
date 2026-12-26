@@ -61,12 +61,13 @@ bool System::dmaWrite(int ch, uint32_t reg, uint32_t v) {
         // it; turning a paused chain into normal mode made Midnight Club 3's movie player
         // lose the chain's next tag (skipped video data: blocky pictures, then a freeze).
         if (c.chcr & 0x100) {
-            if (!(v & 0x100)) { c.chcr &= ~0x100u; if (ch == 9) toSprOn_ = false; }
+            if (!(v & 0x100)) { c.chcr &= ~0x100u; if (ch == 9) toSprOn_ = false; dmaLater_ &= ~(1u << ch); dmaHeld_ &= ~(1u << ch); }
             return true;
         }
         const bool start = (v & 0x100) != 0;
         c.chcr = v;
-        if (start) dmaStart(ch);
+        if (start && dmaSuspended()) dmaHeld_ |= 1u << ch;          // all of them go together when it is let on again
+        else if (start) dmaStart(ch);
         return true; }
     case 0x10: c.madr = ch >= 8 ? v & 0x7FFFFFFFu : v; return true;    // (the scratchpad channels only go to RAM)
     case 0x20: c.qwc = v & 0xFFFF; return true;
@@ -198,7 +199,48 @@ void System::toSprCheck() {
     if (toSprOn_ && now() - toSprSince_ > 20000) toSprRun(~0u);
 }
 
+// A chain that goes on and on: tags that lead back to themselves until the program changes one of them,
+// or one that never ends. The console sends it bit by bit while the program runs. Here a whole chain is
+// sent at once, so such a one goes on a little later (as long as the console would have needed for what it
+// has sent so far); all of it at once took the memory for gigabytes of drawing.
+void System::dmaPause(int ch, uint64_t cycles) {
+    if (!(dmaPauseSeen_ & (1u << ch))) {
+        dmaPauseSeen_ |= 1u << ch;
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "[dma] %s: a chain that doesn't end by itself (tag at %08X, sent %llu qw): it goes on bit by bit\n",
+                      kChannelName[ch], dma_[ch].tadr, (unsigned long long)dmaStats_.qwords[ch]);
+        emit(buf);
+    }
+    dmaLater_ |= 1u << ch;
+    dmaLaterAt_[ch] = now() + cycles;
+}
+
+// D_ENABLEW.CPND or D_CTRL.DMAE: nothing moves until the program lets it. Programs that need two channels
+// to run side by side start both this way, in any order: toSPR has to bring something before fromSPR looks.
+bool System::dmaSuspended() const { return ((dmaEnable_ >> 16) & 1) || dmaOff_; }
+
+void System::dmaLetGo() {
+    if (dmaSuspended()) return;
+    static constexpr int order[10] = {9, 8, 0, 1, 2, 3, 4, 5, 6, 7};
+    for (int ch : order)
+        if ((dmaHeld_ >> ch) & 1) {
+            dmaHeld_ &= ~(1u << ch);
+            if (dma_[ch].chcr & 0x100) dmaStart(ch);
+        }
+}
+
+void System::dmaResume() {
+    for (int ch = 0; ch < 3; ++ch)
+        if ((dmaLater_ >> ch) & 1 && now() >= dmaLaterAt_[ch]) {
+            dmaLater_ &= ~(1u << ch);
+            if (dma_[ch].chcr & 0x100) dmaStart(ch);
+        }
+}
+
 void System::dmaStart(int ch) {
+    dmaLater_ &= ~(1u << ch);
+    if (ch >= 8) spMoves_[spMovePos_++ & 15] = {cpu_.currentPc(), static_cast<uint32_t>(cpu_.gpr[31].lo), static_cast<uint32_t>(ch), dma_[ch].chcr, dma_[ch].madr,
+                                                dma_[ch].qwc, dma_[ch].tadr, dma_[ch].sadr, dmaEnable_, static_cast<uint32_t>(vblanks_)};
     const auto tStart = std::chrono::steady_clock::now();
     struct Timer { double& acc; std::chrono::steady_clock::time_point t; ~Timer() { acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); } } timer{dbgDma_, tStart};
     DmaChannel& c = dma_[ch];
@@ -258,6 +300,16 @@ void System::dmaStart(int ch) {
                 const bool irq = (tag >> 31) & 1;
                 c.chcr = (c.chcr & 0xFFFF) | (static_cast<uint32_t>(tag) & 0xFFFF0000u);
                 c.madr = static_cast<uint32_t>(tag >> 32) & 0x7FFFFFF0u;
+                if (qwc && c.madr < 0x80000) {                      // the kernel's memory: that wasn't a tag
+                    if (!spLost_) {
+                        spLost_ = true;
+                        char buf[200];
+                        std::snprintf(buf, sizeof buf, "[dma] fromSPR: no tag at %04X (%016llX, piece %d): stopped there. State:\n", (c.sadr - 16) & 0x3FF0,
+                                      static_cast<unsigned long long>(tag), guard);
+                        emit(buf + threadReport());
+                    }
+                    break;
+                }
                 copyOut(qwc);
                 if (id == 0 && ((dmaCtrl_ >> 4) & 3) == 2) dmaStadr_ = c.madr;
                 if (id == 7 || (irq && tie)) break;
@@ -323,7 +375,10 @@ void System::dmaStart(int ch) {
         if (vifFull(ch)) { vifFront_[ch].paused = last ? 2 : 1; return; }
         if (last) { dmaFinish(ch); return; }
     }
-    for (int guard = 0; guard < 1 << 20; ++guard) {
+    uint32_t sent = 0;
+    for (uint32_t tags = 0;; ++tags) {
+        if (sent > (2u << 20) || tags > (1u << 18)) { dmaPause(ch, 2ull * sent + 4ull * tags); return; }
+        const uint32_t here = c.tadr;
         const uint8_t* tp = dmaPointer(c.tadr, 16);
         if (!tp) break;
         uint64_t tag; std::memcpy(&tag, tp, 8);
@@ -331,6 +386,7 @@ void System::dmaStart(int ch) {
         const bool irq = (tag >> 31) & 1;
         const uint32_t addr = static_cast<uint32_t>(tag >> 32) & 0xFFFFFFF0u;
         c.chcr = (c.chcr & 0xFFFF) | (static_cast<uint32_t>(tag) & 0xFFFF0000u);
+        sent += qwc;
         if (tte && ch < 2) vifFeed(ch, reinterpret_cast<const uint32_t*>(tp + 8), 2);
         bool end = false;
         uint32_t dataAt = c.tadr + 16, next = 0;
@@ -367,6 +423,7 @@ void System::dmaStart(int ch) {
         const bool last = end || (irq && tie);
         if (vifFull(ch)) { vifFront_[ch].paused = last ? 2 : 1; return; }
         if (last) break;
+        if (id == 2 && !qwc && c.tadr == here) { dmaPause(ch, 1024); return; }     // waits here until the program changes the tag
     }
     dmaFinish(ch);
 }
@@ -1101,7 +1158,7 @@ size_t System::path3Packet(const uint64_t* q, size_t count) {
 void System::path3Arrive(const uint64_t* q, size_t count) {
     const bool masked = p3Masked_ || p3ModeMasked_;
     if (!p3Held_.empty()) {
-        if (masked) { p3Held_.insert(p3Held_.end(), q, q + count * 2); return; }
+        if (masked && p3Held_.size() < (4u << 20)) { p3Held_.insert(p3Held_.end(), q, q + count * 2); return; }     // (32 MB: nobody waits for that)
         path3Release(true);
     }
     size_t pass = count;
@@ -1161,7 +1218,7 @@ void System::resetDma() {
     vuSync();
     for (DmaChannel& c : dma_) c = DmaChannel{};
     for (Vif& v : vif_) v = Vif{};
-    toSprOn_ = false;
+    toSprOn_ = false; dmaLater_ = dmaHeld_ = 0; dmaOff_ = false;
     dmaWaits_ = false; dmaCtrl_ = dmaPcr_ = dmaSqwc_ = dmaRbsr_ = dmaRbor_ = dmaStadr_ = 0;
     dmaEnable_ = 0x1201;
     std::memset(fifoBuf_, 0, sizeof fifoBuf_);

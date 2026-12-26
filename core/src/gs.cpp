@@ -144,6 +144,8 @@ void GS::reset() {
     vcount_ = 0;
     std::memset(clut_, 0, sizeof clut_);
     batch_.clear(); states_.clear(); batchPals_.clear(); batchArea_ = 0; std::memset(batchDirty_, 0, sizeof batchDirty_);
+    decodes_.clear(); retired_.clear(); batchHeld_ = 0; clutOpsCur_ = 0; batchPalKey_ = ~0ull;      // (they point into what goes next)
+    trxDeferred_ = trxWaitFirst_ = false; cbp_[0] = cbp_[1] = ~0u;
     texCache_.clear(); texCacheBytes_ = 0; texStore_.clear(); texStoreBytes_ = 0; rtCount_.clear(); std::fill(std::begin(pageHashOk_), std::end(pageHashOk_), false); tex_ = nullptr; palKey_ = ~0ull; ++clutVersion_;
     for (uint32_t& g : pageGen_) ++g;
     stats = Stats{};
@@ -384,16 +386,16 @@ void GS::writeReg(uint8_t reg, uint64_t v) {
 void GS::loadClut(uint64_t tex0) {
     const uint32_t cld = bits(tex0, 61, 3);
     const uint32_t cbp = bits(tex0, 37, 14);
-    static uint32_t cbp0 = ~0u, cbp1 = ~0u;
     switch (cld) {
     case 0: return;
     case 1: break;
-    case 2: cbp0 = cbp; break;
-    case 3: cbp1 = cbp; break;
-    case 4: if (cbp == cbp0) return; cbp0 = cbp; break;
-    case 5: if (cbp == cbp1) return; cbp1 = cbp; break;
+    case 2: cbp_[0] = cbp; break;
+    case 3: cbp_[1] = cbp; break;
+    case 4: if (cbp == cbp_[0]) return; cbp_[0] = cbp; break;
+    case 5: if (cbp == cbp_[1]) return; cbp_[1] = cbp; break;
     default: return;
     }
+    if (decodes_.size() > 8192) boundBatch(true);
     ++clutVersion_;
     const uint32_t psm = bits(tex0, 20, 6);
     const uint32_t cpsm = bits(tex0, 51, 4);
@@ -543,6 +545,7 @@ void GS::trxWords(Trx& t, const uint64_t* d, size_t n, bool write, uint32_t* to)
 }
 
 void GS::startTransfer() {
+    boundBatch(decodes_.size() > 8192);
     {   // queued primitives only matter if they drew where this transfer goes (or reads from)
         const int w = static_cast<int>(bits(trxreg_, 0, 12)), h = static_cast<int>(bits(trxreg_, 32, 12));
         const int dx = static_cast<int>(bits(trxpos_, 32, 11)), dy = static_cast<int>(bits(trxpos_, 48, 11));
@@ -633,6 +636,7 @@ void GS::transferWords(const uint64_t* data, size_t n) {
     if (trxDeferred_) {                                      // the render thread writes it, in order
         std::vector<uint64_t>& w = decodes_[trxOp_].words;
         w.insert(w.end(), data, data + n);
+        batchHeld_ += n * 8;
     }
     trxWords(t, data, n, !trxDeferred_);
     trxX_ = t.x; trxY_ = t.y; trxActive_ = t.active; trxPending_ = t.pending; trxPendingBits_ = t.pendingBits;
@@ -1729,7 +1733,7 @@ void GS::submit() {
     clutOpsCur_ = 0;
     batch_.clear(); states_.clear(); batchPals_.clear(); retired_.clear(); decodes_.clear();
     batchPalKey_ = ~0ull;
-    batchArea_ = 0;
+    batchArea_ = 0; batchHeld_ = 0;
     std::memset(batchDirty_, 0, sizeof batchDirty_);
 }
 
@@ -1938,7 +1942,27 @@ void GS::markDrawn(int x0, int y0, int x1, int y1) {
     if (p.zte && !p.zmsk) markPages(p.zpsm, p.zbp, p.fbw, x0, y0, x1, y1);
 }
 
+// What a batch keeps for its primitives (replaced versions of textures, uploads) can add up to far more
+// than the primitives themselves: a game that writes small pieces into a big texture and draws after each
+// makes a new version every time, 4 MB each. A phone closes the app for that, so such a batch goes early;
+// at most kFly more are under way.
+void GS::boundBatch(bool now) {
+    if (!now && batchHeld_ < (32u << 20)) return;
+    if (batch_.empty() && decodes_.empty()) {                // nothing queued uses them, only batches under way may
+        if (async_) waitIdle(kSyncOther);
+        retired_.clear(); batchHeld_ = 0;
+        return;
+    }
+    submit();
+}
+
+void GS::retireTexture(std::unique_ptr<TexEntry> e) {
+    batchHeld_ += e->rgba.size() * 4 + e->idx.size();
+    retired_.push_back(std::move(e));
+}
+
 const GS::TexEntry* GS::cachedTexture() {
+    boundBatch(false);
     const PixSetup& p = ps_;
     // Clamp regions reaching past the texture size need texels outside the cached area.
     if ((p.wmS >= 2 && p.maxU >= p.tw) || (p.wmT >= 2 && p.maxV >= p.th)) return nullptr;
@@ -1959,7 +1983,7 @@ const GS::TexEntry* GS::cachedTexture() {
     std::unique_ptr<TexEntry> prevOwned;
     // Queued primitives may still use the old version: it is kept until the next flush
     // (pushed after any flush below, so it also outlives this function's own use of it).
-    struct Retire { GS* gs; std::unique_ptr<TexEntry>& p; ~Retire() { if (p) gs->retired_.push_back(std::move(p)); } } retire{this, prevOwned};
+    struct Retire { GS* gs; std::unique_ptr<TexEntry>& p; ~Retire() { if (p) gs->retireTexture(std::move(p)); } } retire{this, prevOwned};
     if (e) {
         bool valid = true;
         for (size_t k = 0; k < e->pages.size(); ++k) if (pageGen_[e->pages[k]] != e->gens[k]) { valid = false; break; }
@@ -2116,13 +2140,13 @@ uint64_t GS::contentOf(const std::vector<uint16_t>& pages) {
 
 void GS::storeTexture(uint64_t key, std::unique_ptr<TexEntry> e) {
     if (!e) return;
-    if (!e->content) { retired_.push_back(std::move(e)); return; }
+    if (!e->content) { retireTexture(std::move(e)); return; }
     const size_t bytes = e->rgba.size() * 4 + e->idx.size();
     const uint64_t k = key ^ (e->content * 0x9E3779B97F4A7C15ull);
     auto it = texStore_.find(k);
     if (it != texStore_.end()) {                              // same version kept already
         texStoreBytes_ -= it->second->rgba.size() * 4 + it->second->idx.size();
-        retired_.push_back(std::move(it->second));
+        retireTexture(std::move(it->second));
         texStore_.erase(it);
     }
     texStoreBytes_ += bytes;
@@ -2134,7 +2158,7 @@ void GS::storeTexture(uint64_t key, std::unique_ptr<TexEntry> e) {
         for (size_t i = 0; i < uses.size() / 2; ++i) {
             auto f = texStore_.find(uses[i].second);
             texStoreBytes_ -= f->second->rgba.size() * 4 + f->second->idx.size();
-            retired_.push_back(std::move(f->second));         // queued primitives may still use it
+            retireTexture(std::move(f->second));              // queued primitives may still use it
             texStore_.erase(f);
         }
     }
@@ -2727,6 +2751,7 @@ bool GS::loadState(const char*& p, const char* end) {
         getRaw(p, end, clut_) && getRaw(p, end, curPath_) && getRaw(p, end, curPrim_) && getRaw(p, end, ctxIndex) && getRaw(p, end, ps_);
     cur_ = ctxIndex >= 0 && ctxIndex < 2 ? &ctx_[ctxIndex] : nullptr;
     batch_.clear(); states_.clear(); batchPals_.clear(); batchArea_ = 0; std::memset(batchDirty_, 0, sizeof batchDirty_);
+    decodes_.clear(); retired_.clear(); batchHeld_ = 0; clutOpsCur_ = 0; batchPalKey_ = ~0ull;
     texCache_.clear(); texCacheBytes_ = 0; texStore_.clear(); texStoreBytes_ = 0; rtCount_.clear(); std::fill(std::begin(pageHashOk_), std::end(pageHashOk_), false); tex_ = nullptr; palKey_ = ~0ull; ++clutVersion_;
     if (ok && cur_ && ps_.tme) tex_ = cachedTexture();
     return ok;

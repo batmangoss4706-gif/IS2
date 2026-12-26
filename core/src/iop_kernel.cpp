@@ -47,7 +47,7 @@ void IopKernel::reset() {
     libs_.clear();
     for (int i = 0; i < kNumHostLibs; ++i) libs_.push_back({kHostLibs[i], {}, true});
     modules_.clear(); nextModuleId_ = 2;
-    servers_.clear(); eeCalls_.clear(); nextRpcId_ = 0; loggedEeCalls_ = 0; rpcQueues_.clear(); queueThread_.clear(); serving_.clear(); cmdHandlers_.clear();
+    servers_.clear(); eeCalls_.clear(); nextRpcId_ = 0; loggedEeCalls_ = 0; rpcQueues_.clear(); queueThread_.clear(); serving_.clear(); cmdHandlers_.clear(); std::fill(std::begin(sregs_), std::end(sregs_), 0u);
     files_.clear(); devices_.clear(); deviceFiles_.clear(); nested_.clear();
     unknownCalls_.clear(); reportedCalls_.clear(); missingLibs_.clear();
     hostLibsdUsed_ = false; sd_ = SdState{};

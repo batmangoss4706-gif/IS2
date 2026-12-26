@@ -198,6 +198,7 @@ StopReason System::runFrame() {
             iopTick();
             processIopReplies();
             toSprCheck();
+            if (__builtin_expect(dmaLater_, 0)) dmaResume();
             deliverPendingIntc();
             dbgSlice_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tm).count();
         }
@@ -403,6 +404,16 @@ std::string System::profileReport() const {
         threads += "\n";
     }
     return h + threads + top(profPc_, "EE pc (64-byte blocks)") + top(profPcMain_, "thread 1 pc") + top(profRa_, "return address register") + calls;
+}
+
+// (Read while the threads run: good enough for a look at the sizes.)
+std::string System::backlog() const {
+    char b[300];
+    std::snprintf(b, sizeof b, "vblank %llu, EE at %08X; pieces of drawing waiting %d, PATH3 held %zu KB, textures %zu + %zu + %zu MB, "
+                  "VIF1 %llu MB, GIF %llu MB so far, channels going on %X", static_cast<unsigned long long>(vblanks_), cpu_.currentPc(),
+                  chunksOut_.load(), p3Held_.size() / 128, gs_.held(0) >> 20, gs_.held(1) >> 20, gs_.held(2) >> 20,
+                  static_cast<unsigned long long>(dmaStats_.qwords[1] >> 16), static_cast<unsigned long long>(dmaStats_.qwords[2] >> 16), dmaLater_ | dmaHeld_ << 16);
+    return b;
 }
 
 std::vector<uint8_t> System::memoryImage() {

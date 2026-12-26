@@ -597,8 +597,8 @@ void IopKernel::libSifman(int fn) {
 void IopKernel::libSifcmd(int fn) {
     switch (fn) {
     case 4: case 5: case 8: case 9: case 14: ret(0); break;     // init / buffers / sceSifInitRpc
-    case 6: ret(0); break;                                      // sceSifGetSreg
-    case 7: ret(0); break;
+    case 6: ret(sregs_[arg(0) & 31]); break;                    // sceSifGetSreg
+    case 7: sregs_[arg(0) & 31] = arg(1); ret(arg(1)); break;   // sceSifSetSreg
     case 10: cmdHandlers_[arg(0)] = CmdHandler{arg(1), arg(2), cpu.gpr[28]}; ret(0); break;   // sceSifAddCmdHandler
     case 11: cmdHandlers_.erase(arg(0)); ret(0); break;
     case 12: case 13: case 28: case 29: {                       // sceSifSendCmd(cid, pkt, psize, src, dst, size)
@@ -1657,9 +1657,11 @@ void IopKernel::serveRpc(uint32_t queue, Thread& t, const IopCpu::Context& loop,
 bool IopKernel::commandFromEe(uint32_t cid, const std::vector<uint32_t>& packet) {
     auto it = cmdHandlers_.find(cid);
     if (it == cmdHandlers_.end() || !it->second.func) return false;
-    for (size_t i = 0; i < packet.size() && i < 32; ++i) cpu.write32(cmdPacketBuf_ + static_cast<uint32_t>(i) * 4, packet[i]);
     const CmdHandler h = it->second;
-    deferredCalls_.push_back([this, h] { callInInterrupt(h.func, cmdPacketBuf_, h.data, 0, h.gp, nullptr); });
+    deferredCalls_.push_back([this, h, packet] {              // (several in a row: each one's packet is there when its handler runs)
+        for (size_t i = 0; i < packet.size() && i < 32; ++i) cpu.write32(cmdPacketBuf_ + static_cast<uint32_t>(i) * 4, packet[i]);
+        callInInterrupt(h.func, cmdPacketBuf_, h.data, 0, h.gp, nullptr);
+    });
     return true;
 }
 

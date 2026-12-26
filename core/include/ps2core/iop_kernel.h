@@ -253,6 +253,10 @@ private:
     int loggedEeCalls_ = 0;
     struct CmdHandler { uint32_t func, data, gp; };
     std::map<uint32_t, CmdHandler> cmdHandlers_;
+    uint32_t sregs_[32] = {};                                  // sceSifGetSreg / SetSreg
+public:
+    void setSreg(uint32_t index, uint32_t value) { sregs_[index & 31] = value; }   // the EE's "set SREG" command
+private:
 
     // files
     struct File { uint32_t lsn, size, pos; };

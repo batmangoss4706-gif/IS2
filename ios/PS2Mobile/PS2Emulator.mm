@@ -91,6 +91,17 @@ using ps2::AudioRing;
         self.vuLag = YES;
         self.autoSkip = YES;
         self.coolWhenHot = YES;
+        // iOS says memory runs short (and closes the app if it goes on): what holds it, for the log.
+        __weak PS2Emulator *weakSelf = self;
+        [[NSNotificationCenter defaultCenter] addObserverForName:@"UIApplicationDidReceiveMemoryWarningNotification" object:nil queue:nil usingBlock:^(NSNotification *note) {
+            (void)note;
+            PS2Emulator *me = weakSelf;
+            if (!me || !me->_sys) return;
+            task_vm_info_data_t vm{}; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+            const bool ok = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) == KERN_SUCCESS;
+            CrashLogAppend(("[app] memory " + std::to_string(ok ? vm.phys_footprint >> 20 : 0) + " MB: " + me->_sys->backlog() + "\n").c_str());
+            CrashLogWriteSession();
+        }];
     }
     return self;
 }
@@ -256,6 +267,24 @@ using ps2::AudioRing;
     NSData *copy = [NSData dataWithBytes:all.data() length:all.size()];
     if (was) [self start];
     return copy;
+}
+
+// A copy of the console's memory at the moment a game stopped or hung, kept for a problem report that is
+// made later (CrashLogs/memory-<game>.z, the last one of each game). On the emulator's thread, between frames.
+- (void)keepMemory {
+    const std::string gid = _sys->bootInfo().gameId;
+    if (gid.empty()) return;
+    const std::vector<uint8_t> all = _sys->memoryImage();
+    NSData *copy = [NSData dataWithBytes:all.data() length:all.size()];
+    NSString *name = [NSString stringWithFormat:@"memory-%@.z", ToNSString(gid)];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
+        NSData *packed = [copy compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *folder = [docs stringByAppendingPathComponent:@"CrashLogs"];
+        [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+        if ([packed writeToFile:[folder stringByAppendingPathComponent:name] atomically:YES])
+            CrashLogAppend("[app] kept the console's memory for a report\n");
+    }});
 }
 
 - (NSString *)gameID {
@@ -427,6 +456,7 @@ using ps2::AudioRing;
             }
 
             if (_sys->halted()) {
+                [self keepMemory];
                 NSString *reason = r == ps2::StopReason::Exit ? @"Program exited."
                                                               : ToNSString(_sys->lastError());
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -522,7 +552,10 @@ using ps2::AudioRing;
                 CrashLogSetStatus(full.c_str());
                 std::string line = "[status] " + std::string(status) + "\n[status] state: " + dbg + mem + "\n";
                 CrashLogAppend(line.c_str());
-                if (const std::string stuck = _sys->stuckReport(frames); !stuck.empty()) CrashLogAppend(stuck.c_str());
+                if (const std::string stuck = _sys->stuckReport(frames); !stuck.empty()) {
+                    CrashLogAppend(stuck.c_str());
+                    if (_sys->stuckSeconds() == 15) [self keepMemory];
+                }
                 if (++sessionTick % 2 == 0) CrashLogWriteSession();
             }
 

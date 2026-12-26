@@ -113,6 +113,8 @@ public:
     // The console's memories as they are now (only while nothing runs), to look into away from the phone why a
     // game stopped: "IS2MEM1", then for each its name (8 bytes), size (32-bit) and contents.
     std::vector<uint8_t> memoryImage();
+    std::string backlog() const;                   // how much work and memory is queued, for the log when memory runs short
+    int stuckSeconds() const { return stuckFor_; }
     std::string stuckReport(uint64_t pictures, bool leaving = false);   // leaving: the player closes the game now
     // The same details at this moment (added to the log when a game crashes).
     std::string threadReport();
@@ -378,6 +380,18 @@ private:
     void toSprCheck();
     bool toSprOn_ = false, toSprLast_ = false;
     uint64_t toSprSince_ = 0;
+    void dmaPause(int ch, uint64_t cycles);
+    void dmaResume();
+    bool dmaSuspended() const;
+    void dmaLetGo();
+    struct SpMove { uint32_t pc, ra, ch, chcr, madr, qwc, tadr, sadr, enable, vblank; };
+    SpMove spMoves_[16] = {};                       // the last starts of the scratchpad's channels, for reports
+    uint32_t spMovePos_ = 0; bool spLost_ = false;
+    uint32_t dmaHeld_ = 0;                          // channels started while all of them were suspended
+    bool dmaOff_ = false;                           // the program has cleared D_CTRL.DMAE
+    uint32_t dmaLater_ = 0, dmaPauseSeen_ = 0;      // channels whose chain goes on later
+    uint64_t dmaLaterAt_[10] = {};
+    static constexpr size_t kMaxVq = 48, kMaxGq = 128;   // chunks waiting for a thread before the one that makes them waits too
     void dmaDeliver(int ch, const uint8_t* data, uint32_t qwords);
     void gifPath(const uint64_t* q, size_t count, int path);
     uint8_t* vuMem(int unit, bool code);
