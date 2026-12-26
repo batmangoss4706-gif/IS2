@@ -200,6 +200,14 @@ uint32_t System::pollStat(int which, uint32_t value) {
 // can take one now. Called whenever something changes that could allow delivery.
 void System::deliverPendingIntc() {
     if (!userCalls_.empty() || !interruptsEnabled()) return;
+    // In the middle of a load or store (a write to D_STAT or INTC_MASK that lets a waiting interrupt in):
+    // the program's address and registers may not be up to date, and the block engine would carry on with
+    // the next instruction as if nothing had happened, on the handler's registers. (Hulk: Ultimate
+    // Destruction, Vice City.) The CPU stops after this instruction and the interrupt is taken then.
+    if (ioDepth_) {
+        if ((intcStat_ & intcMask_) || (dmacStat_ & dmacMask_ & 0xE3FF) || (alarmRoutine_ && ((intcStat_ >> 12) & 1))) cpu_.interruptSoon();
+        return;
+    }
     // Timer 3 drives the kernel's alarms (SetAlarm). Games that patch the alarm code
     // put their own interrupt routine in the kernel's entry for timer 3, at index 0x12C as
     // SetSyscall counts; the kernel calls it on every timer 3 interrupt, whatever the INTC mask says.
@@ -962,6 +970,7 @@ void System::iopReboot(const std::string& image) {
     if (iopk_) iopk_->reset();          // modules loaded before the reboot are gone
     for (Pad& p : pads_) p = Pad{};     // PADMAN too: the game may use its buffers for something else now
     padStatBuf_ = 0;
+    realPadman_ = false;
     iopActive_ = false;
     iopServices_.erase(std::remove_if(iopServices_.begin(), iopServices_.end(),
                                       [](const IopService& s) { return s.server < 0x00200000u; }), iopServices_.end());
@@ -988,7 +997,7 @@ bool System::runsOnIop(const std::string& path) {
     const size_t slash = up.find_last_of("\\/:");
     const std::string base = slash == std::string::npos ? up : up.substr(slash + 1);
     static const char* const kHle[] = {
-        "SIO2MAN", "PADMAN", "XPADMAN", "MTAPMAN", "XMTAPMAN", "MCMAN", "MCSERV", "XMCMAN", "XMCSERV",
+        "SIO2MAN", "MCMAN", "MCSERV", "XMCMAN", "XMCSERV",
         "CDVDMAN", "CDVDFSV", "DEV9", "SMAP", "ENT_", "NETCNF", "EZNETCNF", "NETMAN", "PS2IP", "INET",
         "IOPRP", "DNAS", "USBD", "USBKB", "USBMOUSE", "LGDEVW", "LGAUD", "MODEM", "ATAD", "HDD", "PFS",
         "FILEIO", "IOMAN", "SIOR", "RMMAN", "SECRMAN", "EESYNC", "UDNL",
@@ -999,9 +1008,11 @@ bool System::runsOnIop(const std::string& path) {
 }
 
 // Services the HLE code answers itself; anything else belongs to a module on the IOP.
-bool System::hleService(uint32_t sid) {
+bool System::hleService(uint32_t sid) const {
     switch (sid) {
-    case 0x80000001: case 0x80000003: case 0x80000006: case 0x80000100: case 0x80000101: case 0x8000010F: case 0x8000011F:
+    case 0x80000100: case 0x80000101: case 0x8000010F: case 0x8000011F:
+        return !realPadman_;
+    case 0x80000001: case 0x80000003: case 0x80000006:
     case 0x80000400: case 0x046D046D:
         return true;
     default:
@@ -1033,6 +1044,7 @@ void System::setupIopKernel() {
     };
     iopk_->discType = disc_ && !disc_->isDvd() ? 0x12 : 0x14;
     if (const char* real = std::getenv("PS2_DISC_REAL"); real && *real == '1') drive_.likeConsole = true;    // for tests
+    if (const char* own = std::getenv("PS2_REAL_PADMAN"); own && *own == '1') padDriver_ = 1;            // for tests
     iopk_->drive.likeConsole = drive_.likeConsole;
     iopk_->dualLayer = iso_ && iso_->dualLayer();
     iopk_->sio2.readPad = [this](int port, uint32_t& buttons, uint32_t& sticks) {      // one DualShock 2, in port 1
@@ -1041,12 +1053,18 @@ void System::setupIopKernel() {
         return port == 0;
     };
     // Games may load their drivers under any file name, or from memory: go by the name inside.
-    iopk_->hostProvides = [](const std::string& name) {
+    iopk_->hostProvides = [this](const std::string& name, uint32_t version) {
         static const char* const kBuiltIn[] = {
-            "sio2man", "padman", "xpadman", "mtapman", "mcman", "xmcman", "mcserv", "cdvd_driver", "cdvd_ee_driver", "dev9", "usb_driver", "usbd",
+            "sio2man", "mtapman", "mcman", "xmcman", "mcserv", "cdvd_driver", "cdvd_ee_driver", "dev9", "usb_driver", "usbd",
             "secrman", "rmman", "dbcman", "io/file_manager", "iox/file_manager", "fileio", "loadmodulebyee", "atad", "hdd", "pfs", "ps2ip",
             "smap", "netman", "inet", "syncee", "rebootbyee",
         };
+        // The built-in controller driver does what versions 4.x do. Any other runs as it is on the disc,
+        // so that the library in the game finds what it expects.
+        if (name.rfind("padman", 0) == 0 || name.rfind("xpadman", 0) == 0) {
+            realPadman_ = padDriver_ == 1 || (version >> 8) != 4;
+            return !realPadman_;
+        }
         for (const char* m : kBuiltIn) if (name.rfind(m, 0) == 0) return true;
         return false;
     };
@@ -1133,11 +1151,19 @@ void System::padUpdate() {
             bus_.write8(base + 45, 2); bus_.write8(base + 46, 3);         // can be configured; DualShock 2
             continue;
         }
-        for (int i = 0; i < 32; ++i) bus_.write8(base + i, data[i]);
-        bus_.write8(base + 48, 0); bus_.write8(base + 52, 1);             // actuator info
-        bus_.write16(base + 80, 4); bus_.write16(base + 82, 7);           // modes: digital, DualShock
+        // Byte for byte what PADMAN 4.21 leaves here for a DualShock 2 (compared with the driver itself).
+        // Crash Twinsanity sets the controller up again and again without the list of pressure buttons.
+        for (int i = 0; i < 20; ++i) bus_.write8(base + i, data[i]);
         bus_.write32(base + 88, padFrame_);
-        bus_.write32(base + 96, connected ? length : 0);
+        bus_.write8(base + 114, 1);                                       // currentTask
+        if (!connected) continue;
+        for (int i = 0; i < 6; ++i) bus_.write8(base + 40 + i, p.align[i]);
+        bus_.write8(base + 46, 6);
+        bus_.write32(base + 48, 0x0A000201);                              // motor 0: function, second function, size, current
+        bus_.write32(base + 52, 0x14010101);                              // motor 1
+        bus_.write32(base + 64, 0x00010002);                              // both at once
+        bus_.write16(base + 80, 4); bus_.write16(base + 82, 7);           // modes: digital, DualShock
+        bus_.write32(base + 96, 32);                                      // length
         bus_.write8(base + 100, 2);                                       // modeConfig: 2 = modes can be changed (DualShock); 1 would mean a fixed-mode pad
         bus_.write8(base + 101, mode);                                    // modeCurId
         bus_.write8(base + 102, 3);                                       // model: DualShock 2
@@ -1145,12 +1171,12 @@ void System::padUpdate() {
         bus_.write8(base + 104, 2);                                       // nrOfModes
         bus_.write8(base + 105, p.analog ? 1 : 0);                        // modeCurOffs
         bus_.write8(base + 106, 2);                                       // actuators
-        bus_.write8(base + 107, 1);
+        bus_.write8(base + 107, 1);                                       // combinations of them
+        bus_.write8(base + 108, p.pressure ? 1 : 0);
         bus_.write8(base + 109, p.analog ? 1 : 0);
-        bus_.write8(base + 112, connected ? 6 : 0);                       // state: STABLE / DISCONNECTED
-        bus_.write8(base + 113, 0);                                       // reqState: COMPLETE
-        bus_.write8(base + 114, 1);                                       // currentTask
-        bus_.write8(base + 115, 1);
+        bus_.write8(base + 110, p.lock);
+        bus_.write8(base + 112, 6);                                       // state: STABLE (request state 0: COMPLETE)
+        if (p.analog) { bus_.write16(base + 121, 0xFFFF); bus_.write8(base + 123, 3); }   // values a poll can report: 18
     }
     if (padStatBuf_) {
         const uint32_t base = padStatBuf_ + ((padFrame_ & 1) ? 128 : 0);
@@ -1509,6 +1535,12 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             return true;
         case 0x06:                                      // set main mode (digital / analog)
             pads_[port].analog = payload32(12) == 1;
+            if (!pads_[port].analog) pads_[port].pressure = false;
+            pads_[port].lock = static_cast<uint8_t>(payload32(16));
+            result(1);
+            return true;
+        case 0x08:                                      // which byte of a poll drives which motor
+            for (int i = 0; i < 6; ++i) pads_[port].align[i] = static_cast<uint8_t>(payload32(12 + (i & 4)) >> (8 * (i & 3)));
             result(1);
             return true;
         case 0x09: result(0x3FFFF); return true;        // button mask: all buttons, pressure-sensitive

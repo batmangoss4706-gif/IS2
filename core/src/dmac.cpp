@@ -664,6 +664,7 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
         case 0x30: std::copy(v.buf.begin(), v.buf.begin() + 4, v.row); break;
         case 0x31: std::copy(v.buf.begin(), v.buf.begin() + 4, v.col); break;
         case 0x4A: {                                               // MPG: load microcode
+            if (n == 0 && cpu_.vu0Live) vu0Sync(EE::UntilEnd);
             uint8_t* code = vuMem(n, true);
             const uint32_t size = n ? 16384 : 4096;
             uint32_t at = (v.code & 0xFFFF) * 8;
@@ -846,33 +847,76 @@ void System::vifMicroprogram(int n, uint32_t startAddr) {
 }
 
 // VU0 micro mode: the same micro core as VU1, on VU0's 4 KB memories, sharing the
-// registers the EE uses in macro mode (COP2). Runs to completion at once.
-void System::runVu0Micro(uint32_t pc) {
-    if (!vu0Micro_) {
-        vu0Micro_ = std::make_unique<VU>(bus_.vu0Code.data(), 4096, bus_.vu0Data.data(), 4096);
-        vu0Micro_->readItop = [this]() { return vif_[0].itop; };
-        emit("[vu0] first VU0 microprogram run\n");
-    }
-    ++vu0MicroRuns_;
+// registers the EE uses in macro mode (COP2). A program runs to its end at once, unless it
+// doesn't get there: then it waits for something the EE is going to put in a register, and
+// from there on the two take turns.
+void System::vu0Registers(bool toMicro) {
     VU& m = *vu0Micro_;
     auto& r = cpu_.vu0;
-    std::memcpy(m.vf, r.vf, sizeof m.vf);
-    std::memcpy(m.vi, r.vi, sizeof m.vi);
-    std::memcpy(m.acc, r.acc, sizeof m.acc);
-    m.q = r.q; m.i = r.i; m.r = r.r; m.status = r.status; m.mac = r.mac; m.clip = r.clip;
-    m.run(pc & 0xFFF, 200000);
+    if (toMicro) {
+        std::memcpy(m.vf, r.vf, sizeof m.vf);
+        std::memcpy(m.vi, r.vi, sizeof m.vi);
+        std::memcpy(m.acc, r.acc, sizeof m.acc);
+        m.q = r.q; m.i = r.i; m.r = r.r; m.status = r.status; m.mac = r.mac; m.clip = r.clip;
+        return;
+    }
     std::memcpy(r.vf, m.vf, sizeof m.vf);
     std::memcpy(r.vi, m.vi, sizeof m.vi);
     std::memcpy(r.acc, m.acc, sizeof m.acc);
     r.q = m.q; r.i = m.i; r.r = m.r; r.status = m.status; r.mac = m.mac; r.clip = m.clip;
     r.vf[0][0] = r.vf[0][1] = r.vf[0][2] = 0.f; r.vf[0][3] = 1.f; r.vi[0] = 0;
     r.tpc = m.pc() / 8;
-    if (m.hitLimit() && !dmaStats_.vu0LimitNoticed) {
-        dmaStats_.vu0LimitNoticed = true;
+}
+
+void System::runVu0Micro(uint32_t pc) {
+    constexpr uint64_t kAtOnce = 200000, kBeforeWaiting = 4096;
+    if (!vu0Micro_) {
+        vu0Micro_ = std::make_unique<VU>(bus_.vu0Code.data(), 4096, bus_.vu0Data.data(), 4096);
+        vu0Micro_->readItop = [this]() { return vif_[0].itop; };
+        emit("[vu0] first VU0 microprogram run\n");
+    }
+    if (cpu_.vu0Live) vu0Sync(EE::UntilEnd);
+    ++vu0MicroRuns_;
+    pc &= 0xFFF;
+    const bool together = std::find(vu0Together_.begin(), vu0Together_.end(), pc) != vu0Together_.end();
+    vu0Registers(true);
+    const bool goesOn = vu0Micro_->begin(pc, together ? kBeforeWaiting : kAtOnce);
+    vu0Registers(false);
+    if (!goesOn) return;
+    if (!together) {
+        vu0Together_.push_back(pc);
         char buf[128];
-        std::snprintf(buf, sizeof buf, "[vu0] microprogram at 0x%X didn't end (stopped at 0x%X)\n", pc, m.pc());
+        std::snprintf(buf, sizeof buf, "[vu0] the microprogram at 0x%X waits for the EE at 0x%X: they take turns\n", pc, vu0Micro_->pc());
         emit(buf);
     }
+    cpu_.vu0Live = true;
+    vu0At_ = now();
+    if (!cpu_.vu0Shared) {                              // code translated so far doesn't expect this
+        cpu_.vu0Shared = true;
+        cpu_.forgetBlocks();
+    }
+}
+
+void System::vu0Sync(EE::Vu0Sync how) {
+    if (!cpu_.vu0Live) return;
+    const uint64_t t = now(), passed = t > vu0At_ ? t - vu0At_ : 0;
+    vu0At_ = t;
+    vu0Registers(true);
+    bool goesOn = false;
+    if (how == EE::CatchUp) goesOn = vu0Micro_->goOn(std::clamp<uint64_t>(passed, 16, 8192), false);
+    else if (how != EE::Stop) goesOn = vu0Micro_->goOn(200000, how == EE::UntilEndOrMbit);
+    if (goesOn && how == EE::UntilEndOrMbit && vu0Micro_->atMbit()) goesOn = true;
+    else if (goesOn && how != EE::CatchUp) {            // the EE waits for an end that doesn't come
+        if (!dmaStats_.vu0LimitNoticed) {
+            dmaStats_.vu0LimitNoticed = true;
+            char buf[128];
+            std::snprintf(buf, sizeof buf, "[vu0] the microprogram didn't end (stopped at 0x%X)\n", vu0Micro_->pc());
+            emit(buf);
+        }
+        goesOn = false;
+    }
+    if (!goesOn) { vu0Micro_->stop(); cpu_.vu0Live = false; }
+    vu0Registers(false);
 }
 
 void System::setupVu1() {

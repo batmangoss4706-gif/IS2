@@ -46,6 +46,18 @@ unimplemented call still completes: 1
 pad there, nothing in the multitap: 1
 both slots written: 1
 nothing written after the end: 1
+D_STAT lets a DMA interrupt in: the program's registers: 1
+handled once: 1
+handled at the store: 1
+INTC_MASK lets a vblank in: the program's registers: 1
+handled once: 1
+handled at the store: 1
+D_STAT lets a DMA interrupt in: the program's registers: 1
+handled once: 1
+handled at the store: 1
+INTC_MASK lets a vblank in: the program's registers: 1
+handled once: 1
+handled at the store: 1
 flags cleared for reboot: 1
 IOP reboot finished: 1
 done

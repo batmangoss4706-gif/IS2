@@ -32,8 +32,8 @@ public:
     void reset();
 
     // ---- hooks to the rest of the machine (set by System)
-    // True for modules whose work the host does (by the name inside the module, lower case).
-    std::function<bool(const std::string& name)> hostProvides;
+    // True for modules whose work the host does (by the name inside the module, lower case, and its version).
+    std::function<bool(const std::string& name, uint32_t version)> hostProvides;
     uint32_t discType = 0x14;          // PS2 DVD (0x12: CD)
     std::function<void(const std::string&)> log;
     std::function<void(const std::string&)> console;       // what modules print, as it is (else it goes to the log)

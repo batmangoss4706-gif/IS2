@@ -137,6 +137,41 @@ int main(void) {
     for (int i = 0; i < 100000 && mark != 0x5678; ++i) mark = REG32(0x10003C30);
     SHOW("the rest followed", mark == 0x5678);
     REG32(0x1000E000) = 1;
+
+    // A VU0 program that works together with the EE: it waits for a number in vi1, puts twice that in
+    // vf9 and vi2, clears vi1 and waits again, until vi3 is set (Ratchet & Clank draws with one like it).
+    volatile unsigned* vu = (volatile unsigned*)0x11000000;
+    const unsigned nop = 0x8000033C;
+    const unsigned prog[13] = {
+        0x52030000 | 10, nop,                                      // ibne vi3, vi0, end
+        0x50010000 | (-3 & 0x7FF), nop,                            // ibeq vi1, vi0, start
+        0x80000000 | 1 << 16 | 1 << 11 | 2 << 6 | 0x30,            // iadd vi2, vi1, vi1
+        0x80000000 | 8 << 21 | 9 << 16 | 2 << 11 | 0x3FD,          // mfir.x vf9, vi2
+        nop, nop,
+        0x80000000 | 1 << 6 | 0x30,                                // iadd vi1, vi0, vi0
+        0x40000000 | (-10 & 0x7FF), nop,                           // b start
+        nop, nop };                                                // end
+    for (int i = 0; i < 13; ++i) { vu[2 * i] = prog[i]; vu[2 * i + 1] = i == 11 ? 0x400002FF : 0x000002FF; }
+    for (int round = 0; round < 2; ++round) {
+        unsigned right = 0, tries = 0, busy;
+        __asm__ volatile(".word 0x48C00800\n.word 0x48C01800\n.word 0x4A000038" : : : "memory");   // ctc2 $0, vi1; ctc2 $0, vi3; vcallms 0
+        for (unsigned i = 1; i <= 50; ++i) {
+            register unsigned r8 __asm__("$8") = i;
+            register unsigned r9 __asm__("$9");
+            register unsigned r10 __asm__("$10");
+            __asm__ volatile(".word 0x48C80800" : : "r"(r8));      // ctc2 $8, vi1
+            do { __asm__ volatile(".word 0x48490800" : "=r"(r9)); ++tries; } while (r9 && tries < 100000);   // cfc2 $9, vi1
+            __asm__ volatile(".word 0x48291000\n.word 0x482A4800" : "=r"(r9), "=r"(r10));   // qmfc2 $9, vf2 (nothing); qmfc2 $10, vf9
+            __asm__ volatile(".word 0x48491000" : "=r"(r9));       // cfc2 $9, vi2
+            right += r9 == 2 * i && r10 == 2 * i;
+        }
+        SHOW("answers from the running VU0 program", right);
+        __asm__ volatile(".word 0x4848E800\nmove %0, $8" : "=r"(busy) : : "$8");      // cfc2 $8, VPU_STAT
+        SHOW("still running", busy & 1);
+        __asm__ volatile("li $8, 1\n.word 0x48C81800" : : : "$8");                     // ctc2 $8, vi3
+        for (tries = 0, busy = 1; busy && tries < 1000; ++tries) __asm__ volatile(".word 0x4848E800\nmove %0, $8" : "=r"(busy) : : "$8");
+        SHOW("ended when told to", busy == 0);
+    }
     ps2_print("done\n");
     return 0;
 }

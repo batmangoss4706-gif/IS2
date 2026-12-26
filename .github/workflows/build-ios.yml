@@ -44,9 +44,14 @@ jobs:
           ./build/ps2run nested.iso | grep -F 'argv: cdrom0:\GAME\MAIN.ELF;1'
           python3 tests/make_test_iso.py exec.iso tests/bin/exectest.elf
           ./build/ps2run exec.iso --frames 200 | grep -F 'exec ok'
-          ./build/ps2run tests/bin/kerneltest.elf --frames 100 | grep -v '^Loaded\|^Program\|^instructions\|^\[kernel\]\|^\[sif\]\|^\[iop\]\|^\[cd\]' > got_kernel.txt
+          ./build/ps2run tests/bin/kerneltest.elf --frames 100 | grep -v '^Loaded\|^Program\|^instructions\|^\[kernel\]\|^\[sif\]\|^\[iop\]\|^\[cd\]\|^\[dma\]' > got_kernel.txt
           diff got_kernel.txt tests/bin/kerneltest_expected.txt
           ./build/ps2run tests/bin/hwtest.elf --frames 60 | grep -v '^Loaded\|^Program\|^instructions\|^\[' > got_hw.txt
+          diff got_hw.txt tests/bin/hwtest_expected.txt
+          # the same two on the plain interpreter instead of the block engine
+          PS2_EE_BLOCKS=0 ./build/ps2run tests/bin/kerneltest.elf --frames 100 | grep -v '^Loaded\|^Program\|^instructions\|^\[kernel\]\|^\[sif\]\|^\[iop\]\|^\[cd\]\|^\[dma\]' > got_kernel.txt
+          diff got_kernel.txt tests/bin/kerneltest_expected.txt
+          PS2_EE_BLOCKS=0 ./build/ps2run tests/bin/hwtest.elf --frames 60 | grep -v '^Loaded\|^Program\|^instructions\|^\[' > got_hw.txt
           diff got_hw.txt tests/bin/hwtest_expected.txt
           ./build/ps2run tests/bin/threadtest.elf --frames 50 | grep -v '^Loaded\|^Program\|^instructions\|^\[' > got_threads.txt
           diff got_threads.txt tests/bin/threadtest_expected.txt

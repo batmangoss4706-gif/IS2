@@ -28,6 +28,13 @@ public:
     uint64_t run(uint32_t pc, uint64_t maxInstr = 4'000'000);
     uint32_t pc() const { return pc_; }
     bool hitLimit() const { return hitLimit_; }
+    // The same in portions, for a program that works together with the EE while both run: what is under
+    // way (branches, results on their way) is kept in between. False once the end flag was reached.
+    // toMbit: also come back after an instruction with the M bit (it lets a waiting EE go on).
+    bool begin(uint32_t pc, uint64_t maxInstr) { portions_ = true; hold_ = Hold{}; fFlagsValid_ = false; runSlow(pc, maxInstr); return hitLimit_; }
+    bool goOn(uint64_t maxInstr, bool toMbit) { hold_.toMbit = toMbit; runSlow(pc_, maxInstr); return hitLimit_; }
+    bool atMbit() const { return hold_.toMbit; }    // that is why it came back
+    void stop();                                    // give the program up
 
     alignas(16) float vf[32][4];
     uint16_t vi[16];
@@ -60,6 +67,9 @@ private:
     uint8_t* data_; uint32_t dataSize_;
     uint32_t pc_ = 0;
     bool hitLimit_ = false;
+    struct Hold { bool toMbit = false, ending = false, branch = false; uint32_t target = 0; } hold_;
+    bool portions_ = false;
+    void settle();
     // MAC/status results are only worked out when some loaded microcode can read them.
     bool codeScanned_ = false, macUsed_ = true, lazy_ = false;
     // Lazy flags: the last FMAC result that landed, turned into MAC/status when read.

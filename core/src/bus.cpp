@@ -45,6 +45,7 @@ uint8_t* Bus::resolve(uint32_t addr, uint32_t size, bool write) {
         }
         return nullptr;
     }
+    if ((phys & 0xFFFF8000u) == 0x11000000u && onVu0Access) onVu0Access();
     if ((phys & 0xFFFFF000u) == 0x11000000u) { if (onVuCode) onVuCode(0); return vu0Code.data() + (phys & 0xFFF); }   // VU0 micro memory
     if ((phys & 0xFFFFF000u) == 0x11004000u) return vu0Data.data() + (phys & 0xFFF);   // VU0 data memory
     if ((phys & 0xFFFF8000u) == 0x11008000u && onVu1Access) onVu1Access();

@@ -27,6 +27,7 @@ final class EmulatorModel: ObservableObject {
     func setEeCycleRate(_ rate: Double) { emulator.eeCycleRate = rate }
     func setAutoSkip(_ on: Bool) { emulator.autoSkip = on }
     func setEeBlocks(_ on: Bool) { emulator.eeBlocks = on }
+    func setOwnPadDriver(_ on: Bool) { emulator.ownPadDriver = on }
     func setOriginalDiscSpeed(_ on: Bool) { emulator.originalDiscSpeed = on }
     func setVuLag(_ on: Bool) { emulator.vuLag = on }
     func setSmoothPicture(_ on: Bool) { emulator.display.smooth = on }

@@ -561,6 +561,15 @@ uint64_t VU::runVerify(uint32_t start, uint64_t maxInstr) {
 }
 #endif
 
+// Lets everything in flight land before the unit goes idle.
+void VU::settle() {
+    for (int i = 0; i < 64 && (pendingFlags_ || qWait_ || pWait_); ++i) tickDelays();
+    if (flagsStale_) resolveFlags();
+    for (InFlight& f : flight_) f = InFlight{};
+}
+
+void VU::stop() { portions_ = false; hold_ = Hold{}; settle(); }
+
 uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
     if (!codeScanned_) { scanCode(); usesKnown_.assign(codeSize_ / 8, 0); uses_.resize(codeSize_ / 8); }
     FlushToZero ftz;
@@ -568,9 +577,11 @@ uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
     pc_ = start & (codeSize_ - 8);
     hitLimit_ = false;
     uint64_t count = 0;
-    bool ending = false;          // E bit seen: run one more pair, then stop
-    uint32_t delayedTarget = 0;
-    bool branchPending = false;
+    bool ended = false;
+    bool ending = hold_.ending;   // E bit seen: run one more pair, then stop
+    uint32_t delayedTarget = hold_.target;
+    bool branchPending = hold_.branch, mbit = false;
+    const bool toMbit = hold_.toMbit;
     const bool trace = static_cast<bool>(traceOut);
     while (count < maxInstr) {
         uint32_t lo, hi;
@@ -617,15 +628,15 @@ uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
         if (branchPending) { nextPc = delayedTarget; branchPending = false; }
         if (takeBranch) { delayedTarget = branchTo & (codeSize_ - 1); branchPending = true; }
         pc_ = nextPc;
-        if (ending) break;
+        if (ending) { ending = false; ended = true; break; }
         if (hi & 0x40000000u) ending = true;                       // E bit: the next pair is the last
+        if (toMbit && (hi & 0x20000000u)) { mbit = true; break; }
     }
-    if (count >= maxInstr) hitLimit_ = true;
-    // Let everything in flight land before the unit goes idle.
-    for (int i = 0; i < 64 && (pendingFlags_ || qWait_ || pWait_); ++i) tickDelays();
-    if (flagsStale_) resolveFlags();
-    for (InFlight& f : flight_) f = InFlight{};
+    hitLimit_ = !ended;
     totalInstr += count;
+    if (portions_ && !ended) { hold_.ending = ending; hold_.branch = branchPending; hold_.target = delayedTarget; hold_.toMbit = mbit; return count; }
+    portions_ = false; hold_ = Hold{};
+    settle();
     return count;
 }
 

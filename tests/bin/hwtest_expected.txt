@@ -21,4 +21,10 @@ waits for its data: 1
 stall reported: 1
 went as far as the data: 1
 the rest followed: 1
+answers from the running VU0 program: 50
+still running: 1
+ended when told to: 1
+answers from the running VU0 program: 50
+still running: 1
+ended when told to: 1
 done

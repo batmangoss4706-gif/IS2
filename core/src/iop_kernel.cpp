@@ -491,7 +491,7 @@ bool IopKernel::loadModule(const std::string& name, const std::vector<uint8_t>& 
         internal += static_cast<char>(img[modinfoOff + 26 + i]);
     std::string lower = internal;
     for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (hostProvides && hostProvides(lower)) {                  // a driver for hardware we stand in for
+    if (hostProvides && hostProvides(lower, rd16(modinfoOff + 24))) {                  // a driver for hardware we stand in for
         const int id = forcedModuleId_ ? std::exchange(forcedModuleId_, 0) : nextModuleId_++;
         modules_.push_back({id, name, internal, 0, 0, 0, 0, 0});
         if (log) log("[iop] " + name + " (" + internal + ") is built in\n");

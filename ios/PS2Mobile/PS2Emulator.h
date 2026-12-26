@@ -23,6 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic) BOOL eeBlocks;
 // The disc drive at the console's own speed (long loading times) instead of a quick one.
 @property (atomic) BOOL originalDiscSpeed;
+@property (atomic) BOOL ownPadDriver;               // controllers through the driver on the game's disc
 /// One frame of slack between the CPU and the VU1/GS threads (they overlap across frames).
 @property (atomic) BOOL vuLag;
 /// Draw with Metal on the GPU instead of the CPU (applied between frames).

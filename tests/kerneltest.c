@@ -110,6 +110,25 @@ struct Sema { int count, max_count, init_count, wait_threads; unsigned attr, opt
 static volatile int timer3;
 static void onTimer3(void) { ++timer3; }
 
+// A store that lets a waiting interrupt in, in the middle of other work: the handler has to run
+// right there, once, and the work go on with its own registers. slot: the store is in a branch's delay slot.
+static volatile int doorHits, doorCause;
+static int onDoor(int cause) { ++doorHits; doorCause = cause; return 0; }
+static unsigned storeInTheMiddle(volatile unsigned* reg, unsigned value, volatile int* hits, int* after, int slot) {
+    register unsigned r4 __asm__("$4") = 0x1000;
+    unsigned seen;
+    if (slot) __asm__ volatile(
+        ".set push\n.set noreorder\n"
+        "addiu $4, $4, 1\n addiu $4, $4, 2\n b 1f\n sw %3, 0(%2)\n 1: lw %1, 0(%4)\n addiu $4, $4, 4\n addiu $4, $4, 8\n"
+        ".set pop" : "+r"(r4), "=&r"(seen) : "r"(reg), "r"(value), "r"(hits) : "memory");
+    else __asm__ volatile(
+        ".set push\n.set noreorder\n"
+        "addiu $4, $4, 1\n addiu $4, $4, 2\n sw %3, 0(%2)\n nop\n nop\n nop\n nop\n lw %1, 0(%4)\n addiu $4, $4, 4\n addiu $4, $4, 8\n"
+        ".set pop" : "+r"(r4), "=&r"(seen) : "r"(reg), "r"(value), "r"(hits) : "memory");
+    *after = (int)seen;
+    return r4;
+}
+
 int main(void) {
     int h1 = kcall(0x10, 2, (unsigned)onVBlank, 0, 0x1234);     // AddIntcHandler(VBLANK_S)
     int h2 = kcall(0x10, 3, (unsigned)onVBlankEnd, 0, 0);       // AddIntcHandler(VBLANK_E)
@@ -297,6 +316,29 @@ int main(void) {
     unsigned any = 0;
     for (int i = 0; i < 128; ++i) any |= (&padArea[0][0])[i];
     SHOW("nothing written after the end", any == 0);
+
+    static unsigned some[4] __attribute__((aligned(16)));
+    volatile unsigned* spr = (volatile unsigned*)0x1000D000;        // fromSPR
+    kcall(0x12, 8, (unsigned)onDoor, 0, 0);                          // AddDmacHandler, but the channel stays masked for now
+    kcall(0x10, 2, (unsigned)onDoor, 0, 0);
+    for (int slot = 0; slot < 2; ++slot) {
+        int after = 0;
+        doorHits = 0;
+        spr[4] = (unsigned)some; spr[8] = 1; spr[32] = 0; spr[0] = 0x100;
+        while (spr[0] & 0x100) {}
+        unsigned r = storeInTheMiddle((volatile unsigned*)0x1000E010, 1u << 24, &doorHits, &after, slot);
+        *(volatile unsigned*)0x1000E010 = 1u << 24;
+        SHOW("D_STAT lets a DMA interrupt in: the program's registers", r == 0x100F);
+        SHOW("handled once", doorHits == 1 && doorCause == 8);
+        SHOW("handled at the store", slot || after == 1);
+        doorHits = 0;
+        waitVblanks(1);
+        r = storeInTheMiddle((volatile unsigned*)0x1000F010, 1u << 2, &doorHits, &after, slot);
+        *(volatile unsigned*)0x1000F010 = 1u << 2;
+        SHOW("INTC_MASK lets a vblank in: the program's registers", r == 0x100F);
+        SHOW("handled once", doorHits == 1 && doorCause == 2);
+        SHOW("handled at the store", slot || after == 1);
+    }
 
     // IOP reboot, as sceSifRebootIop does: send RESET, clear BOOTEND, wait for it.
     static unsigned resetPkt[32] __attribute__((aligned(16)));

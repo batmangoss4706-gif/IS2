@@ -4,7 +4,7 @@
 // conversions, clipping and the random-number unit.
 //
 // Like the R5900 FPU, the VUs have no infinities or NaNs; results are clamped.
-// VCALLMS (run a VU0 microprogram) isn't emulated yet and is reported once.
+// VCALLMS runs a VU0 microprogram (System::runVu0Micro).
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -53,6 +53,12 @@ void EE::vuNotice(uint32_t key, const char* what) {
 void EE::execCop2(uint32_t op) {
     const uint32_t rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31;
     VU0& v = vu0;
+    if (vu0Live) {
+        // Macro instructions wait for the program's end; moves do only when they ask for it (I bit).
+        if (rs & 0x10) vu0Meet(UntilEnd);
+        else if (rs == 0x05 || rs == 0x06) vu0Meet((op & 1) ? UntilEndOrMbit : CatchUp);
+        else vu0Meet((op & 1) && rs != 0x08 ? UntilEnd : CatchUp);
+    }
     if (rs & 0x10) { vu0Macro(op); return; }
     switch (rs) {
     case 0x01: {                                        // QMFC2 rt, vf[rd]
@@ -75,7 +81,7 @@ void EE::execCop2(uint32_t op) {
             case 31: val = v.cmsar1; break;
             case 24: val = 0x0C0C; break;               // (what the console answers for it)
             case 28: val = 0; break;                    // FBRST: the reset bits don't stay
-            case 29: val = 0; break;                    // VPU_STAT: VU0/VU1 idle
+            case 29: val = vu0Live ? 1 : 0; break;      // VPU_STAT: is VU0 running (VU1: always done here)
             default: val = 0; break;
         }
         gpr[rt].lo = sext32(val);
@@ -98,7 +104,7 @@ void EE::execCop2(uint32_t op) {
             case 21: std::memcpy(&v.i, &val, 4); break;
             case 22: std::memcpy(&v.q, &val, 4); break;
             case 27: v.cmsar0 = val & 0xFFFF; break;
-            case 28: break;                             // FBRST: resets act at once; programs here have ended by now
+            case 28: if ((val & 3) && vu0Live) vu0Meet(Stop); break;    // FBRST: force break, reset
             case 31:                                    // CMSAR1: starts VU1
                 v.cmsar1 = val & 0xFFFF;
                 if (onVu1Micro) onVu1Micro((val & 0xFFFF) * 8);
@@ -106,8 +112,8 @@ void EE::execCop2(uint32_t op) {
             default: break;
         }
         break; }
-    case 0x08: {                                        // BC2F / BC2T / BC2FL / BC2TL: "VU0 busy?" - never
-        const bool busy = false;
+    case 0x08: {                                        // BC2F / BC2T / BC2FL / BC2TL: "VU0 busy?"
+        const bool busy = vu0Live;
         switch (rt) {
         case 0: branch(!busy, op, false); break;
         case 1: branch(busy, op, false); break;

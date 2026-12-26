@@ -50,6 +50,7 @@ void EE::reset(uint32_t entry) {
     vu0 = VU0{};
     vu0.vf[0][3] = 1.0f;
     vuNoticed_ = 0;
+    vu0Live = vu0Shared = false;
     fcr31 = 0;
     pc = entry;
     nextPc = entry + 4;
@@ -458,6 +459,7 @@ __attribute__((always_inline)) inline void EE::execOp(uint32_t op) {
     case 0x31: fpr[RT(op)] = bitsf(bus.read32(addr)); break;                                  // LWC1
     case 0x33: break;                                                                         // PREF
     case 0x36: {                                                                              // LQC2
+        if (vu0Live) vu0Meet(CatchUp);
         uint32_t a = addr & ~15u;
         if (RT(op)) {
             uint32_t w[4] = {bus.read32(a), bus.read32(a + 4), bus.read32(a + 8), bus.read32(a + 12)};
@@ -467,6 +469,7 @@ __attribute__((always_inline)) inline void EE::execOp(uint32_t op) {
     case 0x37: rt.lo = bus.read64(addr); break;                                               // LD
     case 0x39: bus.write32(addr, fbits(fpr[RT(op)])); break;                                  // SWC1
     case 0x3E: {                                                                              // SQC2
+        if (vu0Live) vu0Meet(CatchUp);
         uint32_t a = addr & ~15u, w[4];
         std::memcpy(w, vu0.vf[RT(op)], 16);
         for (int k = 0; k < 4; ++k) bus.write32(a + k * 4, w[k]);

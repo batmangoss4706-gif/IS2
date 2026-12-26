@@ -416,7 +416,7 @@ int32_t distance(EeFast::Fn f) { return static_cast<int32_t>(reinterpret_cast<in
 // CPU; the block is left right after it then.
 template <class A> constexpr int kRecords = std::is_same<A, Generic>::value ? 2 : 1;
 __attribute__((noinline)) bool leaveAfter(const Op* op, EE* e) {
-    if (!op->x) return false;                                  // a delay slot: the end of the block follows
+    if (!op->x) { X::endSoon(e); return false; }               // a delay slot: the end of the block follows
     uint32_t pc;
     const EeFast::Block* b = X::fast(e).blockOf(op, &pc);
     if (!X::stopped(e) && !b->dropped) return false;
@@ -443,6 +443,9 @@ template <class A, class B> HANDLER(h2) {
 }
 
 HANDLER(hExit) { STOP; }
+// Before a VU0 macro instruction, in games whose VU0 programs run beside the EE: it waits for the end.
+__attribute__((noinline)) HANDLER(hVu0Wait) { e->vu0Meet(EE::UntilEnd); GO(op + 1) }
+HANDLER(hVu0Idle) { if (__builtin_expect(e->vu0Live, 0)) GIVE_TO(hVu0Wait, op) GO(op + 1) }
 // Carries on at e->pc, whatever is there.
 __attribute__((noinline)) const Op* dispatch(EE* e) {
     EeFast& f = X::fast(e);
@@ -943,9 +946,15 @@ EeFast::Block* EeFast::compile(EE& e, uint32_t pc) {
     // leaveAt: where to go on if the block has to be left right after this instruction.
     auto put = [&](uint32_t w, uint32_t at_, uint32_t x, uint32_t leaveAt) {
         Draft o;
-        const Class c = recordFor(w, o, e.vu0FlagsRead);
+        Class c = recordFor(w, o, e.vu0FlagsRead);
         o.pc = leaveAt - 4; o.x = static_cast<uint16_t>(x);
         if (c == kNone) return;
+        if (e.vu0Shared) {
+            const uint32_t prim = w >> 26;
+            const bool macro = prim == 0x12 && (w & (1u << 25));
+            if (prim == 0x36 || prim == 0x3E || (prim == 0x12 && !macro)) { o.fn = hFull<Generic>; o.d = o.s = o.t = 0; o.imm = static_cast<int32_t>(w); c = kGeneric; }
+            else if (macro && c == kPlain) add(hVu0Idle, 0, 0, 0, 0, at_);
+        }
         if (c != kPlain || (w >> 26) == 0x11 || (w >> 26) == 0x12) pure = false;
         ops.push_back(o);
         if (c == kGeneric) { goTo(reinterpret_cast<Fn>(&anchor), at_, 0); ops.back().data = true; }
@@ -1162,6 +1171,11 @@ void EeFast::clear(EE& e) {
 EE::~EE() = default;
 
 void EE::flushBlocks() { if (fast_) fast_->clear(*this); }
+
+void EE::forgetBlocks() {
+    if (fast_) fast_->dropped = 1u << 30;               // the next run starts with clear()
+    interruptSoon();
+}
 
 void EE::invalidatePage(uint32_t page) {
     if (page >= Bus::kCodePages) return;

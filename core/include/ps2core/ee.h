@@ -36,6 +36,8 @@ public:
 
     // Requested by syscall handlers to end the current run() early.
     void requestStop(StopReason r) { stop_ = r; }
+    // Come back after this instruction to take an interrupt (unless there is another reason to stop already).
+    void interruptSoon() { if (stop_ == StopReason::None) stop_ = StopReason::Budget; }
 
     // Address of the instruction currently executing (valid inside onSyscall).
     uint32_t currentPc() const { return curPc_; }
@@ -83,6 +85,13 @@ public:
     bool vu0FlagsRead = false;
     // Runs a VU0 microprogram (VCALLMS/VCALLMSR) starting at byte address pc, sharing vu0's registers.
     std::function<void(uint32_t pc)> onVu0Micro;
+    // A VU0 program that waits for the EE (they hand each other data through VU0's registers, as Ratchet &
+    // Clank does) goes on running beside it: vu0Live. Every COP2 instruction then first lets VU0 catch up.
+    enum Vu0Sync { CatchUp, UntilEnd, UntilEndOrMbit, Stop };
+    std::function<void(Vu0Sync)> onVu0Sync;
+    bool vu0Live = false;
+    bool vu0Shared = false;                          // there was one: translated code looks at vu0Live
+    void vu0Meet(Vu0Sync how) { syncCount(); if (vu0Live && onVu0Sync) onVu0Sync(how); }
     std::function<void(uint32_t pc)> onVu1Micro;     // the same for VU1, started by writing CMSAR1
     std::function<bool()> dmaCondition;              // BC0T/BC0F: all DMA channels chosen in D_PCR are done
     // Reports things the emulator can't do yet (e.g. VU microprograms) without stopping.
@@ -119,6 +128,7 @@ public:
     bool blockEngine = true;
     struct BlockStats { uint64_t compiled = 0, invalidated = 0, blockRuns = 0, stepRuns = 0, loopsSkipped = 0, itersSkipped = 0, instrInBlocks = 0, stepOp[64] = {}; } blockStats;
     void flushBlocks();                          // drop all translated code
+    void forgetBlocks();                         // the same from inside a running block: after this instruction
     // Test hook: runs exactly one block (or one interpreter step where no block can
     // start) and returns how many instructions it executed.
     uint32_t runOneBlock();

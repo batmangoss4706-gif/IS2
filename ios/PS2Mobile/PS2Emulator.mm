@@ -318,7 +318,7 @@ using ps2::AudioRing;
     double drawWait = 0, lastWait = statHost.wait + statHost.disp;
     bool behind = false;
     // The GPU's share of the time, twice a second: skipping frames only helps if that is the limit.
-    double gpuShare = 0, gpuBusy0 = _sys->gpuBusySeconds(), filter0 = _display.gpuSeconds; auto gpuTime = Clock::now();
+    double gpuShare = 0, gsShare = 0, gsBusy0 = _sys->hostTimes().gs, gpuBusy0 = _sys->gpuBusySeconds(), filter0 = _display.gpuSeconds; auto gpuTime = Clock::now();
     uint64_t energy0 = 0; double filterStat = filter0;
     int coolFor = 0;                                   // seconds since the phone was last hot
     uint32_t tapBits = 0; int tapLeft = 0;             // short presses being held a little longer
@@ -334,10 +334,10 @@ using ps2::AudioRing;
             {
                 // Record each settings change in the session log.
                 char cfg[300];
-                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | picture %s%s | filter %d\n",
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | pad driver %s | picture %s%s | filter %d\n",
                          self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.autoSkip ? "auto" : "off",
                          self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.gpuRaster ? " (3D hardware)" : "", self.vuLag ? "on" : "off",
-                         self.originalDiscSpeed ? "as on the console" : "quick",
+                         self.originalDiscSpeed ? "as on the console" : "quick", self.ownPadDriver ? "from the disc" : "built in",
                          _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "", _display.filter);
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
@@ -347,6 +347,7 @@ using ps2::AudioRing;
             if (_sys->vuLag() != (bool)self.vuLag) _sys->setVuLag(self.vuLag);
             _sys->setGpuRaster(self.gpuRaster);
             _sys->setDiscSpeedLikeConsole(self.originalDiscSpeed);
+            _sys->setOwnPadDriver(self.ownPadDriver);
             if (self.gpuRenderer && !_sys->gpuOn() && !_gpuFailed) {
                 std::string why;
                 if (!_sys->setGpu(true, &why)) {
@@ -474,13 +475,15 @@ using ps2::AudioRing;
                 if (gt >= 0.5) {
                     const double busy = _sys->gpuBusySeconds(), filter = _display.gpuSeconds;
                     gpuShare = (busy - gpuBusy0 + filter - filter0) / gt;
-                    gpuBusy0 = busy; filter0 = filter; gpuTime = now;
+                    gsShare = (ht.gs - gsBusy0) / gt;
+                    gpuBusy0 = busy; filter0 = filter; gsBusy0 = ht.gs; gpuTime = now;
                 }
-                // Too slow, and the GPU has no time left: skip some drawing. That halves the
+                // Too slow, and the GPU has no time left, or the thread that feeds it and waits for it
+                // (Shadow of the Colossus: many small triangles): skip some drawing. That halves the
                 // number of new pictures, so never when something else is what takes long.
                 // (While skipping, the GPU does a little over half the work.)
-                if (!behind) behind = self.autoSkip && late > 0.012 && drawWait > 0.001 && gpuShare > 0.92;
-                else if (gpuShare < 0.55 || !self.autoSkip) behind = false;
+                if (!behind) behind = self.autoSkip && late > 0.012 && drawWait > 0.001 && (gpuShare > 0.92 || gsShare > 0.88);
+                else if ((gpuShare < 0.55 && gsShare < 0.45) || !self.autoSkip) behind = false;
                 _sys->setBehind(behind);
                 if (late < 0) std::this_thread::sleep_until(nextFrame);
                 else if (late > 0.066) nextFrame = now - std::chrono::milliseconds(66);

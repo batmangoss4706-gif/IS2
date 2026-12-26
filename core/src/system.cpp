@@ -20,11 +20,14 @@ System::System() : cpu_(bus_) {
     cpu_.onInterruptEnable = [this]() { deliverPendingIntc(); };
     cpu_.onNotice = [this](const std::string& s) { emit(s); };
     cpu_.onVu0Micro = [this](uint32_t pc) { runVu0Micro(pc); };
+    cpu_.onVu0Sync = [this](EE::Vu0Sync how) { vu0Sync(how); };
+    bus_.onVu0Access = [this]() { if (cpu_.vu0Live) vu0Sync(EE::CatchUp); };
     cpu_.onVu1Micro = [this](uint32_t pc) { startVu1(pc); };
     cpu_.dmaCondition = [this] { return ((~dmaPcr_ | dmacStat_) & 0x3FF) == 0x3FF; };
     bus_.log = [this](const std::string& s) { emit("[hw] " + s + "\n"); };
-    bus_.ioRead = [this](uint32_t a, uint64_t& v) { return ioRead(a, v); };
-    bus_.ioWrite = [this](uint32_t a, uint64_t v) { return ioWrite(a, v); };
+    // (deliverPendingIntc looks at ioDepth_: an interrupt waits for the end of the load or store)
+    bus_.ioRead = [this](uint32_t a, uint64_t& v) { ++ioDepth_; const bool ok = ioRead(a, v); --ioDepth_; return ok; };
+    bus_.ioWrite = [this](uint32_t a, uint64_t v) { ++ioDepth_; const bool ok = ioWrite(a, v); --ioDepth_; return ok; };
     bus_.onVu1Access = [this]() { vuSync(kVsVu1Mem); };          // the EE looks at VU1 memory: let the VU1 thread catch up
     bus_.onVuCode = [this](int unit) { VU* v = unit ? vu1_.get() : vu0Micro_.get(); if (v) v->codeChanged(); };
     if (const char* c = std::getenv("PS2_EE_CPI")) cpu_.cycleRate8 = static_cast<uint32_t>(std::max(8.0, std::atof(c) * 8));

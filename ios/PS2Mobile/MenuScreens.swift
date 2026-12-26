@@ -640,6 +640,7 @@ private struct SettingsScreen: View {
     @AppStorage("autoSkip") private var autoSkip = true
     @AppStorage("eeFast") private var eeBlocks = true
     @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
+    @AppStorage("ownPadDriver") private var ownPadDriver = false
     @AppStorage("recordDiscs") private var recordDiscs = false
     @AppStorage("vuLag") private var vuLag = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
@@ -692,6 +693,11 @@ private struct SettingsScreen: View {
                     Text("Loading takes as long as on the console. Try it for a game that freezes while loading.")
                 }
                 Section {
+                    Toggle("Use the game's own driver", isOn: $ownPadDriver)
+                } header: { Text("Controller") } footer: {
+                    Text("Try it for a game that doesn't see the controller. Start the game again afterwards.")
+                }
+                Section {
                     Toggle("Draw with the graphics chip", isOn: $gpuRenderer)
                     Toggle("Cool drawing (3D hardware)", isOn: $gpuRaster).disabled(!gpuRenderer)
                     Toggle("Fast processor engine", isOn: $eeBlocks)
@@ -723,6 +729,7 @@ private struct SettingsScreen: View {
         .onChange(of: gpuRaster) { _, on in model.setGpuRaster(on) }
         .onChange(of: eeBlocks) { _, on in model.setEeBlocks(on) }
         .onChange(of: originalDiscSpeed) { _, on in model.setOriginalDiscSpeed(on) }
+        .onChange(of: ownPadDriver) { _, on in model.setOwnPadDriver(on) }
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }
     }

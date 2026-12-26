@@ -67,6 +67,7 @@ public:
     std::function<void(const std::string&)> log;
 
     // Hardware registers emulated elsewhere. Return true if the address was handled.
+    std::function<void()> onVu0Access;               // the EE or a DMA looks at VU0's memories
     std::function<bool(uint32_t addr, uint64_t& value)> ioRead;
     std::function<bool(uint32_t addr, uint64_t value)> ioWrite;
     // Called before the CPU reads or writes VU1 micro/data memory directly.

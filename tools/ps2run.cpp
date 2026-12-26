@@ -380,7 +380,11 @@ int main(int argc, char** argv) {
         traceFile.open(base + "gs_trace.txt");
         sys.traceGsFrame(gsTrace, [&traceFile](const std::string& line) { traceFile << line; });
     }
-    sys.cpu().traceCalls = !timeOnly;                 // call tracing costs time: off when timing
+    // Call tracing (--calls) names more callers in reports, but then the plain interpreter runs instead
+    // of the block engine that the app uses.
+    bool calls = false;
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--calls") calls = true;
+    sys.cpu().traceCalls = calls && !timeOnly;
     auto t0 = std::chrono::steady_clock::now();
     ps2::StopReason r = ps2::StopReason::None;
     auto writePpm = [&](const std::string& path) {

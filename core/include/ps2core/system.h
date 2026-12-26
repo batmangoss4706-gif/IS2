@@ -255,11 +255,18 @@ private:
     std::vector<std::string> bootArgs_;
     std::vector<int32_t> reportedSyscalls_;
     uint32_t alarmIrqs_ = 0;
+    int ioDepth_ = 0;                   // in a load or store to a hardware register: interrupts wait for its end
     uint32_t alarmRoutine_ = 0;         // the game library's own timer 3 routine (SetSyscall 0x12C), 0: ours
     bool hostPresented_ = false;
     uint64_t gsTraceFrame_ = ~0ull;
-    struct Pad { bool open = false, analog = false, pressure = false, old = false; uint32_t area = 0, tapArea[3] = {}; };
+    struct Pad {
+        bool open = false, analog = false, pressure = false, old = false;
+        uint8_t lock = 0, align[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};      // mode button locked (3); which motor each byte drives
+        uint32_t area = 0, tapArea[3] = {};
+    };
     Pad pads_[2];
+    bool realPadman_ = false;           // the game's own PADMAN runs on the IOP and serves the controllers
+    int padDriver_ = 0;                 // 0: built in for the versions it knows, 1: always the game's own
     uint32_t padStatBuf_ = 0, padFrame_ = 0;
     void padUpdate();
 
@@ -267,6 +274,10 @@ private:
     GS gs_;
     std::unique_ptr<VU> vu1_, vu0Micro_;
     void runVu0Micro(uint32_t pc);
+    void vu0Sync(EE::Vu0Sync how);
+    void vu0Registers(bool toMicro);
+    uint64_t vu0At_ = 0;                // when a VU0 program running beside the EE got as far as it is
+    std::vector<uint32_t> vu0Together_; // where programs start that wait for the EE
     uint64_t vu0MicroRuns_ = 0;
     std::vector<uint32_t> vifTrace_;
     IPU ipu_;
@@ -401,6 +412,8 @@ private:
     void processIopReplies();
 public:
     // Original drive speed instead of a quick one (some games only work with it).
+    // Controllers through the driver on the game's disc instead of the built-in one (from the next start on).
+    void setOwnPadDriver(bool on) { padDriver_ = on; }
     void setDiscSpeedLikeConsole(bool on) { drive_.likeConsole = on; if (iopk_) iopk_->drive.likeConsole = on; }
 private:
     uint32_t dmacStat_ = 0;           // D_STAT channel status bits
@@ -416,7 +429,7 @@ private:
     void setupIopKernel();
     bool loadIopModule(const std::string& path, const std::string& args, int32_t* id, int32_t* result);
     static bool runsOnIop(const std::string& path);
-    static bool hleService(uint32_t sid);
+    bool hleService(uint32_t sid) const;
     bool runIopUntil(const bool& done, const char* what);
     std::map<uint32_t, int> bindRetries_;
     // IOP RPC services the game has connected to (HLE: replies only, no real modules yet).
