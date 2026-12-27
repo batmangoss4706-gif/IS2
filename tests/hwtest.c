@@ -168,6 +168,16 @@ int main(void) {
       while (REG32(0x1000D000) & 0x100) {}
       volatile u64* got = moved;
       SHOW("a plain copy after a chain", got[0] == 0x5555 && !got[2] && !got[4]); }
+    // VIF1's double buffering: BASE 442 + OFFSET 582 is 1024, and TOPS has ten bits, so the second buffer is at 0.
+    { static unsigned vif[12] __attribute__((aligned(64)));
+      vif[0] = 0; vif[1] = 0x4A020000;                                       // MPG: two instruction pairs at 0
+      vif[2] = 0x8000033C; vif[3] = 0x400002FF; vif[4] = 0x8000033C; vif[5] = 0x000002FF;
+      vif[6] = 0x030001BA; vif[7] = 0x02000246;                              // BASE 442, OFFSET 582
+      vif[8] = 0x14000000; vif[9] = 0x10000000; vif[10] = 0; vif[11] = 0;     // MSCAL 0, FLUSHE
+      dma(0x10009000, vif, 3, 0x101);
+      while (REG32(0x10009000) & 0x100) {}
+      SHOW("TOP after a program", REG32(0x10003CE0));
+      SHOW("TOPS after a program", REG32(0x10003CC0)); }
     // The same without anyone taking it out: it runs over itself and ends.
     REG32(0x1000D480) = 0; dma(0x1000D400, from, 1500, 0x100);
     while (REG32(0x1000D400) & 0x100) {}

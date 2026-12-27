@@ -926,7 +926,7 @@ void System::vifMicroprogram(int n, uint32_t startAddr) {
         v.top = v.tops;
         v.itop = v.itops;
         v.dbf = !v.dbf;
-        v.tops = v.base + (v.dbf ? v.offset : 0);
+        v.tops = (v.base + (v.dbf ? v.offset : 0)) & 0x3FF;   // ten bits: 442 + 582 is buffer 0 (Jak and Daxter's characters ask for that)
     }
     if (n == 1) {
         if (!vu1_) setupVu1();
