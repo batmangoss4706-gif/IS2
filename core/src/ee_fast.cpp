@@ -62,7 +62,8 @@ struct EeFast {
         uint8_t fails = 0;
         struct Counter { uint8_t reg; int32_t pre, post; };
         std::vector<Counter> counters;
-        struct Load { uint8_t rs, size; int32_t imm; };
+        // stat: may also read INTC_STAT, of which the loop only looks at the vblank and timer bits.
+        struct Load { uint8_t rs, size; int32_t imm; bool stat = false; };
         std::vector<Load> loads;
         bool saved = false;
         uint64_t savedAt = 0;
@@ -382,6 +383,57 @@ struct Por { BODY { wr<U4>(e, op->d, rd<U4>(e, op->s) | rd<U4>(e, op->t)); } };
 struct Pnor { BODY { wr<U4>(e, op->d, ~(rd<U4>(e, op->s) | rd<U4>(e, op->t))); } };
 struct Pextlw { BODY { const U4 s = rd<U4>(e, op->s), t = rd<U4>(e, op->t); wr<U4>(e, op->d, U4{t[0], s[0], t[1], s[1]}); } };
 struct Pextuw { BODY { const U4 s = rd<U4>(e, op->s), t = rd<U4>(e, op->t); wr<U4>(e, op->d, U4{t[2], s[2], t[3], s[3]}); } };
+typedef uint8_t B16 __attribute__((vector_size(16)));
+typedef uint16_t H8 __attribute__((vector_size(16)));
+typedef int16_t SH8 __attribute__((vector_size(16)));
+typedef int32_t SW4 __attribute__((vector_size(16)));
+struct Pextlh { BODY { const H8 s = rd<H8>(e, op->s), t = rd<H8>(e, op->t); wr<H8>(e, op->d, H8{t[0], s[0], t[1], s[1], t[2], s[2], t[3], s[3]}); } };
+struct Pextuh { BODY { const H8 s = rd<H8>(e, op->s), t = rd<H8>(e, op->t); wr<H8>(e, op->d, H8{t[4], s[4], t[5], s[5], t[6], s[6], t[7], s[7]}); } };
+struct Pextlb { BODY { const B16 s = rd<B16>(e, op->s), t = rd<B16>(e, op->t);
+    wr<B16>(e, op->d, B16{t[0], s[0], t[1], s[1], t[2], s[2], t[3], s[3], t[4], s[4], t[5], s[5], t[6], s[6], t[7], s[7]}); } };
+struct Pextub { BODY { const B16 s = rd<B16>(e, op->s), t = rd<B16>(e, op->t);
+    wr<B16>(e, op->d, B16{t[8], s[8], t[9], s[9], t[10], s[10], t[11], s[11], t[12], s[12], t[13], s[13], t[14], s[14], t[15], s[15]}); } };
+struct Ppacw { BODY { const U4 s = rd<U4>(e, op->s), t = rd<U4>(e, op->t); wr<U4>(e, op->d, U4{t[0], t[2], s[0], s[2]}); } };
+struct Ppach { BODY { const H8 s = rd<H8>(e, op->s), t = rd<H8>(e, op->t); wr<H8>(e, op->d, H8{t[0], t[2], t[4], t[6], s[0], s[2], s[4], s[6]}); } };
+struct Ppacb { BODY { const B16 s = rd<B16>(e, op->s), t = rd<B16>(e, op->t);
+    wr<B16>(e, op->d, B16{t[0], t[2], t[4], t[6], t[8], t[10], t[12], t[14], s[0], s[2], s[4], s[6], s[8], s[10], s[12], s[14]}); } };
+struct Paddw { BODY { wr<U4>(e, op->d, rd<U4>(e, op->s) + rd<U4>(e, op->t)); } };
+struct Psubw { BODY { wr<U4>(e, op->d, rd<U4>(e, op->s) - rd<U4>(e, op->t)); } };
+struct Paddh { BODY { wr<H8>(e, op->d, rd<H8>(e, op->s) + rd<H8>(e, op->t)); } };
+struct Psubh { BODY { wr<H8>(e, op->d, rd<H8>(e, op->s) - rd<H8>(e, op->t)); } };
+struct Pxor { BODY { wr<U4>(e, op->d, rd<U4>(e, op->s) ^ rd<U4>(e, op->t)); } };
+struct Psllw { BODY { wr<U4>(e, op->d, rd<U4>(e, op->t) << static_cast<uint32_t>(op->imm)); } };
+struct Psrlw { BODY { wr<U4>(e, op->d, rd<U4>(e, op->t) >> static_cast<uint32_t>(op->imm)); } };
+struct Psraw { BODY { wr<SW4>(e, op->d, rd<SW4>(e, op->t) >> op->imm); } };
+struct Psllh { BODY { wr<H8>(e, op->d, rd<H8>(e, op->t) << static_cast<uint16_t>(op->imm)); } };
+struct Psrlh { BODY { wr<H8>(e, op->d, rd<H8>(e, op->t) >> static_cast<uint16_t>(op->imm)); } };
+struct Psrah { BODY { wr<SH8>(e, op->d, rd<SH8>(e, op->t) >> static_cast<int16_t>(op->imm)); } };
+// PMFHL.SH: eight products, saturated to 16 bits. PMFHL.LW: their low words.
+struct PmfhlSh { BODY { const SW4 l = rd<SW4>(e, X::lo), h = rd<SW4>(e, X::hi); auto c = [](int32_t v) { return static_cast<int16_t>(v > 32767 ? 32767 : v < -32768 ? -32768 : v); };
+    wr<SH8>(e, op->d, SH8{c(l[0]), c(l[1]), c(h[0]), c(h[1]), c(l[2]), c(l[3]), c(h[2]), c(h[3])}); } };
+struct PmfhlLh { BODY { const H8 l = rd<H8>(e, X::lo), h = rd<H8>(e, X::hi); wr<H8>(e, op->d, H8{l[0], l[2], h[0], h[2], l[4], l[6], h[4], h[6]}); } };
+struct Pmulth { BODY { const SH8 s = rd<SH8>(e, op->s), t = rd<SH8>(e, op->t); int32_t p[8];
+    for (int k = 0; k < 8; ++k) p[k] = int32_t(s[k]) * t[k];
+    wr<SW4>(e, X::lo, SW4{p[0], p[1], p[4], p[5]}); wr<SW4>(e, X::hi, SW4{p[2], p[3], p[6], p[7]});
+    if (op->d != X::sink) wr<SW4>(e, op->d, SW4{p[0], p[2], p[4], p[6]}); } };
+// COP2 moves for games whose VU0 programs run beside the EE (Ratchet & Clank moves dozens of values in every round
+// of its drawing loops). While VU0 only waits there is nothing to catch up on. d / t: the VU0 register's number.
+template <bool Slow> EE_INLINE bool vu0Ready(EE* e) {
+    if (__builtin_expect(e->vu0Live && !e->vu0Parked, 0)) { if constexpr (!Slow) return false; e->vu0Meet(EE::CatchUp); }
+    return true;
+}
+struct VuTo { MEMORY { if (!vu0Ready<Slow>(e)) return false; const Quad q = rd<Quad>(e, op->s); std::memcpy(e->vu0Vf(op->d), &q, 16); return true; } };
+struct VuFrom { MEMORY { if (!vu0Ready<Slow>(e)) return false; Quad q; std::memcpy(&q, e->vu0Vf(op->t), 16); wr<Quad>(e, op->d, q); return true; } };
+struct VuToInt { MEMORY { if (!vu0Ready<Slow>(e)) return false; const uint16_t v = rd<uint16_t>(e, op->s);
+    if (e->vu0Live) { e->vu0LiveVi[op->d] = v; e->vu0Parked = false; } else e->vu0.vi[op->d] = v; return true; } };
+struct VuFromInt { MEMORY { if (!vu0Ready<Slow>(e)) return false; wr<uint64_t>(e, op->d, e->vu0Live ? e->vu0LiveVi[op->t] : e->vu0.vi[op->t]); return true; } };
+struct VuLoad { MEMORY { if (!vu0Ready<Slow>(e)) return false; Quad q; if (!loadQuad<Slow>(e, ram, addrOf(op, e) & ~15u, q)) return false; std::memcpy(e->vu0Vf(op->d), &q, 16); return true; } };
+struct VuStore { MEMORY { if (!vu0Ready<Slow>(e)) return false; Quad q; std::memcpy(&q, e->vu0Vf(op->t), 16);
+    const uint32_t a = addrOf(op, e) & ~15u, off = a & (Bus::kRamSize - 1);
+    if (__builtin_expect(inRam(a, 16) && !pages[off >> 12], 1)) { std::memcpy(ram + off, &q, 16); return true; }
+    if ((a & 0xFFFFC000u) == 0x70000000u) { std::memcpy(e->bus.scratch.data() + (a & 0x3FFF), &q, 16); return true; }
+    if constexpr (Slow) { uint64_t w[2]; std::memcpy(w, &q, 16); store<true>(e, ram, pages, a, w[0]); store<true>(e, ram, pages, a + 8, w[1]); return true; }
+    return false; } };
 struct Generic { BODY { X::generic(e, static_cast<uint32_t>(op->imm), op[1].go.pc); } };     // two records
 struct SaveJump { BODY { X::jump(e) = S32; } };
 
@@ -587,13 +639,18 @@ void waitingLoop(EE* e, EeFast::Loop& l, uint64_t budget) {
         bool same = !std::memcmp(l.gpr, e->gpr, sizeof l.gpr) && !std::memcmp(l.fpr, e->fpr, sizeof l.fpr) &&
                     !std::memcmp(&l.hi, &e->hi, sizeof l.hi) && !std::memcmp(&l.lo, &e->lo, sizeof l.lo);
         // Only plain memory may be read (reading hardware registers can have side effects).
+        // INTC_STAT is the exception: how libgraph waits for the next vblank, so where most games spend the time
+        // they have left. Its vblank and timer bits only change between slices.
+        bool stat = false;
         for (const auto& ld : l.loads) {
             uint32_t a = static_cast<uint32_t>(e->gpr[ld.rs].lo) + static_cast<uint32_t>(ld.imm);
             if (ld.size == 16) a &= ~15u;
+            if (ld.stat && (a & 0x1FFFFFFFu) == 0x1000F000u) { stat = true; continue; }
             same = same && Bus::plainMemory(a, ld.size);
         }
         if (same) {
-            const uint64_t k = budget / l.len;
+            // The last look before the slice ends has to be a recent one (System::keepForPoll).
+            const uint64_t keep = stat ? 640 : 0, k = budget > keep ? (budget - keep) / l.len : 0;
             if (k) { X::left(e) -= static_cast<int64_t>(k * l.len); ++e->blockStats.loopsSkipped; e->blockStats.itersSkipped += k; }
             l.fails = 0; l.saved = false;
             return;
@@ -653,11 +710,11 @@ inline int32_t simm(uint32_t op) { return static_cast<int16_t>(op & 0xFFFF); }
 struct Draft { Fn fn = nullptr; uint16_t d = 0, s = 0, t = 0, x = 0; int32_t imm = 0; uint32_t pc = 0; bool data = false; EeFast::Ways ways{}; bool isGo = false; };
 enum Class { kPlain, kStoreOp, kGeneric, kNone };               // kNone: no record needed
 
-// Does this read VU0's MAC/status flags (or start a microprogram, which could)?
+// Does this read VU0's MAC/status flags? (Microprograms that look at old ones: System::runVu0Micro.)
 bool readsVu0Flags(uint32_t w) {
     if ((w >> 26) != 0x12) return false;
     const uint32_t rs = (w >> 21) & 31, rdr = (w >> 11) & 31;
-    return (rs == 0x02 && (rdr == 16 || rdr == 17)) || (rs >= 16 && ((w & 0x3F) == 0x38 || (w & 0x3F) == 0x39));
+    return rs == 0x02 && (rdr == 16 || rdr == 17);
 }
 template <VOp K, bool Bc> Fn arithFn(uint32_t mask) { return mask == 15 ? h1<VArith<K, Bc, true>> : h1<VArith<K, Bc, false>>; }
 // COP2 instructions with a handler of their own. False: none; o.fn is then null if nothing
@@ -783,6 +840,35 @@ Class recordFor(uint32_t w, Draft& o, bool flags) {
         if (f == 0x29 && sa == 0x13) return set(h1<Pnor>, G(rdr), G(rs), G(rt), 0);
         if (f == 0x08 && sa == 0x12) return set(h1<Pextlw>, G(rdr), G(rs), G(rt), 0);
         if (f == 0x28 && sa == 0x12) return set(h1<Pextuw>, G(rdr), G(rs), G(rt), 0);
+        const auto two = [&](Fn fn) { return set(fn, G(rdr), G(rs), G(rt), 0); };
+        const auto shift = [&](Fn fn, uint32_t by) { return set(fn, G(rdr), 0, G(rt), static_cast<int32_t>(by)); };
+        switch (f << 5 | sa) {
+        case 0x08 << 5 | 0x00: return two(h1<Paddw>);
+        case 0x08 << 5 | 0x01: return two(h1<Psubw>);
+        case 0x08 << 5 | 0x04: return two(h1<Paddh>);
+        case 0x08 << 5 | 0x05: return two(h1<Psubh>);
+        case 0x08 << 5 | 0x13: return two(h1<Ppacw>);
+        case 0x08 << 5 | 0x16: return two(h1<Pextlh>);
+        case 0x08 << 5 | 0x17: return two(h1<Ppach>);
+        case 0x08 << 5 | 0x1A: return two(h1<Pextlb>);
+        case 0x08 << 5 | 0x1B: return two(h1<Ppacb>);
+        case 0x28 << 5 | 0x16: return two(h1<Pextuh>);
+        case 0x28 << 5 | 0x1A: return two(h1<Pextub>);
+        case 0x09 << 5 | 0x13: return two(h1<Pxor>);
+        case 0x09 << 5 | 0x1C: return two(h1<Pmulth>);
+        case 0x30 << 5 | 0x03: return two(h1<PmfhlLh>);
+        case 0x30 << 5 | 0x04: return two(h1<PmfhlSh>);
+        default: break;
+        }
+        switch (f) {
+        case 0x34: return shift(h1<Psllh>, sa & 15);
+        case 0x36: return shift(h1<Psrlh>, sa & 15);
+        case 0x37: return shift(h1<Psrah>, sa & 15);
+        case 0x3C: return shift(h1<Psllw>, sa);
+        case 0x3E: return shift(h1<Psrlw>, sa);
+        case 0x3F: return shift(h1<Psraw>, sa);
+        default: break;
+        }
         return generic(); }
     case 0x2A: return storeOp(h1<Swl>, G(rt));
     case 0x2E: return storeOp(h1<Swr>, G(rt));
@@ -883,6 +969,30 @@ bool straightLine(uint32_t w) {
     default: return false;                                                       // COP0, J/JAL/branches, HLE hooks, unknown
     }
 }
+uint32_t writes(uint32_t w);
+// Nothing but reading memory and working things out in the integer registers.
+bool onlyLooks(uint32_t w) {
+    const uint32_t p = w >> 26, f = w & 0x3F;
+    if (p == 0x00) return f <= 0x07 ? f != 0x01 && f != 0x05 : f == 0x0F || (f >= 0x20 && f <= 0x27) || f == 0x2A || f == 0x2B || (f >= 0x2C && f <= 0x2F) || f >= 0x38;
+    return (p >= 0x08 && p <= 0x0F) || p == 0x18 || p == 0x19 || (p >= 0x20 && p <= 0x25) || p == 0x27 || p == 0x37;
+}
+// Does the code at `pc` go round to itself in a few instructions that only look, whatever ways out there are
+// between them? Then its length, and its instructions in order.
+template <class Read> uint32_t lookingLoop(uint32_t pc, Read&& readOp, std::vector<uint32_t>& words) {
+    uint32_t n = 0;
+    for (uint32_t a = pc; n < 16 && (a & ~0xFFFu) == (pc & ~0xFFFu); a += 4) {
+        const uint32_t w = readOp(a), p = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31;
+        const bool branch = (p >= 0x04 && p <= 0x07) || (p == 0x01 && rt < 2);
+        if (!branch) { if (!onlyLooks(w)) return 0; words.push_back(w); ++n; continue; }
+        const uint32_t slot = readOp(a + 4);
+        if (!onlyLooks(slot)) return 0;
+        words.push_back(slot); n += 2;
+        if (a + 4 + (static_cast<uint32_t>(simm(w)) << 2) == pc) return n;
+        if (p == 0x04 && rs == rt) return 0;                       // "b": elsewhere for good
+        a += 4;
+    }
+    return 0;
+}
 // The integer register an instruction writes (0: none), for delay slots.
 uint32_t writes(uint32_t w) {
     const uint32_t p = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31, rdr = (w >> 11) & 31;
@@ -952,7 +1062,16 @@ EeFast::Block* EeFast::compile(EE& e, uint32_t pc) {
         if (e.vu0Shared) {
             const uint32_t prim = w >> 26;
             const bool macro = prim == 0x12 && (w & (1u << 25));
-            if (prim == 0x36 || prim == 0x3E || (prim == 0x12 && !macro)) { o.fn = hFull<Generic>; o.d = o.s = o.t = 0; o.imm = static_cast<int32_t>(w); c = kGeneric; }
+            const uint32_t rs = (w >> 21) & 31, rt = (w >> 16) & 31, rdr = (w >> 11) & 31;
+            const auto direct = [&](Fn fn, uint32_t d, uint32_t s, uint32_t t, int32_t im, Class as) {
+                o.fn = fn; o.d = static_cast<uint16_t>(d); o.s = static_cast<uint16_t>(s); o.t = static_cast<uint16_t>(t); o.imm = im; c = as; pure = false; };
+            if (prim == 0x36 && rt) direct(h1<VuLoad>, rt, G(rs), 0, simm(w), kPlain);
+            else if (prim == 0x3E) direct(h1<VuStore>, 0, G(rs), rt, simm(w), kStoreOp);
+            else if (prim == 0x12 && !macro && !(w & 1) && rs == 0x01 && rt) direct(h1<VuFrom>, G(rt), 0, rdr, 0, kPlain);
+            else if (prim == 0x12 && !macro && !(w & 1) && rs == 0x05 && rdr) direct(h1<VuTo>, rdr, G(rt), 0, 0, kPlain);
+            else if (prim == 0x12 && !macro && !(w & 1) && rs == 0x02 && rt && rdr && rdr < 16) direct(h1<VuFromInt>, G(rt), 0, rdr, 0, kPlain);
+            else if (prim == 0x12 && !macro && !(w & 1) && rs == 0x06 && rdr && rdr < 16) direct(h1<VuToInt>, rdr, G(rt), 0, 0, kPlain);
+            else if (prim == 0x36 || (prim == 0x12 && !macro)) { o.fn = hFull<Generic>; o.d = o.s = o.t = 0; o.imm = static_cast<int32_t>(w); c = kGeneric; }
             else if (macro && c == kPlain) add(hVu0Idle, 0, 0, 0, 0, at_);
         }
         if (c != kPlain || (w >> 26) == 0x11 || (w >> 26) == 0x12) pure = false;
@@ -1093,11 +1212,31 @@ EeFast::Block* EeFast::compile(EE& e, uint32_t pc) {
             }
             l->pure = pure;
             for (uint32_t o : words) if (const uint32_t size = loadSize(o)) l->loads.push_back({static_cast<uint8_t>((o >> 21) & 31), static_cast<uint8_t>(size), simm(o)});
-            if (l->linear || l->pure) {
-                Draft head; head.fn = hLoop;
-                ops.insert(ops.begin(), head);
-                b->loop = std::move(l);
+            if (l->linear || l->pure) b->loop = std::move(l);
+        }
+        // Or one with other ways out on the way round (a time limit), or one that waits for a vblank?
+        if ((!b->loop || !b->loop->linear) && cond >= 0 && !likely) {
+            std::vector<uint32_t> round;
+            const uint32_t len = lookingLoop(pc, readOp, round);
+            uint32_t written = 0;
+            for (uint32_t o : round) written |= 1u << writes(o);
+            bool loads = false, steady = len != 0;
+            auto l = std::make_unique<Loop>();
+            for (size_t k = 0; k < round.size(); ++k) {
+                const uint32_t o = round[k], size = loadSize(o), rs1 = (o >> 21) & 31, rt1 = (o >> 16) & 31;
+                if (!size) continue;
+                loads = true;
+                if (rs1 && ((written >> rs1) & 1)) steady = false;         // the address isn't the same all the way round
+                size_t next1 = k + 1; while (next1 < round.size() && !round[next1]) ++next1;
+                const uint32_t then = next1 < round.size() ? round[next1] : 0;
+                const bool stat = size == 4 && (then >> 26) == 0x0C && ((then >> 21) & 31) == rt1 && ((then >> 16) & 31) == rt1 && !(then & 0xFFFF & ~0x1E0Cu);
+                l->loads.push_back({static_cast<uint8_t>(rs1), static_cast<uint8_t>(size), simm(o), stat});
             }
+            if (steady && loads) { l->pc = pc; l->len = len; l->pure = true; b->loop = std::move(l); }
+        }
+        if (b->loop) {
+            Draft head; head.fn = hLoop;
+            ops.insert(ops.begin(), head);
         }
         break;
     }

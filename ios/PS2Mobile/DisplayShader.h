@@ -22,7 +22,7 @@ vertex VOut fullScreen(uint id [[vertex_id]]) {
 }
 
 // PICTURE
-struct DisplayInfo { float srcW, srcH, dstW, dstH, sharp, style, time, amount; };
+struct DisplayInfo { float srcW, srcH, dstW, dstH, sharp, style, time, amount, bands; };   // bands: 1 for a 16-bit picture
 
 inline float luma(float3 c) { return c.x * 0.299f + c.y * 0.587f + c.z * 0.114f; }
 inline float3 at(texture2d<float> t, int x, int y) {
@@ -45,9 +45,9 @@ inline float3 withoutBands(texture2d<float> t, float3 c, int x, int y) {
     return sum * (1.0f / n);
 }
 
-inline float3 smoothEdges(texture2d<float> t, int x, int y) {
+inline float3 smoothEdges(texture2d<float> t, DisplayInfo d, int x, int y) {
     const float3 raw = at(t, x, y);
-    const float3 c = withoutBands(t, raw, x, y);
+    const float3 c = d.bands > 0.5f ? withoutBands(t, raw, x, y) : raw;
     const float m = luma(raw);
     const float n = luma(at(t, x, y - 1)), s = luma(at(t, x, y + 1)), w = luma(at(t, x - 1, y)), e = luma(at(t, x + 1, y));
     const float hi = max(m, max(max(n, s), max(w, e))), lo = min(m, min(min(n, s), min(w, e)));
@@ -117,9 +117,13 @@ inline float3 enlarge(texture2d<float> t, DisplayInfo d, float px, float py) {
     //   e f g h
     //   i j k l
     //     n o
+    const float3 f = at(t, x, y), g = at(t, x + 1, y), j = at(t, x, y + 1), k = at(t, x + 1, y + 1);
+    // Nothing to see between them (the result stays within these four anyway): that's a good part of most pictures.
+    const float3 low4 = min(min(f, g), min(j, k)), span = max(max(f, g), max(j, k)) - low4;
+    if (max(span.x, max(span.y, span.z)) < 0.018f) return (f * (1.0f - p.x) + g * p.x) * (1.0f - p.y) + (j * (1.0f - p.x) + k * p.x) * p.y;
     const float3 b = at(t, x, y - 1), c = at(t, x + 1, y - 1);
-    const float3 e = at(t, x - 1, y), f = at(t, x, y), g = at(t, x + 1, y), h = at(t, x + 2, y);
-    const float3 i = at(t, x - 1, y + 1), j = at(t, x, y + 1), k = at(t, x + 1, y + 1), l = at(t, x + 2, y + 1);
+    const float3 e = at(t, x - 1, y), h = at(t, x + 2, y);
+    const float3 i = at(t, x - 1, y + 1), l = at(t, x + 2, y + 1);
     const float3 n = at(t, x, y + 2), o = at(t, x + 1, y + 2);
     const float bL = luma(b), cL = luma(c), eL = luma(e), fL = luma(f), gL = luma(g), hL = luma(h);
     const float iL = luma(i), jL = luma(j), kL = luma(k), lL = luma(l), nL = luma(n), oL = luma(o);
@@ -336,8 +340,8 @@ inline float3 retro(texture2d<float> t, DisplayInfo d, float px, float py) {
 }
 // ENTRY POINTS
 
-fragment float4 smoothPass(VOut v [[stage_in]], texture2d<float> t [[texture(0)]]) {
-    return float4(smoothEdges(t, int(v.pos.x), int(v.pos.y)), 1.0f);
+fragment float4 smoothPass(VOut v [[stage_in]], texture2d<float> t [[texture(0)]], constant DisplayInfo& d [[buffer(0)]]) {
+    return float4(smoothEdges(t, d, int(v.pos.x), int(v.pos.y)), 1.0f);
 }
 fragment float4 enlargePass(VOut v [[stage_in]], texture2d<float> t [[texture(0)]], constant DisplayInfo& d [[buffer(0)]]) {
     return float4(enlarge(t, d, v.pos.x, v.pos.y), 1.0f);

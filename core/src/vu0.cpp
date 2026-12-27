@@ -52,17 +52,34 @@ void EE::vuNotice(uint32_t key, const char* what) {
 
 void EE::execCop2(uint32_t op) {
     const uint32_t rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31;
-    VU0& v = vu0;
     if (vu0Live) {
         // Macro instructions wait for the program's end; moves do only when they ask for it (I bit).
         if (rs & 0x10) vu0Meet(UntilEnd);
-        else if (rs == 0x05 || rs == 0x06) vu0Meet((op & 1) ? UntilEndOrMbit : CatchUp);
-        else vu0Meet((op & 1) && rs != 0x08 ? UntilEnd : CatchUp);
+        else if (rs != 0x08 && (op & 1)) vu0Meet(rs >= 0x05 ? UntilEndOrMbit : UntilEnd);
+        else if (!vu0Parked) vu0Meet(CatchUp);
+        // The special registers: all of them over here, and back again.
+        if (vu0Live && (rs == 0x02 || rs == 0x06) && rd >= 16) {
+            onVu0Registers(false);
+            cop2Move(rs, rt, rd, op);
+            if (vu0Live && rs == 0x06) onVu0Registers(true);
+            return;
+        }
+        if (vu0Live && rs == 0x06 && rd) {
+            vu0LiveVi[rd] = static_cast<uint16_t>(gpr[rt].lo);
+            vu0Parked = false;
+            return;
+        }
+        if (vu0Live && rs == 0x02) { gpr[rt].lo = rd ? vu0LiveVi[rd] : 0; return; }
     }
     if (rs & 0x10) { vu0Macro(op); return; }
+    cop2Move(rs, rt, rd, op);
+}
+
+void EE::cop2Move(uint32_t rs, uint32_t rt, uint32_t rd, uint32_t op) {
+    VU0& v = vu0;
     switch (rs) {
     case 0x01: {                                        // QMFC2 rt, vf[rd]
-        uint32_t w[4]; std::memcpy(w, v.vf[rd], 16);
+        uint32_t w[4]; std::memcpy(w, vu0Vf(rd), 16);
         if (rt) { gpr[rt].lo = w[0] | (static_cast<uint64_t>(w[1]) << 32); gpr[rt].hi = w[2] | (static_cast<uint64_t>(w[3]) << 32); }
         break; }
     case 0x02: {                                        // CFC2 rt, control register
@@ -90,7 +107,7 @@ void EE::execCop2(uint32_t op) {
         if (rd) {
             uint32_t w[4] = {static_cast<uint32_t>(gpr[rt].lo), static_cast<uint32_t>(gpr[rt].lo >> 32),
                              static_cast<uint32_t>(gpr[rt].hi), static_cast<uint32_t>(gpr[rt].hi >> 32)};
-            std::memcpy(v.vf[rd], w, 16);
+            std::memcpy(vu0Vf(rd), w, 16);
         }
         break; }
     case 0x06: {                                        // CTC2 rt, control register

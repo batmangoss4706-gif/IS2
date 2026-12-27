@@ -35,6 +35,10 @@ public:
     bool goOn(uint64_t maxInstr, bool toMbit) { hold_.toMbit = toMbit; runSlow(pc_, maxInstr); return hitLimit_; }
     bool atMbit() const { return hold_.toMbit; }    // that is why it came back
     void stop();                                    // give the program up
+    // Is it in a loop that does nothing but look at integer registers, which nothing but the EE can change?
+    bool onlyWaits() const;
+    // Could the program at `pc` look at MAC or status flags from before it was started?
+    bool looksAtOldFlags(uint32_t pc) const;
 
     alignas(16) float vf[32][4];
     uint16_t vi[16];

@@ -92,6 +92,12 @@ public:
     bool vu0Live = false;
     bool vu0Shared = false;                          // there was one: translated code looks at vu0Live
     void vu0Meet(Vu0Sync how) { syncCount(); if (vu0Live && onVu0Sync) onVu0Sync(how); }
+    // While it runs, the registers that count are the ones it works on: moves to and from COP2 go straight there.
+    float (*vu0LiveVf)[4] = nullptr; uint16_t* vu0LiveVi = nullptr;
+    float* vu0Vf(uint32_t r) { return vu0Live ? vu0LiveVf[r] : vu0.vf[r]; }
+    std::function<void(bool toMicro)> onVu0Registers;    // all of them at once, for the special ones
+    // It only goes round a loop that waits for an integer register to change: nothing to catch up on until then.
+    bool vu0Parked = false;
     std::function<void(uint32_t pc)> onVu1Micro;     // the same for VU1, started by writing CMSAR1
     std::function<bool()> dmaCondition;              // BC0T/BC0F: all DMA channels chosen in D_PCR are done
     // Reports things the emulator can't do yet (e.g. VU microprograms) without stopping.
@@ -142,6 +148,7 @@ private:
     void execCop0(uint32_t op);
     void execCop1(uint32_t op);
     void execCop2(uint32_t op);
+    void cop2Move(uint32_t rs, uint32_t rt, uint32_t rd, uint32_t op);
     void vu0Macro(uint32_t op);
     void vuNotice(uint32_t key, const char* what);
     uint32_t vuNoticed_ = 0;

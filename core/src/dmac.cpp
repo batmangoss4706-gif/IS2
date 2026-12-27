@@ -797,7 +797,7 @@ void System::vifData(int n, const uint32_t* w, size_t count) {
             for (uint32_t word : v.buf) { std::memcpy(code + (at % size), &word, 4); at += 4; }
             ++dmaStats_.mpg[n];
             if (n == 1 && vu1_) vu1_->codeChanged();
-            if (n == 0 && vu0Micro_) vu0Micro_->codeChanged();
+            if (n == 0) { vu0Seen_.clear(); if (vu0Micro_) vu0Micro_->codeChanged(); }
             break; }
         default:
             if (cmd >= 0x60) {
@@ -1004,9 +1004,14 @@ void System::runVu0Micro(uint32_t pc) {
     if (cpu_.vu0Live) vu0Sync(EE::UntilEnd);
     ++vu0MicroRuns_;
     pc &= 0xFFF;
+    if (!cpu_.vu0FlagsRead && std::find(vu0Seen_.begin(), vu0Seen_.end(), pc) == vu0Seen_.end()) {
+        vu0Seen_.push_back(pc);
+        if (vu0Micro_->looksAtOldFlags(pc)) { cpu_.vu0FlagsRead = true; cpu_.forgetBlocks(); }   // macro instructions have to keep them
+    }
     const bool together = std::find(vu0Together_.begin(), vu0Together_.end(), pc) != vu0Together_.end();
     vu0Registers(true);
-    const bool goesOn = vu0Micro_->begin(pc, together ? kBeforeWaiting : kAtOnce);
+    bool goesOn = vu0Micro_->begin(pc, together ? 16 : kAtOnce), parked = false;
+    for (uint64_t n = 16; together && goesOn && n < kBeforeWaiting && !(parked = vu0Micro_->onlyWaits()); n += 16) goesOn = vu0Micro_->goOn(16, false);
     vu0Registers(false);
     if (!goesOn) return;
     if (!together) {
@@ -1016,6 +1021,8 @@ void System::runVu0Micro(uint32_t pc) {
         emit(buf);
     }
     cpu_.vu0Live = true;
+    cpu_.vu0Parked = parked;
+    cpu_.vu0LiveVf = vu0Micro_->vf; cpu_.vu0LiveVi = vu0Micro_->vi;
     vu0At_ = now();
     if (!cpu_.vu0Shared) {                              // code translated so far doesn't expect this
         cpu_.vu0Shared = true;
@@ -1027,9 +1034,19 @@ void System::vu0Sync(EE::Vu0Sync how) {
     if (!cpu_.vu0Live) return;
     const uint64_t t = now(), passed = t > vu0At_ ? t - vu0At_ : 0;
     vu0At_ = t;
-    vu0Registers(true);
+    if (how == EE::CatchUp && cpu_.vu0Parked) return;
+    cpu_.vu0Parked = false;
     bool goesOn = false;
-    if (how == EE::CatchUp) goesOn = vu0Micro_->goOn(std::clamp<uint64_t>(passed, 16, 8192), false);
+    if (how == EE::CatchUp) {                           // in short pieces: most of the time it soon only waits
+        for (uint64_t left = std::clamp<uint64_t>(passed, 16, 8192); left;) {
+            const uint64_t n = std::min<uint64_t>(left, 16);
+            goesOn = vu0Micro_->goOn(n, false);
+            left -= n;
+            if (!goesOn) break;
+            if ((cpu_.vu0Parked = vu0Micro_->onlyWaits())) return;
+        }
+        if (goesOn) return;
+    }
     else if (how != EE::Stop) goesOn = vu0Micro_->goOn(200000, how == EE::UntilEndOrMbit);
     if (goesOn && how == EE::UntilEndOrMbit && vu0Micro_->atMbit()) goesOn = true;
     else if (goesOn && how != EE::CatchUp) {            // the EE waits for an end that doesn't come
@@ -1041,7 +1058,8 @@ void System::vu0Sync(EE::Vu0Sync how) {
         }
         goesOn = false;
     }
-    if (!goesOn) { vu0Micro_->stop(); cpu_.vu0Live = false; }
+    if (goesOn) return;
+    vu0Micro_->stop(); cpu_.vu0Live = false;
     vu0Registers(false);
 }
 

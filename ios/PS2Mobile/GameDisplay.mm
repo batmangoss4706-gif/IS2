@@ -9,7 +9,7 @@
 #include "DisplayShader.h"
 
 namespace {
-struct DisplayInfo { float srcW, srcH, dstW, dstH, sharp, style, time, amount; };   // as in the shader
+struct DisplayInfo { float srcW, srcH, dstW, dstH, sharp, style, time, amount, bands; };   // as in the shader
 constexpr int kSlots = 3;
 }
 
@@ -22,6 +22,7 @@ constexpr int kSlots = 3;
     dispatch_queue_t _queue;                     // encodes; may wait for the screen
     dispatch_semaphore_t _free;                  // free slots in _frames
     int _next, _last;                            // _last: the slot shown most recently, -1 at first
+    std::atomic<bool> _bands;                    // a 16-bit picture: its colour steps need smoothing out
     std::atomic<bool> _background;
     std::atomic<int> _economy, _filter;
     std::atomic<float> _amount;
@@ -149,6 +150,9 @@ constexpr int kSlots = 3;
     _next = (_next + 1) % kSlots;
     id<MTLTexture> t = _frames[slot] = [self textureLike:_frames[slot] width:w height:h format:MTLPixelFormatRGBA8Unorm target:NO];
     if (!t) { dispatch_semaphore_signal(_free); return; }
+    uint32_t bits = 0;
+    for (size_t k = 0; k < w * h; k += 61) bits |= pixels[k];
+    _bands = !(bits & 0x070707);
     [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels bytesPerRow:w * 4];
     dispatch_async(_queue, ^{ @autoreleasepool { self->_last = slot; [self draw:t]; } });
 }
@@ -162,7 +166,7 @@ constexpr int kSlots = 3;
     id<MTLCommandBuffer> cb = drawable ? [_commands commandBuffer] : nil;
     if (!cb) { ++_dropped; dispatch_semaphore_signal(freeSlots); return; }
     const NSUInteger W = drawable.texture.width, H = drawable.texture.height;
-    DisplayInfo info{(float)frame.width, (float)frame.height, (float)W, (float)H, 0.7f, 0, 0, 0};
+    DisplayInfo info{(float)frame.width, (float)frame.height, (float)W, (float)H, 0.7f, 0, 0, 0, _bands.load() ? 1.0f : 0.0f};
     const int look = _retroPipe ? _filter.load() : 0;
     if (look > 0) {
         info.style = (float)look;

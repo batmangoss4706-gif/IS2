@@ -1,5 +1,6 @@
 // VU micro mode interpreter (see vu.h).
 #include "ps2core/vu.h"
+#include <vector>
 #include "ps2core/ps2float.h"
 #include "ps2core/flushzero.h"
 #include <algorithm>
@@ -567,6 +568,76 @@ void VU::settle() {
     for (int i = 0; i < 64 && (pendingFlags_ || qWait_ || pWait_); ++i) tickDelays();
     if (flagsStale_) resolveFlags();
     for (InFlight& f : flight_) f = InFlight{};
+}
+
+bool VU::looksAtOldFlags(uint32_t pc) const {
+    auto at = [&](uint32_t a, uint32_t& lo, uint32_t& hi) { a &= codeSize_ - 8; std::memcpy(&lo, code_ + a, 4); std::memcpy(&hi, code_ + a + 4, 4); };
+    auto reads = [](uint32_t lo, uint32_t hi) { const uint32_t op = lo >> 25; return !(hi & 0x80000000u) && (op == 0x14 || op == 0x16 || op == 0x17 || op == 0x18 || op == 0x1A || op == 0x1B); };
+    // The sticky status bits remember everything since they were last cleared.
+    for (uint32_t a = 0; a < codeSize_; a += 8) {
+        uint32_t lo, hi; at(a, lo, hi);
+        if (reads(lo, hi) && (lo >> 25) <= 0x17 && ((((lo >> 10) & 0x800) | (lo & 0x7FF)) & 0xFC0)) return true;
+    }
+    // The others: until a result of its own is through, four instructions after it.
+    struct Way { uint32_t pc; int age, steps; };
+    std::vector<Way> ways{{pc, -1, 0}};
+    for (size_t k = 0; k < ways.size() && k < 32; ++k) {
+        Way w = ways[k];
+        while (w.age < 4) {
+            uint32_t lo, hi; at(w.pc, lo, hi);
+            if (reads(lo, hi)) return true;
+            if (++w.steps > 32) return true;
+            if (w.age >= 0) ++w.age;
+            else if ((hi & 0x7FF) != 0x2FF) w.age = 0;
+            const uint32_t op = lo >> 25;
+            const bool jump = !(hi & 0x80000000u) && op >= 0x20 && op <= 0x2F;
+            if (jump || (hi & 0x40000000u)) {
+                uint32_t lo2, hi2; at(w.pc + 8, lo2, hi2);
+                if (reads(lo2, hi2)) return true;
+                if (hi & 0x40000000u) break;
+                if (op == 0x24 || op == 0x25) return true;             // anywhere
+                ways.push_back({w.pc + 8 + (static_cast<uint32_t>(simm11(lo)) << 3), w.age, w.steps});
+                if (op == 0x20 || op == 0x21) break;
+            }
+            w.pc += 8;
+        }
+    }
+    return ways.size() > 32;
+}
+
+bool VU::onlyWaits() const {
+    if (hold_.ending) return false;
+    uint32_t pc = pc_, target = hold_.target;
+    bool branch = hold_.branch;
+    const bool branch0 = branch;
+    for (int k = 0; k < 16; ++k) {
+        uint32_t lo, hi;
+        std::memcpy(&lo, code_ + pc, 4);
+        std::memcpy(&hi, code_ + pc + 4, 4);
+        if ((hi & 0xE00007FFu) != 0x2FF) return false;         // the upper half: NOP, and no E, M or I bit
+        const uint32_t op = lo >> 25;
+        const int16_t s = static_cast<int16_t>(vi[(lo >> 11) & 15]), t = static_cast<int16_t>(vi[(lo >> 16) & 15]);
+        bool take = false;
+        if (lo != 0x8000033Cu) {
+            if (branch) return false;
+            switch (op) {
+            case 0x20: take = true; break;
+            case 0x28: take = s == t; break;
+            case 0x29: take = s != t; break;
+            case 0x2C: take = s < 0; break;
+            case 0x2D: take = s > 0; break;
+            case 0x2E: take = s <= 0; break;
+            case 0x2F: take = s >= 0; break;
+            default: return false;
+            }
+        }
+        const uint32_t next = branch ? target : (pc + 8) & (codeSize_ - 1);
+        branch = take;
+        if (take) target = (pc + 8 + (static_cast<uint32_t>(static_cast<int32_t>(lo << 21) >> 21) << 3)) & (codeSize_ - 1);
+        pc = next;
+        if (pc == pc_ && branch == branch0 && (!branch || target == hold_.target)) return true;
+    }
+    return false;
 }
 
 void VU::stop() { portions_ = false; hold_ = Hold{}; settle(); }

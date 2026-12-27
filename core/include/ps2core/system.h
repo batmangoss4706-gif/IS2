@@ -283,6 +283,7 @@ private:
     void vu0Registers(bool toMicro);
     uint64_t vu0At_ = 0;                // when a VU0 program running beside the EE got as far as it is
     std::vector<uint32_t> vu0Together_; // where programs start that wait for the EE
+    std::vector<uint32_t> vu0Seen_;     // where programs start that were looked through for flags they read (VU::looksAtOldFlags)
     uint64_t vu0MicroRuns_ = 0;
     std::vector<uint32_t> vifTrace_;
     IPU ipu_;
