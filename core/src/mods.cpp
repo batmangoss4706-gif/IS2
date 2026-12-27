@@ -112,7 +112,7 @@ struct Job {
         // On the same volume iOS can share the storage between the two: at once, and it takes no space.
         if (!from.packed && clonefile(game.c_str(), target.c_str(), 0) == 0) {
             out = std::make_unique<PlainFile>(target, false, true);
-            if (out->ok()) return;
+            if (out->ok()) { total = from.size; moved(total); return; }
             out.reset(); removePlainFile(target);
         }
 #else
