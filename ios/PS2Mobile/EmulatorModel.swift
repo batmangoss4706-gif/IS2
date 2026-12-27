@@ -715,10 +715,22 @@ final class EmulatorModel: ObservableObject {
 
     private func pushButtons() { emulator.buttons = touchButtons.union(controllerButtons).rawValue }
 
+    /// A stick (-1...1, up is positive) as the PS2 sees it: X in the low byte, Y above it, 0...255 with 0x80 at
+    /// rest, Y growing downward. A PS2 stick reports its end values some way before the edge, on the diagonals too;
+    /// today's sticks stop at a circle, 71% of the way on each axis. Without the difference made up for, a game
+    /// that runs only on a full push (Crash) falls back to walking whenever the stick isn't pushed straight.
+    private static func stick(_ x: CGFloat, _ y: CGFloat) -> UInt32 {
+        let push = (x * x + y * y).squareRoot(), rest: CGFloat = 0.05
+        guard push > rest else { return 0x8080 }
+        let far = min(1, (push - rest) / (1 - rest))
+        let scale = far / push * (1 + 0.4 * far * far)          // small moves (steering) stay as fine as they were
+        func axis(_ v: CGFloat) -> UInt32 { UInt32(max(0, min(255, (v * scale + 1) * 127.5 + 0.5))) }
+        return axis(x) | (axis(-y) << 8)
+    }
+
     /// A touch stick, while held, replaces the controller's stick on that side.
     private func pushAnalog() {
-        func axis(_ v: CGFloat) -> UInt32 { UInt32(max(0, min(255, (v + 1) * 127.5 + 0.5))) }
-        func pair(_ p: CGPoint) -> UInt32 { axis(p.x) | (axis(-p.y) << 8) }          // PS2 Y grows downward
+        func pair(_ p: CGPoint) -> UInt32 { Self.stick(p.x, p.y) }
         var both = controllerAnalog
         if let p = touchStick { both = (both & 0x0000FFFF) | (pair(p) << 16) }
         if let p = touchRightStick { both = (both & 0xFFFF0000) | pair(p) }
@@ -730,11 +742,9 @@ final class EmulatorModel: ObservableObject {
         controllerName = controller.vendorName ?? "Controller"
         pad.valueChangedHandler = { [weak self] gamepad, _ in
             self?.controllerButtons = PadButtons(gamepad: gamepad)
-            // PS2 sticks: 0...255, 0x80 centre, Y grows downward.
-            func axis(_ v: Float) -> UInt32 { UInt32(max(0, min(255, (v + 1) * 127.5))) }
-            let lx = axis(gamepad.leftThumbstick.xAxis.value), ly = axis(-gamepad.leftThumbstick.yAxis.value)
-            let rx = axis(gamepad.rightThumbstick.xAxis.value), ry = axis(-gamepad.rightThumbstick.yAxis.value)
-            self?.controllerAnalog = rx | (ry << 8) | (lx << 16) | (ly << 24)
+            let left = gamepad.leftThumbstick, right = gamepad.rightThumbstick
+            self?.controllerAnalog = Self.stick(CGFloat(right.xAxis.value), CGFloat(right.yAxis.value))
+                | (Self.stick(CGFloat(left.xAxis.value), CGFloat(left.yAxis.value)) << 16)
         }
     }
 

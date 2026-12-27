@@ -317,6 +317,7 @@ void GS::writeReg(uint8_t reg, uint64_t v) {
     case 0x0D: vertexKick(v, false, false); break;
     case 0x06: case 0x07: {
         Ctx& c = ctx_[reg - 0x06];
+        if (bits(v, 51, 4) == PSMCT24) v &= ~(1ull << 51);              // a palette in PSMCT24 is read like PSMCT32 (Kingdom Hearts' title)
         c.tex0 = v;
         if (isIndexed(bits(v, 20, 6))) loadClut(v);
         break; }
@@ -326,6 +327,7 @@ void GS::writeReg(uint8_t reg, uint64_t v) {
     case 0x16: case 0x17: {                                         // TEX2: PSM + CLUT fields only
         Ctx& c = ctx_[reg - 0x16];
         const uint64_t mask = (0x3Full << 20) | (0x7FFFFFFFull << 37);
+        if (bits(v, 51, 4) == PSMCT24) v &= ~(1ull << 51);
         c.tex0 = (c.tex0 & ~mask) | (v & mask);
         if (isIndexed(bits(c.tex0, 20, 6))) loadClut(c.tex0);
         break; }

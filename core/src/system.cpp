@@ -213,6 +213,7 @@ StopReason System::runFrame() {
         if (!vblankStartFired_ && cyclesInFrame_ >= kVBlankStartCycle) {
             vblankStartFired_ = true;
             gsCsr_ |= 1u << 3;                              // VSINT
+            gsCsr_ ^= 1u << 13;                             // FIELD: a new one starts
             if (!(gsImr_ & (1u << 11))) intcStat_ |= 1;     // GS interrupt for VSync, unless masked
             // Tracing and recordings look at the GS from here: let the VU1 thread finish first.
             // Otherwise the readout is queued to the VU1 thread and the EE goes on.
@@ -312,7 +313,6 @@ StopReason System::runFrame() {
             }
             cyclesInFrame_ = 0;
             vblankStartFired_ = false;
-            gsCsr_ ^= 1u << 13;                             // FIELD toggles each frame
             ++vblanks_;
             raiseIntc(3);                                   // INTC_VBLANK_E
             return StopReason::VBlank;

@@ -430,7 +430,9 @@ bool System::ioWrite(uint32_t addr, uint64_t v) {
         intcMask_ ^= static_cast<uint32_t>(v) & 0x7FFF;
         deliverPendingIntc();
         return true;
-    case 0x12001000: if (vuLag_ && vuThreadOn_) applyVuEvents(); gsCsr_ &= ~(v & 0x1F); return true;                     // write 1 to clear events
+    case 0x12001000: if (vuLag_ && vuThreadOn_) applyVuEvents(); gsCsr_ &= ~(v & 0x1F);   // write 1 to clear events
+        if (v & 0x200) gsCsr_ = 0;                       // RESET: the count of fields starts again too
+        return true;
     case 0x12001010: gsImr_ = v; return true;
     case 0x12001040: return true;                         // GS_BUSDIR: a picture is read back by what TRXDIR says
     default: return false;
@@ -1737,7 +1739,10 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         break;
 
     case 0x02:                                          // SetGsCrt(interlaced, mode, frame)
+        // The picture signal starts afresh, with the first field. Games count on it: Budokai Tenkaichi 3 picks the
+        // picture its movies are written to by the field right after this; the wrong one, and it is the one shown.
         gsCrt_[0] = arg(0); gsCrt_[1] = arg(1); gsCrt_[2] = arg(2);
+        gsCsr_ &= ~(1ull << 13);
         break;
 
     // ---- other programs
