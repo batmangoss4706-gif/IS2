@@ -100,6 +100,7 @@ struct DiscFile {
     uint32_t lba = 0;
     uint32_t size = 0;
     bool isDirectory = false;
+    template <class S> void fields(S& s) { s.io(name, lba, size, isDirectory, date); }
     uint8_t date[8] = {};   // as the drive library gives it: -, second, minute, hour, day, month, year (low, high byte)
 };
 

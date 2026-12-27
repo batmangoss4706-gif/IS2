@@ -573,7 +573,7 @@ void IopKernel::libSifman(int fn) {
         const uint32_t p = arg(0), n = arg(1);
         if (fn == 32 && arg(2)) {
             const uint32_t func = arg(2), data = arg(3), gp = cpu.gpr[28];
-            deferredCalls_.push_back([this, func, data, gp] { callInInterrupt(func, data, 0, 0, gp, nullptr); });
+            defer(func, data, 0, 0, gp);
         }
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t src = cpu.read32(p + i * 16), dst = cpu.read32(p + i * 16 + 4);
@@ -657,10 +657,8 @@ void IopKernel::libSifcmd(int fn) {
             eeCalls_[cd] = EeCall{c ? c->id : 0, false, endf, endp, cpu.gpr[28]};
             ret(0);
             if (c && !(mode & 1)) block(Wait::EeRpc, static_cast<int>(cd));
-            rpcCall(local->sid, fn2, payload, rsize, [this, cd, recv, rsize, server](const std::vector<uint8_t>& r) {
-                for (uint32_t i = 0; recv && i < rsize && i < r.size(); ++i) cpu.write8(recv + i, r[i]);
-                rpcEndFromEe({0, 0, 0, 0, 0, 0, 0, cd, 0x8000000Au, server, 0, 0});
-            });
+            const std::vector<uint32_t> note = {kLocalCall, cd, recv, rsize, server};
+            rpcCall(local->sid, fn2, payload, rsize, localReply(note), note);
             break;
         }
         if (ssize && buf && eeMemory)
@@ -703,15 +701,24 @@ void IopKernel::libSifcmd(int fn) {
         const Server* sv = serverByAddr(arg(0));
         if (!sv || rpcQueues_[sv->queue].empty()) { ret(0); break; }
         const Server server = *sv;
-        auto req = std::make_shared<RpcRequest>(std::move(rpcQueues_[server.queue].front()));
+        const RpcRequest req = std::move(rpcQueues_[server.queue].front());
         rpcQueues_[server.queue].pop_front();
-        for (size_t i = 0; i < req->payload.size(); ++i) cpu.write8(server.buf + static_cast<uint32_t>(i), req->payload[i]);
-        callOnThread(server.func, {req->fn, server.buf, static_cast<uint32_t>(req->payload.size()), 0}, cpu.gpr[28], [this, req](uint32_t data) {
-            std::vector<uint8_t> out(req->recvSize);
-            if (data) for (uint32_t i = 0; i < req->recvSize; ++i) out[i] = cpu.read8(data + i);
-            if (req->reply) req->reply(out);
-            ret(0);
-        });
+        for (size_t i = 0; i < req.payload.size(); ++i) cpu.write8(server.buf + static_cast<uint32_t>(i), req.payload[i]);
+        std::vector<uint32_t> note = {kAfterRequest, req.recvSize};
+        After done;
+        if (!req.reply || !req.note.empty()) {
+            note.insert(note.end(), req.note.begin(), req.note.end());
+            done = makeAfter(note);
+        } else {                                                // (a caller that can't be written down: no save state until it is through)
+            note.clear();
+            done = [this, req](uint32_t data) {
+                std::vector<uint8_t> out(req.recvSize);
+                if (data) for (uint32_t i = 0; i < req.recvSize; ++i) out[i] = cpu.read8(data + i);
+                req.reply(out);
+                ret(0);
+            };
+        }
+        callOnThread(server.func, {req.fn, server.buf, static_cast<uint32_t>(req.payload.size()), 0}, cpu.gpr[28], done, note);
         break; }
     case 23: {                                                  // sceSifGetOtherData(rd, src(EE), dst(IOP), size, mode)
         const uint32_t src = arg(1), dst = arg(2), size = arg(3);
@@ -889,12 +896,40 @@ const IopKernel::Device* IopKernel::findDevice(const std::string& path, uint32_t
 }
 
 // Calls a driver's operation; false if it doesn't have one.
-bool IopKernel::callDevice(const Device& d, int op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, std::function<void(uint32_t)> after) {
+bool IopKernel::callDevice(const Device& d, int op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, After after, std::vector<uint32_t> note) {
     const uint32_t ops = cpu.read32(d.addr + 16);
     const uint32_t func = ops ? cpu.read32(ops + static_cast<uint32_t>(op) * 4) : 0;
     if (!func) return false;
-    callOnThread(func, {a0, a1, a2, a3}, d.gp, std::move(after));
+    callOnThread(func, {a0, a1, a2, a3}, d.gp, std::move(after), std::move(note));
     return true;
+}
+
+// What is done with the result of module code that ran for a library call.
+IopKernel::After IopKernel::makeAfter(const std::vector<uint32_t>& w) {
+    if (w.size() >= 2 && w[0] == kAfterRequest) {                // a server function (sceSifExecRequest): size of the answer, what it is for
+        const std::vector<uint32_t> what(w.begin() + 2, w.end());
+        Reply reply;
+        if (!what.empty()) reply = what[0] == kLocalCall ? localReply(what) : remakeReply ? remakeReply(what) : nullptr;
+        return [this, size = w[1], reply](uint32_t data) {
+            std::vector<uint8_t> out(size);
+            if (data) for (uint32_t i = 0; i < size; ++i) out[i] = cpu.read8(data + i);
+            if (reply) reply(out);
+            ret(0);
+        };
+    }
+    if (w.size() >= 4 && w[0] == kAfterPathCall)                 // open, remove, ...: the driver, its file, does it open one
+        return [this, addr = w[1], file = w[2], opens = w[3] != 0](uint32_t r) {
+            if (opens && static_cast<int32_t>(r) >= 0) {
+                Device d{};
+                for (const Device& o : devices_) if (o.addr == addr) d = o;
+                const int fd = freeFd();
+                deviceFiles_[fd] = DeviceFile{d, file};
+                ret(static_cast<uint32_t>(fd));
+            } else { freeMem(file); ret(!opens && static_cast<int32_t>(r) > 0 ? 0 : r); }     // ioman makes 0 of any success
+        };
+    if (w.size() >= 3 && w[0] == kAfterFileCall)                 // read, close, ...: the driver's file, does it close it
+        return [this, file = w[1], closes = w[2] != 0](uint32_t r) { if (closes) freeMem(file); ret(r); };
+    return nullptr;
 }
 
 void IopKernel::libIoman(int fn) {
@@ -936,14 +971,9 @@ void IopKernel::libIoman(int fn) {
             cpu.write32(file + 8, d.addr); cpu.write32(file + 12, 0);
             const bool opens = fn == 4 || fn == 13;
             static constexpr int op[] = {opOpen, 0, 0, 0, 0, 0, opRemove, opMkdir, opRmdir, opDopen, 0, 0, opGetstat, opChstat, opFormat};
-            auto done = [this, d, file, opens](uint32_t r) {
-                if (opens && static_cast<int32_t>(r) >= 0) {
-                    const int fd = freeFd();
-                    deviceFiles_[fd] = DeviceFile{d, file};
-                    ret(static_cast<uint32_t>(fd));
-                } else { freeMem(file); ret(!opens && static_cast<int32_t>(r) > 0 ? 0 : r); }     // ioman makes 0 of any success
-            };
-            if (!callDevice(d, op[fn - 4], file, path, a1, a2, done)) done(kUnsupported);
+            const std::vector<uint32_t> note = {kAfterPathCall, d.addr, file, opens};
+            const After done = makeAfter(note);
+            if (!callDevice(d, op[fn - 4], file, path, a1, a2, done, note)) done(kUnsupported);
             return;
         }
     }
@@ -954,8 +984,9 @@ void IopKernel::libIoman(int fn) {
             const bool closes = fn == 5 || fn == 14;
             if (closes) deviceFiles_.erase(it);
             const int op = fn == 14 ? opDclose : fn == 15 ? opDread : opClose + (fn - 5);
-            auto done = [this, f, closes](uint32_t r) { if (closes) freeMem(f.file); ret(r); };
-            if (!callDevice(f.device, op, f.file, arg(1), arg(2), 0, done)) done(closes ? 0 : kUnsupported);
+            const std::vector<uint32_t> note = {kAfterFileCall, f.file, closes};
+            const After done = makeAfter(note);
+            if (!callDevice(f.device, op, f.file, arg(1), arg(2), 0, done, note)) done(closes ? 0 : kUnsupported);
             return;
         }
     }
@@ -1310,7 +1341,7 @@ void IopKernel::cdEvent() {
     const int reason = std::exchange(cdReason_, 0);
     setEventBits(cdEvents_, 0x29);
     auto call = [this](uint32_t f, uint32_t gp, uint32_t arg) {
-        if (f) deferredCalls_.push_back([this, f, gp, arg] { callInInterrupt(f, arg, 0, 0, gp, nullptr); });
+        if (f) defer(f, arg, 0, 0, gp);
     };
     if (cdStreamFlag_ == 1 || cdStreamFlag_ == 2) call(cdStreamCb_[cdStreamFlag_ - 1], cdStreamCbGp_[cdStreamFlag_ - 1], 0);
     else if (reason != kCdNop) call(cdCallback_, cdCallbackGp_, static_cast<uint32_t>(reason));
@@ -1389,17 +1420,14 @@ bool IopKernel::timedCalls() {
         const Alarm a = alarms_[i];
         if (cycles_ < a.at) continue;
         alarms_.erase(alarms_.begin() + static_cast<long>(i));
-        // The callback returns how long to wait until the next time, or 0.
-        callInInterrupt(a.func, a.arg, 0, 0, a.gp, [this, a](uint32_t again) {
-            if (again) alarms_.push_back({a.func, a.arg, a.gp, cycles_ + std::max<uint32_t>(again, 100)});
-        });
+        callInInterrupt(a.func, a.arg, 0, 0, a.gp, {IntrAfter::AlarmAgain, 0, a.func, a.arg, a.gp});
         return true;
     }
     if (wantsVblank() && cycles_ >= nextVblank_) {
         nextVblank_ = (cycles_ / 614400 + 1) * 614400;
         raiseIrq(0); raiseIrq(11);
         for (const VblankHandler& h : vblankHandlers_)
-            deferredCalls_.push_back([this, h] { callInInterrupt(h.func, h.arg, 0, 0, h.gp, nullptr); });
+            defer(h.func, h.arg, 0, 0, h.gp);
     }
     return false;
 }
@@ -1614,11 +1642,20 @@ const IopKernel::Server* IopKernel::serverByAddr(uint32_t sd) const {
     return nullptr;
 }
 
+// The answer to a call from one module to another.
+IopKernel::Reply IopKernel::localReply(const std::vector<uint32_t>& note) {
+    const uint32_t cd = note[1], recv = note[2], rsize = note[3], server = note[4];
+    return [this, cd, recv, rsize, server](const std::vector<uint8_t>& r) {
+        for (uint32_t i = 0; recv && i < rsize && i < r.size(); ++i) cpu.write8(recv + i, r[i]);
+        rpcEndFromEe({0, 0, 0, 0, 0, 0, 0, cd, 0x8000000Au, server, 0, 0});
+    };
+}
+
 void IopKernel::rpcCall(uint32_t sid, uint32_t fn, const std::vector<uint8_t>& payload, uint32_t recvSize,
-                        std::function<void(const std::vector<uint8_t>&)> reply) {
+                        Reply reply, std::vector<uint32_t> note) {
     const Server* s = findServer(sid);
     if (!s) { if (reply) reply(std::vector<uint8_t>(recvSize)); return; }
-    rpcQueues_[s->queue].push_back(RpcRequest{s->sd, fn, payload, recvSize, std::move(reply)});
+    rpcQueues_[s->queue].push_back(RpcRequest{s->sd, fn, payload, recvSize, std::move(reply), std::move(note)});
     auto qt = queueThread_.find(s->queue);
     if (qt == queueThread_.end()) return;
     auto t = threads_.find(qt->second);
@@ -1658,10 +1695,7 @@ bool IopKernel::commandFromEe(uint32_t cid, const std::vector<uint32_t>& packet)
     auto it = cmdHandlers_.find(cid);
     if (it == cmdHandlers_.end() || !it->second.func) return false;
     const CmdHandler h = it->second;
-    deferredCalls_.push_back([this, h, packet] {              // (several in a row: each one's packet is there when its handler runs)
-        for (size_t i = 0; i < packet.size() && i < 32; ++i) cpu.write32(cmdPacketBuf_ + static_cast<uint32_t>(i) * 4, packet[i]);
-        callInInterrupt(h.func, cmdPacketBuf_, h.data, 0, h.gp, nullptr);
-    });
+    deferredCalls_.push_back({h.func, 0, h.data, 0, h.gp, true, packet});       // (several in a row: each one's packet is there when its handler runs)
     return true;
 }
 
@@ -1690,8 +1724,7 @@ void IopKernel::rpcEndFromEe(const std::vector<uint32_t>& p) {
         t->second.waitId == static_cast<int>(cd))
         makeReady(t->second, 0);
     else if (call.endFunc) {
-        const EeCall c2 = call;
-        deferredCalls_.push_back([this, c2] { callInInterrupt(c2.endFunc, c2.endParam, 0, 0, c2.gp, nullptr); });
+        defer(call.endFunc, call.endParam, 0, 0, call.gp);
     }
 }
 

@@ -418,3 +418,24 @@ recordings, Crash and Colossus: 232 pictures, none different.
 
 Mods: `mods.cpp` applies xdelta (VCDIFF with lzma, djw or no second compression), PPF and IPS patches to a copy of
 the player's own disc, and runs .pnach codes at every vblank. Mods that come as whole discs need nothing.
+
+## Save states and the deadline hint (27 Dec)
+
+**Save states** (`savestate.cpp`, `snap.h`): every part of the machine lists what it keeps in `snapshot()`, one list for
+both directions. A state is taken between two frames, with the drawing threads and the GPU finished. Left out:
+whatever is worked out again (translated code, textures), notes for the log, settings, and the memory cards; a card
+that has changed since counts as newly put in. Calls under way between the EE and the IOP's modules were functions
+of the emulator and are plain data now, so that they can be kept; what still can't be (a module that is starting)
+passes within a few frames (`snapshotReady`). About 43 MB, 2-15 MB in the file (LZ4 blocks with a checksum each).
+Raise `kSnapshotVersion` when what is kept changes its meaning: older states are then refused with a reason.
+
+To check a change: `ps2run DISC --save-state FRAME:FILE`, `--load-state FILE`, `--reload-every N`. With
+`PS2_VU_THREAD=0` a game carried on in a new process has the same state, to the last byte, as one that was never
+interrupted (Tenkaichi 3 in its opening film, at the menus and in a fight; Crash; Colossus, but for the time of
+day). With the phone's threads and GPU, saved and loaded every 137 frames: 71 pictures, none different.
+
+**Deadline hint** (`FrameDeadline.mm`, off by default): in menus the phone's log showed 2.9 GHz and 2 W for work that
+took 0.1-0.6 W elsewhere: iOS sees a burst of work, not that there is time for it. A work interval tells it when each
+picture is due. Apple documents this for sound only, and only real-time threads may take part, so the four threads
+of the frame's main line become that while it is on. Not measured yet: the status line shows "deadline hint on, 4
+threads, N frames" and any error, next to the watts, the clock speed and the heat; compare the same scene both ways.

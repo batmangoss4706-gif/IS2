@@ -22,6 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// While the phone is hot, a game that draws 60 pictures a second only draws every other one: the
 /// graphics chip then does about half the work, and the game keeps its speed.
 @property (atomic) BOOL coolWhenHot;
+/// Tell iOS when each picture is due (see FrameDeadline.h): the chip may then run slower and cooler.
+@property (atomic) BOOL frameDeadline;
 /// EE block engine: game code decoded once per block (applied between frames).
 @property (atomic) BOOL eeBlocks;
 // The disc drive at the console's own speed (long loading times) instead of a quick one.
@@ -109,6 +111,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// The console's memories at this moment (some 40 MB), for a problem report (a running game pauses
 /// for a moment). nil if nothing was started. Not for sharing beyond that: it holds parts of the game.
 - (nullable NSData *)memoryImage;
+/// Save states: the whole console at this moment, written to a file, and back. Only while the game is halted
+/// (stop); start goes on. Both take some tenths of a second. Loading is for the same game, booted; if it goes
+/// wrong the game is as it was, or, should the damage be done already, `halted`.
+- (BOOL)saveStateToPath:(NSString *)path error:(NSError **)error;
+- (BOOL)loadStateFromPath:(NSString *)path error:(NSError **)error;
+/// Whether the console stopped for good (the program ended or did something that can't be run).
+@property (atomic, readonly) BOOL halted;
 - (void)start;
 - (void)stop;
 

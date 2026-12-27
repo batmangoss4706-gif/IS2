@@ -25,8 +25,11 @@ private:
     uint8_t motors_[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 };
 
+class Snap;
+
 class Sio2 {
 public:
+    void snapshot(Snap& s);
     void reset();
 
     // Buttons (1 = pressed) and sticks of the controller in a port; false: nothing plugged in.

@@ -18,8 +18,11 @@
 
 namespace ps2 {
 
+class Snap;
+
 class IPU {
 public:
+    void snapshot(Snap& s);
     IPU() { reset(); }
     void reset();
 

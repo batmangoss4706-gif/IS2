@@ -35,6 +35,11 @@ inline void promoteThread([[maybe_unused]] ThreadRole role = kHelperThread) {
 #endif
 }
 
+// Something the app wants done now and then on each thread of the frame's main line, by that thread itself
+// (joining the group that iOS is told the frame's deadline for). Called whenever the thread has work.
+inline std::atomic<void (*)()> threadTick{nullptr};
+inline void tickThread() { if (auto f = threadTick.load(std::memory_order_acquire)) f(); }
+
 class WorkPool {
 public:
     static WorkPool& get() {

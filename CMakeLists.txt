@@ -12,7 +12,7 @@ add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp 
     core/src/iop_libs.cpp
     core/src/spu2.cpp
     core/src/iop_libsd.cpp
-    core/src/memcard.cpp core/src/sio2.cpp)
+    core/src/memcard.cpp core/src/sio2.cpp core/src/savestate.cpp)
 target_include_directories(ps2core PUBLIC core/include)
 target_compile_options(ps2core PRIVATE -Wall -Wextra)
 # As in the app: no fused multiply-add, whose last digit differs from the PS2 maths done in steps.
@@ -47,3 +47,5 @@ add_executable(packed_unit tests/packed_unit.cpp)
 target_link_libraries(packed_unit ps2core)
 add_executable(mods_unit tests/mods_unit.cpp)
 target_link_libraries(mods_unit ps2core)
+add_executable(state_unit tests/state_unit.cpp)
+target_link_libraries(state_unit ps2core)

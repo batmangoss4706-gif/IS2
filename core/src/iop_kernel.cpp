@@ -240,7 +240,9 @@ void IopKernel::run(uint64_t cycles) {
             if (t.state == TS::Waiting && t.wait == Wait::Delay && cycles_ >= t.wakeAt) makeReady(t, 0);
         cdEvent();
         while (!deferredCalls_.empty() && !inInterrupt_ && intrEnabled_) {
-            auto f = deferredCalls_.front(); deferredCalls_.pop_front(); f();
+            const Deferred d = std::move(deferredCalls_.front()); deferredCalls_.pop_front();
+            for (size_t i = 0; i < d.packet.size() && i < 32; ++i) cpu.write32(cmdPacketBuf_ + static_cast<uint32_t>(i) * 4, d.packet[i]);
+            callInInterrupt(d.func, d.command ? cmdPacketBuf_ : d.a0, d.a1, d.a2, d.gp);
         }
         if (!inInterrupt_ && intrEnabled_ && (!alarms_.empty() || wantsVblank())) timedCalls();
         dispatchInterrupts();
@@ -284,7 +286,7 @@ void IopKernel::dispatchInterrupts() {
         if (it == handlers_.end() || !(irqEnabled_ & (1ull << irq)) || !it->second.func) continue;
         const Handler h = it->second;
         ++intrCalls_;
-        callInInterrupt(h.func, h.arg, 0, 0, h.gp, nullptr);
+        callInInterrupt(h.func, h.arg, 0, 0, h.gp);
         return;                                                 // one at a time
     }
 }
@@ -292,10 +294,10 @@ void IopKernel::dispatchInterrupts() {
 // Runs IOP code `func(a0, a1, a2)` as an interrupt handler on the interrupt stack;
 // the interrupted thread resumes when it returns.
 void IopKernel::callInInterrupt(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t gp,
-                                std::function<void(uint32_t)> after) {
+                                IntrAfter after) {
     intrStack_.push_back({cpu.save(), current_});
     inInterrupt_ = true;
-    intrAfter_ = std::move(after);
+    intrAfter_ = after;
     IopCpu::Context c{};
     c.gpr[4] = a0; c.gpr[5] = a1; c.gpr[6] = a2;
     c.gpr[28] = gp;
@@ -306,9 +308,9 @@ void IopKernel::callInInterrupt(uint32_t func, uint32_t a0, uint32_t a1, uint32_
     if (current_ < 0) current_ = -2;                            // running a handler while idle
 }
 
-void IopKernel::callOnThread(uint32_t func, const uint32_t (&args)[4], uint32_t gp, std::function<void(uint32_t)> after) {
+void IopKernel::callOnThread(uint32_t func, const uint32_t (&args)[4], uint32_t gp, After after, std::vector<uint32_t> note) {
     const IopCpu::Context back = cpu.save();
-    nested_[nestedKey()].push_back({back, std::move(after)});
+    nested_[nestedKey()].push_back({back, std::move(after), std::move(note)});
     IopCpu::Context c = back;
     for (int i = 0; i < 4; ++i) c.gpr[4 + i] = args[i];
     c.gpr[28] = gp;
@@ -324,15 +326,20 @@ void IopKernel::timerEvents() {
     for (HwTimer& t : timers_) {
         if (!t.used || !t.running || cycles_ < t.next || !t.handler) continue;
         if (inInterrupt_ || !intrEnabled_) return;
-        HwTimer* tp = &t;
-        const uint32_t period = std::max<uint32_t>(1, t.compare) * std::max<uint32_t>(1, t.prescale);
         ++timerFires_;
-        callInInterrupt(t.handler, t.arg, 0, 0, t.gp, [this, tp, period](uint32_t next) {
-            // The handler returns the next compare value; 0 stops the timer.
-            if (next) { tp->compare = next; tp->next = cycles_ + static_cast<uint64_t>(next) * std::max<uint32_t>(1, tp->prescale); }
-            else { tp->running = false; (void)period; }
-        });
+        callInInterrupt(t.handler, t.arg, 0, 0, t.gp, {IntrAfter::Timer, static_cast<uint32_t>(&t - timers_)});
         return;
+    }
+}
+
+// What a handler's result is for.
+void IopKernel::afterInterrupt(const IntrAfter& a, uint32_t result) {
+    if (a.kind == IntrAfter::Timer) {                           // the next compare value; 0 stops the timer
+        HwTimer& t = timers_[a.timer % 6];
+        if (result) { t.compare = result; t.next = cycles_ + static_cast<uint64_t>(result) * std::max<uint32_t>(1, t.prescale); }
+        else t.running = false;
+    } else if (a.kind == IntrAfter::AlarmAgain) {               // how long to wait until the next time, or 0
+        if (result) alarms_.push_back({a.func, a.arg, a.gp, cycles_ + std::max<uint32_t>(result, 100)});
     }
 }
 
@@ -713,9 +720,7 @@ bool IopKernel::syscall(uint32_t code) {
         cpu.restore(back.ctx);
         current_ = back.thread;
         if (current_ == -2) current_ = -1;
-        auto after = std::move(intrAfter_);
-        intrAfter_ = nullptr;
-        if (after) after(r);
+        afterInterrupt(std::exchange(intrAfter_, IntrAfter{}), r);
         if (current_ == -1) { needResched_ = true; cpu.stop(); }
         return true; }
     case kCallReturn: {

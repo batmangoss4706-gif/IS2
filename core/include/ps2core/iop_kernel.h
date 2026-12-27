@@ -26,8 +26,17 @@
 
 namespace ps2 {
 
+// What to do with the result of an interrupt handler on the IOP.
+struct IopIntrAfter { enum Kind : uint32_t { Nothing, Timer, AlarmAgain } kind = Nothing; uint32_t timer = 0, func = 0, arg = 0, gp = 0; };
+
+class Snap;
+
 class IopKernel {
 public:
+    // Save states. quiet: nothing is under way that only exists as code of the emulator (a module starting,
+    // say), which passes within a frame or two; a state can be made only then.
+    bool quiet() const;
+    void snapshot(Snap& s);
     explicit IopKernel(std::vector<uint8_t>& iopRam);
     void reset();
 
@@ -72,8 +81,13 @@ public:
     const Server* findServer(uint32_t sid) const;
     const Server* serverByAddr(uint32_t sd) const;
     // An RPC call from the EE. `reply(recvData)` runs when the server returns.
-    void rpcCall(uint32_t sid, uint32_t fn, const std::vector<uint8_t>& payload, uint32_t recvSize,
-                 std::function<void(const std::vector<uint8_t>&)> reply);
+    // `note` says what the reply does, for a save state made meanwhile: remakeReply (or, for the calls between
+    // modules, whose note starts with kLocalCall, the kernel itself) makes the function again from it.
+    using Reply = std::function<void(const std::vector<uint8_t>&)>;
+    static constexpr uint32_t kLocalCall = 1, kEeCall = 2;
+    void rpcCall(uint32_t sid, uint32_t fn, const std::vector<uint8_t>& payload, uint32_t recvSize, Reply reply,
+                 std::vector<uint32_t> note = {});
+    std::function<Reply(const std::vector<uint32_t>& note)> remakeReply;
     // A SIF command from the EE (custom ids); false if no handler is registered.
     bool commandFromEe(uint32_t cid, const std::vector<uint32_t>& packet);
     // RPC_END from the EE, finishing a bind or call that an IOP module made to an EE server.
@@ -129,6 +143,9 @@ private:
         uint64_t readySeq = 0;
         IopCpu::Context ctx{};
         std::string name;
+        template <class S> void fields(S& s) {
+            s.io(id, attr, option, entry, stack, stackSize, gp, prio, initPrio, state, suspended, wait, waitId, wakeups, intr, wakeAt, evBits, evMode, evResult, readySeq, ctx, name);
+        }
     };
     std::map<int, Thread> threads_;
     int current_ = -1;              // running thread, -1 = idle
@@ -144,12 +161,12 @@ private:
     void schedule();
     void startThread(Thread& t, uint32_t arg);
 
-    struct Sema { int count, max; uint32_t attr, option; std::deque<int> waiters; };
+    struct Sema { int count, max; uint32_t attr, option; std::deque<int> waiters; template <class S> void fields(S& s) { s.io(count, max, attr, option, waiters); } };
     std::map<int, Sema> semas_;
     static constexpr int kSio2Sema = -20;       // whose turn it is on the controller port
-    struct EventFlag { uint32_t bits, attr, option; std::deque<int> waiters; };
+    struct EventFlag { uint32_t bits, attr, option; std::deque<int> waiters; template <class S> void fields(S& s) { s.io(bits, attr, option, waiters); } };
     std::map<int, EventFlag> events_;
-    struct Mailbox { uint32_t attr, option; std::deque<uint32_t> messages; std::deque<int> waiters; };
+    struct Mailbox { uint32_t attr, option; std::deque<uint32_t> messages; std::deque<int> waiters; template <class S> void fields(S& s) { s.io(attr, option, messages, waiters); } };
     std::map<int, Mailbox> boxes_;
     // Memory pools: fixed-size blocks (thfpool), any size (thvpool), and heaps (heaplib).
     struct Pool {
@@ -160,6 +177,7 @@ private:
         std::deque<std::pair<int, uint32_t>> waiters;           // thread, bytes wanted
         uint32_t take(uint32_t bytes);
         uint32_t freeBytes() const;
+        template <class S> void fields(S& s) { s.io(attr, option, block, size, grows, areas, used, waiters); }
     };
     std::map<uint32_t, Pool> pools_;                            // by id, or by address for heaps
     bool giveBack(Pool& p, uint32_t addr);
@@ -198,11 +216,18 @@ private:
     bool inInterrupt_ = false;
     struct Interrupted { IopCpu::Context ctx; int thread; };
     std::vector<Interrupted> intrStack_;
-    std::deque<std::function<void()>> deferredCalls_;   // host work queued from IOP code
+    // Handlers to call in interrupt context as soon as that is possible, in order. (Plain data, as is what
+    // happens after a handler: save states have to keep both.)
+    struct Deferred { uint32_t func, a0, a1, a2, gp; bool command = false; std::vector<uint32_t> packet = {};   // command: a SIF packet, handed over in cmdPacketBuf_
+                      template <class S> void fields(S& s) { s.io(func, a0, a1, a2, gp, command, packet); } };
+    std::deque<Deferred> deferredCalls_;
+    void defer(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t gp) { deferredCalls_.push_back({func, a0, a1, a2, gp}); }
+    using IntrAfter = IopIntrAfter;
     void dispatchInterrupts();
     void callInInterrupt(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t gp,
-                         std::function<void(uint32_t ret)> after);
-    std::function<void(uint32_t)> intrAfter_;
+                         IntrAfter after = {});
+    IntrAfter intrAfter_;
+    void afterInterrupt(const IntrAfter& a, uint32_t result);
 
     // hardware timers (timrman)
     struct HwTimer { bool used, running; uint32_t source, prescale, compare, handler, arg, gp; uint64_t next; uint32_t unit; };
@@ -220,17 +245,18 @@ private:
     void timerEvents();
 
     // libraries
-    struct Library { std::string name; std::vector<uint32_t> funcs; bool host; };
+    struct Library { std::string name; std::vector<uint32_t> funcs; bool host; template <class S> void fields(S& s) { s.io(name, funcs, host); } };
     std::vector<Library> libs_;
     int hostLibIndex(const std::string& name) const;
     void linkImports(uint32_t textStart, uint32_t textSize, const std::string& module);
     void registerExports(uint32_t table);
 
     // modules
-    struct Module { int id; std::string name, internalName; uint32_t text, size, entry, gp, argBlock; uint32_t version = 0, textSize = 0, dataSize = 0, bssSize = 0, record = 0; };
+    struct Module { int id; std::string name, internalName; uint32_t text, size, entry, gp, argBlock; uint32_t version = 0, textSize = 0, dataSize = 0, bssSize = 0, record = 0;
+                    template <class S> void fields(S& s) { s.io(id, name, internalName, text, size, entry, gp, argBlock, version, textSize, dataSize, bssSize, record); } };
     std::vector<Module> modules_;
     int nextModuleId_ = 2, forcedModuleId_ = 0;
-    struct LoadedModule { std::string name; std::vector<uint8_t> image; };
+    struct LoadedModule { std::string name; std::vector<uint8_t> image; template <class S> void fields(S& s) { s.io(name, image); } };
     std::map<int, LoadedModule> loadedModules_;                 // LoadModule done, StartModule still to come
     bool moduleImage(const std::string& path, std::string& name, std::vector<uint8_t>& image);
     void startModuleFor(const std::string& name, const std::vector<uint8_t>& image, const std::string& args, uint32_t result);
@@ -239,12 +265,14 @@ private:
     // SIF
     std::vector<Server> servers_;
     struct RpcRequest { uint32_t sd, fn; std::vector<uint8_t> payload; uint32_t recvSize;
-                        std::function<void(const std::vector<uint8_t>&)> reply; };
+                        Reply reply; std::vector<uint32_t> note = {};
+                        template <class S> void fields(S& s) { s.io(sd, fn, payload, recvSize, note); } };
     std::map<uint32_t, std::deque<RpcRequest>> rpcQueues_;    // by queue address
     std::map<uint32_t, int> queueThread_;                      // queue -> serving thread
-    struct Serving { RpcRequest req; IopCpu::Context loop; };
+    struct Serving { RpcRequest req; IopCpu::Context loop; template <class S> void fields(S& s) { s.io(req, loop); } };
     std::map<int, Serving> serving_;                           // thread -> request in progress
     std::vector<uint32_t> loopQueues_;                         // served by sceSifRpcLoop; others fetch requests themselves
+    Reply localReply(const std::vector<uint32_t>& note);
     void serveRpc(uint32_t queue, Thread& t, const IopCpu::Context& loop, bool running);
     uint32_t cmdPacketBuf_ = 0;
     struct EeCall { int thread; bool bind; uint32_t endFunc, endParam, gp; };
@@ -263,15 +291,19 @@ private:
     std::map<int, File> files_;
     int freeFd() const { int fd = 2; while (files_.count(fd) || deviceFiles_.count(fd)) ++fd; return fd; }   // the lowest free one; 0 and 1 are the console's text
     // Device drivers that modules register (ioman AddDrv): their open/read/... are IOP code.
-    struct Device { std::string name; uint32_t addr, gp; };
+    struct Device { std::string name; uint32_t addr, gp; template <class S> void fields(S& s) { s.io(name, addr, gp); } };
     std::vector<Device> devices_;
-    struct DeviceFile { Device device; uint32_t file; };        // file: the driver's { mode, unit, device, private }
+    struct DeviceFile { Device device; uint32_t file; template <class S> void fields(S& s) { s.io(device, file); } };        // file: the driver's { mode, unit, device, private }
     std::map<int, DeviceFile> deviceFiles_;
     const Device* findDevice(const std::string& path, uint32_t& unit, uint32_t& rest) const;
-    bool callDevice(const Device& d, int op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, std::function<void(uint32_t)> after);
+    using After = std::function<void(uint32_t)>;
+    bool callDevice(const Device& d, int op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, After after, std::vector<uint32_t> note = {});
     // Runs IOP code on the calling thread; `after` gets its result and sets what the library call returns.
-    void callOnThread(uint32_t func, const uint32_t (&args)[4], uint32_t gp, std::function<void(uint32_t)> after);
-    struct NestedCall { IopCpu::Context back; std::function<void(uint32_t)> after; };
+    // note: what `after` does, in numbers, so that it can be made again from a save state (makeAfter).
+    enum : uint32_t { kAfterRequest = 1, kAfterPathCall = 2, kAfterFileCall = 3 };
+    void callOnThread(uint32_t func, const uint32_t (&args)[4], uint32_t gp, After after, std::vector<uint32_t> note = {});
+    After makeAfter(const std::vector<uint32_t>& note);
+    struct NestedCall { IopCpu::Context back; After after; std::vector<uint32_t> note = {}; template <class S> void fields(S& s) { s.io(back, note); } };
     std::map<int, std::vector<NestedCall>> nested_;             // by thread; -100: interrupt handlers
     int nestedKey() const { return inInterrupt_ ? -100 : current_; }
 
@@ -340,6 +372,7 @@ private:
         uint32_t blockIrqPending = 0;
     } sd_;
     void sdEvents();
+    void sdHooks();                             // connects them to the sound chip, once
     void sdCallTransHandler(int core);
     void sdSetReg(uint32_t off, uint16_t v) { spu.write16(off, v); }
     uint16_t sdReg(uint32_t off) { return spu.read16(off); }

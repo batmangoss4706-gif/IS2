@@ -10,8 +10,12 @@
 
 namespace ps2 {
 
+class Snap;
+
 class MemoryCards {
 public:
+    // The open files and folders. A card that has changed since (saves made after the state) counts as newly put in.
+    void snapshot(Snap& s);
     std::string root;                       // host folder holding the cards (empty: no cards)
     // Folder (under root) of the card in each slot; empty = slot is empty. Each card is a
     // folder, so several cards can be kept and swapped (like real cards).
@@ -38,7 +42,9 @@ public:
     bool call(uint32_t fn, const std::vector<uint8_t>& payload, std::vector<uint8_t>& reply);
 
 private:
-    struct Handle { int port; std::string path; uint32_t pos; bool write; };
+    struct Handle { int port = 0; std::string path; uint32_t pos = 0; bool write = false;
+                    template <class S> void fields(S& s) { s.io(port, path, pos, write); } };
+    uint64_t fingerprint(int slot) const;   // of what is on the card
     std::map<int, Handle> handles_;
     int nextFd_ = 1;
     size_t dirAt_ = 0;                      // how much of a folder's list has been given (getdir, mode 1)

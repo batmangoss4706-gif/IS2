@@ -31,6 +31,7 @@ final class EmulatorModel: ObservableObject {
     func setOwnPadDriver(_ on: Bool) { emulator.ownPadDriver = on }
     func setOriginalDiscSpeed(_ on: Bool) { emulator.originalDiscSpeed = on }
     func setVuLag(_ on: Bool) { emulator.vuLag = on }
+    func setFrameDeadline(_ on: Bool) { emulator.frameDeadline = on }
     func setSmoothPicture(_ on: Bool) { emulator.display.smooth = on }
     func setRetroFilter(_ look: Int, amount: Double) { emulator.display.filterAmount = Float(amount); emulator.display.filter = Int32(look) }
     func setGpuRenderer(_ on: Bool) { emulator.gpuRenderer = on }
@@ -455,6 +456,119 @@ final class EmulatorModel: ObservableObject {
         }
     }
 
+    // MARK: Save states
+
+    /// The whole console at one moment, kept in a file with a picture of it.
+    struct SavedState: Identifiable, Equatable {
+        let file: URL
+        let date: Date
+        let size: Int64
+        var id: String { file.lastPathComponent }
+        var picture: URL { file.deletingPathExtension().appendingPathExtension("jpg") }
+    }
+
+    /// The game whose save states are being looked at.
+    @Published var showingStates: Game?
+    @Published private(set) var states: [SavedState] = []
+    /// One is being written or read.
+    @Published private(set) var stateBusy = false
+    @Published var stateNote: String?
+    private var haltedForStates = false
+
+    /// In the Files app under On My iPhone › IS2 › States, a folder for each game. (A mod often has the number
+    /// of the game it was made from, so the file's name is part of it.)
+    private func statesFolder(_ game: Game) -> URL {
+        let stem = game.title.replacingOccurrences(of: "[/:]", with: "-", options: .regularExpression)
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("States").appendingPathComponent(game.gameID.isEmpty ? stem : "\(game.gameID) \(stem)")
+    }
+
+    func refreshStates(_ game: Game) {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: statesFolder(game), includingPropertiesForKeys: keys)) ?? []
+        states = files.filter { $0.pathExtension == "is2state" }.map { file in
+            let values = try? file.resourceValues(forKeys: Set(keys))
+            return SavedState(file: file, date: values?.contentModificationDate ?? .distantPast, size: Int64(values?.fileSize ?? 0))
+        }.sorted { $0.date > $1.date }
+    }
+
+    /// Is this the game in the console now, on screen or paused?
+    func isCurrent(_ game: Game) -> Bool { playing == game.id && (inGame || paused == game.id) }
+    var canSaveStates: Bool { inGame && playing != nil }
+
+    /// From the game: it waits while the list is open.
+    func openStates() {
+        guard inGame, let game = library.first(where: { $0.id == playing }) else { return }
+        guard emulator.isRunning else { showingStates = game; return }
+        emulator.stop()
+        haltedForStates = true
+        showingStates = game
+    }
+
+    /// The list was closed.
+    func closeStates() {
+        states = []
+        guard haltedForStates else { return }
+        haltedForStates = false
+        guard inGame, !emulator.halted else { return }
+        emulator.start()
+        marksRunning(true)
+    }
+
+    /// Saves the game as it is now, as a new state or in place of an old one.
+    func saveState(_ game: Game, over old: SavedState? = nil) {
+        guard !stateBusy, isCurrent(game), !emulator.isRunning else { return }
+        let folder = statesFolder(game)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let file = old?.file ?? folder.appendingPathComponent(stamp.string(from: Date())).appendingPathExtension("is2state")
+        let picture = emulator.snapshotJPEG()
+        stateBusy = true
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            var trouble: String?
+            do { try emulator.saveState(toPath: file.path(percentEncoded: false)) } catch { trouble = error.localizedDescription }
+            if trouble == nil {
+                let shot = file.deletingPathExtension().appendingPathExtension("jpg")
+                if let picture { try? picture.write(to: shot, options: .atomic) } else { try? FileManager.default.removeItem(at: shot) }
+            }
+            DispatchQueue.main.async { [self] in
+                stateBusy = false
+                refreshStates(game)
+                if let trouble { stateNote = "Couldn't save: \(trouble)." }
+            }
+        }
+    }
+
+    /// Goes back to a state; the game is started first if it isn't the one in the console.
+    func loadState(_ state: SavedState, of game: Game) {
+        guard !stateBusy else { return }
+        guard isCurrent(game), !emulator.halted else {
+            showingStates = nil
+            play(game, from: state)
+            return
+        }
+        guard !emulator.isRunning else { return }
+        stateBusy = true
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            var trouble: String?
+            do { try emulator.loadState(fromPath: state.file.path(percentEncoded: false)) } catch { trouble = error.localizedDescription }
+            DispatchQueue.main.async { [self] in
+                stateBusy = false
+                if let trouble { stateNote = "Couldn't load it: \(trouble)."; return }
+                showingStates = nil                             // closeStates() lets the game go on
+                if paused == game.id { continuePaused() }
+            }
+        }
+    }
+
+    func deleteState(_ state: SavedState, of game: Game) {
+        try? FileManager.default.removeItem(at: state.file)
+        try? FileManager.default.removeItem(at: state.picture)
+        refreshStates(game)
+    }
+
     // MARK: Mods
 
     /// The game whose mods are being looked at.
@@ -653,7 +767,7 @@ final class EmulatorModel: ObservableObject {
         saveLibrary()
     }
 
-    func play(_ game: Game) {
+    func play(_ game: Game, from state: SavedState? = nil) {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: game.bookmark, bookmarkDataIsStale: &stale) else {
             alertMessage = "Couldn't find \(game.fileName). It may have been moved or deleted; import it again."
@@ -673,7 +787,7 @@ final class EmulatorModel: ObservableObject {
         let folder = modsFolder(game)
         let codes = library.first { $0.id == game.id }?.codes ?? [:]
         emulator.codes = Dictionary(uniqueKeysWithValues: codes.map { (folder.appendingPathComponent($0.key).path(percentEncoded: false), $0.value) })
-        bootDisc(url: url)
+        bootDisc(url: url, state: state)
         if inGame { playing = game.id; playingSince = Date(); marksRunning(true) }
     }
 
@@ -746,14 +860,21 @@ final class EmulatorModel: ObservableObject {
         }
     }
 
-    func bootDisc(url: URL) {
+    func bootDisc(url: URL, state: SavedState? = nil) {
         releaseDisc()
         emulator.recordPath = newRecording(for: url)
         let scoped = url.startAccessingSecurityScopedResource()
         do {
             logLines.removeAll()
             hasPicture = false
-            try emulator.bootDisc(atPath: url.path(percentEncoded: false))
+            let path = url.path(percentEncoded: false)
+            try emulator.bootDisc(atPath: path)
+            if let state {
+                do { try emulator.loadState(fromPath: state.file.path(percentEncoded: false)) } catch {
+                    alertMessage = "Couldn't load the save state: \(error.localizedDescription). The game starts from the beginning."
+                    if emulator.halted { try emulator.bootDisc(atPath: path) }
+                }
+            }
             if scoped { discURL = url }
             emulator.start()
             inGame = true

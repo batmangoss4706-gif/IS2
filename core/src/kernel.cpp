@@ -524,6 +524,26 @@ std::string System::stuckReport(uint64_t pictures, bool leaving) {
     return b + threadReport();
 }
 
+// What happens when a module has answered a call from the EE: the answer goes into its memory, and the packet
+// that says so to its command handler. (From plain numbers, so that a save state can keep a call under way.)
+IopKernel::Reply System::rpcReply(const std::vector<uint32_t>& w) {
+    return [this, w](const std::vector<uint8_t>& r) {
+        const uint32_t recv = w[5], recvSize = w[6], server = w[7], sid = w[8], fn = w[9];
+        if (recv && recvSize)
+            for (uint32_t i = 0; i < recvSize && i < r.size(); ++i) bus_.write8(recv + i, r[i]);
+        noteRpcDone(w[10], recv, recvSize);
+        if (rpcTracing() && recvSize && recvSize <= 64) {
+            std::string l = "[rpc f" + std::to_string(vblanks_) + "]   reply " + std::to_string(sid & 0xFFFF) + "/" + std::to_string(fn) + ":";
+            char b[16];
+            for (size_t i = 0; i + 4 <= r.size() && i < recvSize; i += 4) {
+                uint32_t v; std::memcpy(&v, &r[i], 4); std::snprintf(b, sizeof b, " %08X", v); l += b;
+            }
+            emit(l + "\n");
+        }
+        queueIopReply(0x80000008, {w[1], w[2], w[3], w[4], 0x8000000Au, server, 0, 0});
+    };
+}
+
 size_t System::noteRpc(uint32_t sid, uint32_t fn, uint32_t sent, uint32_t wants) {
     RpcNote n{vblanks_, sid, fn, sent, wants, {}, {}, false};
     if (!lastRpcPayload_.empty()) std::memcpy(n.in, lastRpcPayload_.data(), std::min(lastRpcPayload_.size(), sizeof n.in));
@@ -848,20 +868,8 @@ void System::sifDmaToIop(uint32_t src, uint32_t dest, uint32_t size, uint32_t at
                 }
                 emit(line + "\n");
             }
-            iopk_->rpcCall(sid, fn, payload, recvSize, [this, head, recv, recvSize, server, sid, fn, note](const std::vector<uint8_t>& r) {
-                if (recv && recvSize)
-                    for (uint32_t i = 0; i < recvSize && i < r.size(); ++i) bus_.write8(recv + i, r[i]);
-                noteRpcDone(note, recv, recvSize);
-                if (rpcTracing() && recvSize && recvSize <= 64) {
-                    std::string l = "[rpc f" + std::to_string(vblanks_) + "]   reply " + std::to_string(sid & 0xFFFF) + "/" + std::to_string(fn) + ":";
-                    char b[16];
-                    for (size_t i = 0; i + 4 <= r.size() && i < recvSize; i += 4) {
-                        uint32_t w; std::memcpy(&w, &r[i], 4); std::snprintf(b, sizeof b, " %08X", w); l += b;
-                    }
-                    emit(l + "\n");
-                }
-                queueIopReply(0x80000008, {head[0], head[1], head[2], head[3], 0x8000000Au, server, 0, 0});
-            });
+            const std::vector<uint32_t> what = {IopKernel::kEeCall, head[0], head[1], head[2], head[3], recv, recvSize, server, sid, fn, static_cast<uint32_t>(note)};
+            iopk_->rpcCall(sid, fn, payload, recvSize, rpcReply(what), what);
             return;
         }
         const uint64_t key = (static_cast<uint64_t>(sid) << 32) | fn;
@@ -1054,6 +1062,7 @@ void System::setupIopKernel() {
     memcards.eeMemory = [this](uint32_t addr, uint32_t n) { return bus_.hostPointer(addr, n); };
     memcards.log = [this](const std::string& s) { emit(s); };
     iopk_ = std::make_unique<IopKernel>(bus_.iopRam);
+    iopk_->remakeReply = [this](const std::vector<uint32_t>& note) { return rpcReply(note); };
     iopk_->dmaLogLimit = spuDmaLogLimit;
     iopk_->trace = [this](const std::string& m) { if (rpcTracing()) emit("[rpc f" + std::to_string(vblanks_) + "] " + m + "\n"); };
     iopk_->log = [this](const std::string& s) { emit(s); };

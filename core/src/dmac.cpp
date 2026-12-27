@@ -994,11 +994,15 @@ void System::vu0Registers(bool toMicro) {
     r.tpc = m.pc() / 8;
 }
 
+void System::setupVu0() {
+    vu0Micro_ = std::make_unique<VU>(bus_.vu0Code.data(), 4096, bus_.vu0Data.data(), 4096);
+    vu0Micro_->readItop = [this]() { return vif_[0].itop; };
+}
+
 void System::runVu0Micro(uint32_t pc) {
     constexpr uint64_t kAtOnce = 200000, kBeforeWaiting = 4096;
     if (!vu0Micro_) {
-        vu0Micro_ = std::make_unique<VU>(bus_.vu0Code.data(), 4096, bus_.vu0Data.data(), 4096);
-        vu0Micro_->readItop = [this]() { return vif_[0].itop; };
+        setupVu0();
         emit("[vu0] first VU0 microprogram run\n");
     }
     if (cpu_.vu0Live) vu0Sync(EE::UntilEnd);

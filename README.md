@@ -18,6 +18,8 @@ so it needs no StikDebug, no debugger tricks, and works on iOS 26.
   game's main program from the disc. The image is read on demand, never loaded whole.
 - **Mods:** patches (`.xdelta`, `.ppf`, `.ips`) make a new disc from your own copy of a game, and codes in
   `.pnach` files change a game while it runs: hold a game on the shelf and choose Mods.
+- **Save states:** the clock button in the bar at the top keeps a game exactly as it is at that moment, as often
+  as wanted; from there, or by holding the game on the shelf, it goes back to any of them.
 - **The full set of R5900 128-bit multimedia (MMI) instructions.**
 - **Kernel calls done in C++** for program start-up (SetupThread, SetupHeap, FlushCache, Exit).
 - **iPhone app:** picture display, on-screen D-pad/buttons, Bluetooth controllers

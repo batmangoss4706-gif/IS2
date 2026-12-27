@@ -86,6 +86,7 @@ void System::gsThreadLoop() {
         gq_.pop_front();
         gqBusy_ = true;
         lk.unlock();
+        tickThread();
         size_t p = 0;
         while (p + 5 <= chunk.size()) {
             const int path = chunk[p];
@@ -231,6 +232,7 @@ void System::vuThreadLoop() {
         vq_.pop_front();
         vqBusy_ = true;
         lk.unlock();
+        tickThread();
         size_t p = 0;
         while (p + 5 <= chunk.size()) {
             const uint8_t kind = chunk[p];

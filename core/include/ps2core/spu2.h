@@ -9,8 +9,11 @@
 
 namespace ps2 {
 
+class Snap;
+
 class Spu2 {
 public:
+    void snapshot(Snap& s);
     Spu2();
     void reset();
 

@@ -14,6 +14,7 @@
 
 namespace ps2 {
 
+class Snap;
 struct EeFast;                                         // translated code (ee_fast.cpp)
 struct u128 { uint64_t lo = 0, hi = 0; };
 
@@ -139,6 +140,7 @@ public:
     // start) and returns how many instructions it executed.
     uint32_t runOneBlock();
     ~EE();
+    void snapshot(Snap& s);                      // save states (savestate.cpp); between two runs only
 
 private:
     void execOp(uint32_t op);

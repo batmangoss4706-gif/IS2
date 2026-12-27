@@ -24,6 +24,7 @@
 #include "ps2core/disc.h"
 #include "ps2core/ee.h"
 #include "ps2core/iop_kernel.h"
+#include "ps2core/snap.h"
 #include "ps2core/memcard.h"
 
 namespace ps2 {
@@ -118,6 +119,18 @@ public:
     // The console's memories as they are now (only while nothing runs), to look into away from the phone why a
     // game stopped: "IS2MEM1", then for each its name (8 bytes), size (32-bit) and contents.
     std::vector<uint8_t> memoryImage();
+    // Save states (savestate.cpp): the whole machine between two frames, as bytes. The memory cards and the
+    // player's settings aren't part of it. saveSnapshot is false while something is under way that can't be kept
+    // (snapshotReady; it passes within a few frames). loadSnapshot goes into a running game of the same disc; if
+    // it fails after it has begun, the machine is halted.
+    // Raise kSnapshotVersion whenever what is kept changes its meaning.
+    static constexpr uint32_t kSnapshotVersion = 1;
+    bool snapshotReady() const { return loaded_ && !halted_ && iopk_->quiet() && gfxRecPath_.empty(); }
+    bool saveSnapshot(std::vector<uint8_t>& out);
+    bool loadSnapshot(const std::vector<uint8_t>& in, std::string* error);
+    // Is there a state in this file that belongs to the game running? If not, why.
+    bool fitsGame(const StateInfo& info, std::string* why) const;
+    StateInfo stateInfo() const;
     std::string backlog() const;                   // how much work and memory is queued, for the log when memory runs short
     int stuckSeconds() const { return stuckFor_; }
     std::string stuckReport(uint64_t pictures, bool leaving = false);   // leaving: the player closes the game now
@@ -180,7 +193,8 @@ private:
     void requestLoadExec(uint32_t path, uint32_t argc, uint32_t argv);
     void requestExec(uint32_t entry, uint32_t gp, uint32_t argc, uint32_t argv);
     bool applyExec();
-    struct ExecRequest { bool pending = false, load = false; std::vector<uint8_t> elf; std::vector<std::string> args; uint32_t entry = 0, gp = 0; };
+    struct ExecRequest { bool pending = false, load = false; std::vector<uint8_t> elf; std::vector<std::string> args; uint32_t entry = 0, gp = 0;
+                         template <class S> void fields(S& s) { s.io(pending, load, elf, args, entry, gp); } };
     ExecRequest exec_;
     uint32_t execLow_ = 0xFFFFFFFFu, execHigh_ = 0;   // RAM filled by programs the game loaded itself
     struct Alarm { uint32_t id, lines, callback, arg, gp; uint64_t due; };
@@ -209,6 +223,7 @@ private:
         std::vector<Next> pending;                    // further handlers to run
         uint32_t cause = 0;
         bool isInterrupt = false;                     // restore Status/EPC on return, like ERET
+        template <class S> void fields(S& s) { s.io(saved, keepV0, pending, cause, isInterrupt); }
     };
     CpuState saveState() const;
     void restoreState(const CpuState& s, bool keepV0);
@@ -329,6 +344,7 @@ private:
         uint32_t cycle = 0x0404, mode = 0, mask = 0, row[4] = {}, col[4] = {};
         uint32_t base = 0, offset = 0, tops = 0, top = 0, itops = 0, itop = 0, mark = 0;
         bool dbf = false;
+        template <class S> void fields(S& s) { s.io(code, need, buf, cycle, mode, mask, row, col, base, offset, tops, top, itops, itop, mark, dbf); }
     };
     Vif vif_[2];
     // What the EE sees of the VIFs, kept in step with the program (vifFeed): MARK, the MARK and interrupt
@@ -339,6 +355,7 @@ private:
         bool interrupt = false, stopped = false;       // stopped: after an interrupt, until FBRST.STC
         int paused = 0;                                // the DMA channel waits with it: 1 = more to come, 2 = all sent
         std::vector<uint32_t> held;                    // what came after the stop
+        template <class S> void fields(S& s) { s.io(code, need, cycle, interrupt, stopped, paused, held); }
     };
     VifFront vifFront_[2];
     void vifFeed(int n, const uint32_t* w, size_t count);
@@ -469,7 +486,7 @@ private:
     std::vector<uint8_t> lastRpcPayload_;
     uint64_t rpcTraceFrom_ = ~0ull, rpcTraceTo_ = 0;
     int mcLogged_ = 0;
-    struct EeFile { uint32_t lba, size, pos; std::string data; };   // data: a file that isn't on the disc
+    struct EeFile { uint32_t lba, size, pos; std::string data; template <class S> void fields(S& s) { s.io(lba, size, pos, data); } };   // data: a file that isn't on the disc
     std::map<int, EeFile> eeFiles_;                  // FILEIO handles (disc files opened by the EE)
     // The last calls to IOP services, for the report when a game stops.
     struct RpcNote { uint64_t frame; uint32_t sid, fn, sent, wants, in[4], out[2]; bool answered; };
@@ -477,7 +494,8 @@ private:
     size_t rpcNotesDropped_ = 0;
     size_t noteRpc(uint32_t sid, uint32_t fn, uint32_t sent, uint32_t wants);
     void noteRpcDone(size_t note, uint32_t recv, uint32_t size);
-    struct EeDir { std::vector<DiscFile> files; size_t next; };
+    IopKernel::Reply rpcReply(const std::vector<uint32_t>& what);
+    struct EeDir { std::vector<DiscFile> files; size_t next; template <class S> void fields(S& s) { s.io(files, next); } };
     std::map<int, EeDir> eeDirs_;                    // folders being read
     std::vector<uint32_t> fileCallsLogged_;
     int fileLogged_ = 0;
@@ -538,6 +556,8 @@ private:
     std::atomic<uint64_t> dispDone_{0};
     std::mutex dispMutex_;
     std::condition_variable dispCv_;
+    void snapshotFields(Snap& s);
+    void setupVu0();
     void gsDisplayMarker(const uint64_t* priv);
     std::thread vuThread_;
     std::mutex vqMutex_;
@@ -580,7 +600,8 @@ private:
     uint32_t nextModuleId_ = 0;
     uint32_t cdLastError_ = 0;
     // Drive commands from the EE that take time: done, and answered, when they are due, in order.
-    struct CdJob { uint64_t due; uint32_t sid, fn, recv, recvSize, server; std::vector<uint32_t> head; std::vector<uint8_t> payload; size_t note; bool aborted; };
+    struct CdJob { uint64_t due; uint32_t sid, fn, recv, recvSize, server; std::vector<uint32_t> head; std::vector<uint8_t> payload; size_t note; bool aborted;
+                   template <class S> void fields(S& s) { s.io(due, sid, fn, recv, recvSize, server, head, payload, note, aborted); } };
     std::deque<CdJob> cdJobs_;
     DriveTiming drive_;
     double cdCommandSeconds(uint32_t sid, uint32_t fn);      // of the call in lastRpcPayload_; below 0: answered at once

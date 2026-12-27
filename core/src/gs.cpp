@@ -1734,6 +1734,7 @@ void GS::renderLoop() {
         if (quit_) return;
         if (sent < submitted_) {
             lk.unlock();
+            tickThread();
             const int slot = static_cast<int>(sent % kFly);
             flyPixelsSlot_[slot] = renderBatch(fly_[slot]);
             seqs[slot] = gpuQueued_ ? gpu_->lastSeq() : 0;

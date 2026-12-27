@@ -13,8 +13,11 @@
 
 namespace ps2 {
 
+class Snap;
+
 class IopCpu {
 public:
+    void snapshot(Snap& s);
     explicit IopCpu(std::vector<uint8_t>& ram) : ram_(ram) { reset(); }
     void reset();
 

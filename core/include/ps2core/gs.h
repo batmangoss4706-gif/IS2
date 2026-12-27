@@ -25,6 +25,8 @@
 
 namespace ps2 {
 
+class Snap;
+
 // VRAM is page aligned so a GPU can use the same memory (Metal shared buffers).
 template <typename T> struct PageAligned {
     using value_type = T;
@@ -140,6 +142,7 @@ public:
     // Complete drawing state, for graphics recordings (ps2run --record-gfx / --replay).
     void saveState(std::string& out) const;
     bool loadState(const char*& p, const char* end);
+    void snapshot(Snap& s);                       // the same for save states; only while nothing feeds the GS
 
 private:
     struct Vertex {

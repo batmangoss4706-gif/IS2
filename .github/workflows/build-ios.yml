@@ -30,6 +30,7 @@ jobs:
           zip -q packed.zip plain.iso && zip -q -0 stored.zip plain.iso && gzip -k plain.iso
           ./build/packed_unit plain.iso packed.zip stored.zip plain.iso.gz
           ./build/mods_unit
+          ./build/state_unit tests/bin/hwtest.elf tests/bin/threadtest.elf tests/bin/kerneltest.elf tests/bin/gstest.elf tests/bin/fliptest.elf
           ./build/ipu_unit tests/data/ipu_a.m2v tests/data/ipu_a.rgb 96 64
           ./build/ipu_unit tests/data/ipu_b.m2v tests/data/ipu_b.rgb 96 64
           ./build/ps2run tests/bin/cputest.elf | grep -v '^Loaded\|^Program\|^instructions' > got.txt
@@ -55,6 +56,9 @@ jobs:
           PS2_EE_BLOCKS=0 ./build/ps2run tests/bin/hwtest.elf --frames 60 | grep -v '^Loaded\|^Program\|^instructions\|^\[' > got_hw.txt
           diff got_hw.txt tests/bin/hwtest_expected.txt
           ./build/ps2run tests/bin/threadtest.elf --frames 50 | grep -v '^Loaded\|^Program\|^instructions\|^\[' > got_threads.txt
+          diff got_threads.txt tests/bin/threadtest_expected.txt
+          # the same with a save state made and loaded after every frame
+          ./build/ps2run tests/bin/threadtest.elf --frames 50 --reload-every 1 | grep -v '^Loaded\|^Program\|^instructions\|^\[' > got_threads.txt
           diff got_threads.txt tests/bin/threadtest_expected.txt
           ./build/ps2run tests/bin/gstest.elf --frames 5 --ppm gs.ppm
           python3 tests/check_gs.py gs.ppm

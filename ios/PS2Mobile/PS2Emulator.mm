@@ -1,5 +1,6 @@
 #import "PS2Emulator.h"
 #import "CrashLog.h"
+#import "FrameDeadline.h"
 #include "ps2core/disc.h"
 #include "ps2core/packed.h"
 #include "ps2core/mods.h"
@@ -377,6 +378,64 @@ static std::string TextOfFile(NSString *path) {
     }});
 }
 
+- (BOOL)halted { return !_sys || _sys->halted(); }
+
+// The emulator needs more stack than most threads have.
+static void OnBigStack(NS_NOESCAPE void (^work)(void)) {
+    void (^kept)(void) = [work copy];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    NSThread *thread = [[NSThread alloc] initWithBlock:^{
+        @autoreleasepool { kept(); }
+        dispatch_semaphore_signal(done);
+    }];
+    thread.stackSize = 8 << 20;
+    thread.qualityOfService = NSQualityOfServiceUserInteractive;
+    [thread start];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+}
+
+static BOOL StateError(NSError **error, const std::string &why) {
+    CrashLogAppend(("[state] " + why + "\n").c_str());
+    if (error) *error = [NSError errorWithDomain:@"PS2Mobile" code:5 userInfo:@{NSLocalizedDescriptionKey: ToNSString(why)}];
+    return NO;
+}
+
+- (BOOL)saveStateToPath:(NSString *)path error:(NSError **)error {
+    if (self.running || !_sys || !_booted) return StateError(error, "no game to save");
+    ps2::System *sys = _sys.get();
+    std::string trouble;
+    std::string *why = &trouble;                 // (blocks copy what they use; this thread waits meanwhile)
+    const std::string file = path.fileSystemRepresentation;
+    OnBigStack(^{
+        // Something may be under way that can't be written down: that passes within a few frames.
+        int frames = 0;
+        for (; !sys->snapshotReady() && !sys->halted() && frames < 300; ++frames) { sys->runFrame(); sys->takeAudio(); }
+        std::vector<uint8_t> state;
+        if (sys->halted()) *why = "the game has stopped, so there is nothing to save";
+        else if (!sys->saveSnapshot(state)) *why = "the game is busy loading. Try again in a moment";
+        else if (ps2::writeStateFile(file, sys->stateInfo(), state, why))
+            CrashLogAppend(("[state] saved at vblank " + std::to_string(sys->vblankCount()) + ", " + std::to_string(frames) + " frames later\n").c_str());
+    });
+    return trouble.empty() ? YES : StateError(error, trouble);
+}
+
+- (BOOL)loadStateFromPath:(NSString *)path error:(NSError **)error {
+    if (self.running || !_sys || !_booted) return StateError(error, "start the game first");
+    ps2::System *sys = _sys.get();
+    std::string trouble;
+    std::string *why = &trouble;
+    const std::string file = path.fileSystemRepresentation;
+    OnBigStack(^{
+        ps2::StateInfo info;
+        std::vector<uint8_t> state;
+        if (ps2::readStateFile(file, &info, &state, why) && sys->fitsGame(info, why)) sys->loadSnapshot(state, why);
+    });
+    if (!trouble.empty()) return StateError(error, trouble);
+    _pictureVblank = sys->vblankCount();
+    [self deliverFrame];
+    return YES;
+}
+
 - (NSString *)gameID {
     const std::string &gid = _sys->bootInfo().gameId;
     return gid.empty() ? nil : ToNSString(gid);
@@ -495,12 +554,12 @@ static std::string TextOfFile(NSString *path) {
             }
             {
                 // Record each settings change in the session log.
-                char cfg[300];
-                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | pad driver %s | picture %s%s | filter %d\n",
+                char cfg[400];
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | pad driver %s | picture %s%s | filter %d | deadline hint %s\n",
                          self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.autoSkip ? "auto" : "off",
                          self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.gpuRaster ? " (3D hardware)" : "", self.vuLag ? "on" : "off",
                          self.originalDiscSpeed ? "as on the console" : "quick", self.ownPadDriver ? "from the disc" : "built in",
-                         _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "", _display.filter);
+                         _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "", _display.filter, self.frameDeadline ? "on" : "off");
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
@@ -529,6 +588,8 @@ static std::string TextOfFile(NSString *path) {
             _sys->padState = _held.load() | tapBits;
             if (tapLeft > 0 && --tapLeft == 0) tapBits = 0;
             _sys->padAnalog = self.analog;
+            FrameDeadlineSet(self.frameDeadline);
+            FrameDeadlineStart(std::chrono::duration<double>(nextFrame + frameTime - Clock::now()).count());      // (nextFrame: the end of the last one)
             _shownVblank.store(_sys->vblankCount(), std::memory_order_relaxed);
             const auto runStart = Clock::now();
             ps2::StopReason r = _sys->runFrame();
@@ -546,6 +607,7 @@ static std::string TextOfFile(NSString *path) {
             }
 
             if (_sys->halted()) {
+                FrameDeadlineFinish();
                 [self keepMemory];
                 NSString *reason = r == ps2::StopReason::Exit ? @"Program exited."
                                                               : ToNSString(_sys->lastError());
@@ -640,7 +702,7 @@ static std::string TextOfFile(NSString *path) {
                                                even, total, longest, _display.frameTime * 1000, CurrentPriority());
                 filterStat = filter; mhzLow = mhzHigh = 0;
                 std::string full = std::string(status) + "\nstate: " + dbg + mem;
-                full += " | threads" + ThreadLoads(secs);
+                full += " | threads" + ThreadLoads(secs) + " | deadline hint " + FrameDeadlineState();
                 CrashLogSetStatus(full.c_str());
                 std::string line = "[status] " + std::string(status) + "\n[status] state: " + full.substr(full.find("\nstate: ") + 8) + "\n";
                 CrashLogAppend(line.c_str());
@@ -679,11 +741,13 @@ static std::string TextOfFile(NSString *path) {
                 if (!behind) behind = self.autoSkip && late > 0.012 && drawWait > 0.001 && (gpuShare > 0.92 || gsShare > 0.88);
                 else if ((gpuShare < 0.55 && gsShare < 0.45) || !self.autoSkip) behind = false;
                 _sys->setBehind(behind || cool);
+                FrameDeadlineFinish();
                 if (late < 0) std::this_thread::sleep_until(nextFrame);
                 else if (late > 0.066) nextFrame = now - std::chrono::milliseconds(66);
             }
         }
     }
+    FrameDeadlineFinish();
     // Given up on a game that had stopped: the log gets to see where.
     if (const std::string stuck = _sys->stuckReport(_newPictures, true); !stuck.empty()) CrashLogAppend(stuck.c_str());
     CrashLogWriteSession();

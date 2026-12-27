@@ -410,6 +410,19 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--movie-log") movieLog = std::strtoull(argv[i + 1], nullptr, 10);
     uint64_t hostLog = 0;
     for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--host-log") hostLog = std::strtoull(argv[i + 1], nullptr, 10);
+    // --save-state FRAME:FILE (as often as wanted): a save state at that frame, or as soon after as one can be made.
+    // --load-state FILE: carry on from one instead of from the start. --reload-every N: save and load again every N frames.
+    std::vector<std::pair<uint64_t, std::string>> saveStates;
+    uint64_t reloadEvery = 0;
+    for (int i = 1; i + 1 < argc; ++i) {
+        const std::string a = argv[i], b = argv[i + 1];
+        if (a == "--save-state") saveStates.push_back({std::strtoull(b.c_str(), nullptr, 10), b.substr(b.find(':') + 1)});
+        if (a == "--reload-every") reloadEvery = std::strtoull(b.c_str(), nullptr, 10);
+        if (a != "--load-state") continue;
+        ps2::StateInfo info; std::vector<uint8_t> state; std::string why;
+        if (!ps2::readStateFile(b, &info, &state, &why) || !sys.fitsGame(info, &why) || !sys.loadSnapshot(state, &why)) { std::printf("%s: %s\n", b.c_str(), why.c_str()); return 1; }
+        nextShot = (sys.vblankCount() / std::max<uint64_t>(1, shotEvery) + 1) * shotEvery;
+    }
     while (sys.vblankCount() < frames && !sys.halted() && !(sys.gfxRecordingDone() && !recordSprites.empty())) {
         if (!presses.empty() || !holds.empty()) {
             uint32_t held = pad;
@@ -438,6 +451,27 @@ int main(int argc, char** argv) {
                 std::printf("[host] frame %llu: EE %.2f IOP %.2f VU1 %.2f GS %.2f ms/vblank, slowest EE+IOP %.1f\n", (unsigned long long)sys.vblankCount(),
                             (h.ee - last.ee) * k, (h.iop - last.iop) * k, (h.vu1 - last.vu1) * k, (h.gs - last.gs) * k, worst * 1000);
                 last = h; worst = 0;
+            }
+        }
+        for (auto& w : saveStates) {
+            if (w.second.empty() || sys.vblankCount() < w.first) continue;
+            std::vector<uint8_t> state; std::string why;
+            using Clock = std::chrono::steady_clock;
+            const auto a = Clock::now();
+            if (!sys.saveSnapshot(state)) { std::printf("[state] not at frame %llu\n", (unsigned long long)sys.vblankCount()); continue; }
+            const auto b = Clock::now();
+            if (!ps2::writeStateFile(w.second, sys.stateInfo(), state, &why)) std::printf("%s\n", why.c_str());
+            std::printf("[state] frame %llu: %zu bytes, taken in %.0f ms, written in %.0f ms\n", (unsigned long long)sys.vblankCount(), state.size(),
+                        std::chrono::duration<double>(b - a).count() * 1000, std::chrono::duration<double>(Clock::now() - b).count() * 1000);
+            w.second.clear();
+        }
+        if (reloadEvery && sys.vblankCount() % reloadEvery == 0) {
+            std::vector<uint8_t> state, again; std::string why;
+            if (!sys.saveSnapshot(state)) std::printf("[state] not at frame %llu\n", (unsigned long long)sys.vblankCount());
+            else if (!sys.loadSnapshot(state, &why) || !sys.saveSnapshot(again)) { std::printf("[state] reload failed at frame %llu: %s\n", (unsigned long long)sys.vblankCount(), why.c_str()); return 1; }
+            else if (again != state) {
+                size_t at = 0; while (at < state.size() && at < again.size() && state[at] == again[at]) ++at;
+                std::printf("[state] frame %llu: not the same after loading, from byte %zu of %zu/%zu\n", (unsigned long long)sys.vblankCount(), at, state.size(), again.size());
             }
         }
         if (wavPath) { auto a = sys.takeAudio(); audio.insert(audio.end(), a.begin(), a.end()); }

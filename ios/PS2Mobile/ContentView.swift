@@ -19,6 +19,7 @@ struct ContentView: View {
     @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
     @AppStorage("ownPadDriver") private var ownPadDriver = false
     @AppStorage("vuLag") private var vuLag = true
+    @AppStorage("frameDeadline") private var frameDeadline = false
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
@@ -40,6 +41,7 @@ struct ContentView: View {
         }
         .sheet(item: $model.report) { ShareSheet(file: $0.file).presentationDetents([.medium, .large]) }
         .sheet(item: $model.showingMods) { ModsView(model: model, game: $0).preferredColorScheme(.dark) }
+        .sheet(item: $model.showingStates, onDismiss: { model.closeStates() }) { StatesView(model: model, game: $0).preferredColorScheme(.dark) }
         .sheet(isPresented: $showCards) { MemoryCardsView(model: model).preferredColorScheme(.dark) }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.wentToBackground() }
@@ -71,7 +73,7 @@ struct ContentView: View {
         } message: { _ in
             Text("This game is paused. Continue where you left off, or start it over? Starting over loses anything you haven't saved in the game.")
         }
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setCoolWhenHot(coolWhenHot); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setOriginalDiscSpeed(originalDiscSpeed); model.setOwnPadDriver(ownPadDriver); model.setRetroFilter(retroLook, amount: retroAmount) }
+        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setCoolWhenHot(coolWhenHot); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setFrameDeadline(frameDeadline); model.setOriginalDiscSpeed(originalDiscSpeed); model.setOwnPadDriver(ownPadDriver); model.setRetroFilter(retroLook, amount: retroAmount) }
         .onChange(of: retroLook) { _, look in model.setRetroFilter(look, amount: retroAmount) }
         .onChange(of: retroAmount) { _, amount in model.setRetroFilter(retroLook, amount: amount) }
     }
@@ -152,6 +154,9 @@ struct ContentView: View {
     private var topBar: some View {
         HStack(spacing: 14) {
             Button { model.goHome() } label: { Label("Menu", systemImage: "house") }
+            if model.canSaveStates {
+                Button { model.openStates() } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
+            }
             Button { showLog.toggle() } label: { Label("Log", systemImage: "text.alignleft") }
             Button { UIPasteboard.general.string = model.reportText } label: {
                 Label("Copy log", systemImage: "doc.on.doc")
@@ -208,6 +213,13 @@ struct ContentView: View {
             } label: {
                 // CPU and VU1/GS threads overlapping across frames (off = in lockstep at every vblank).
                 Text(vuLag ? "Overlap" : "Lockstep").font(.caption.bold())
+            }
+            Button {
+                frameDeadline.toggle()
+                model.setFrameDeadline(frameDeadline)
+            } label: {
+                // iOS is told when each picture is due (a test: does the phone stay cooler?).
+                Text(frameDeadline ? "Hint on" : "Hint off").font(.caption.bold())
             }
             Button {
                 gpuRenderer.toggle()
@@ -338,6 +350,79 @@ struct MemoryCardsView: View {
                 Button("Cancel", role: .cancel) { renaming = nil }
             }
         }
+    }
+}
+
+/// A game's save states: save as many as wanted, go back to any of them.
+struct StatesView: View {
+    @ObservedObject var model: EmulatorModel
+    let game: EmulatorModel.Game
+    @Environment(\.dismiss) private var dismiss
+    @State private var chosen: EmulatorModel.SavedState?
+
+    var body: some View {
+        let current = model.isCurrent(game)
+        NavigationStack {
+            List {
+                if current {
+                    Section {
+                        Button { model.saveState(game) } label: { Label("Save this moment", systemImage: "plus") }
+                    }
+                }
+                Section {
+                    ForEach(model.states) { state in
+                        Button { chosen = state } label: { row(state) }
+                            .foregroundStyle(.primary)
+                            .swipeActions {
+                                Button(role: .destructive) { model.deleteState(state, of: game) } label: { Label("Delete", systemImage: "trash") }
+                            }
+                    }
+                } footer: {
+                    Text((model.states.isEmpty ? (current ? "" : "No save states yet. Make one from the bar at the top of the screen while you play.\n\n") : "Tap one to go back to it.\n\n")
+                         + "Keep saving in the game too: an update of the app can make save states unusable. Your memory cards aren't part of a save state and stay as they are.")
+                }
+            }
+            .disabled(model.stateBusy)
+            .overlay { if model.stateBusy { ProgressView().controlSize(.large) } }
+            .navigationTitle("Save states")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() }.disabled(model.stateBusy) }
+            .interactiveDismissDisabled(model.stateBusy)
+            .onAppear { model.refreshStates(game) }
+            .confirmationDialog("Go back to this moment?", isPresented: Binding(get: { chosen != nil }, set: { if !$0 { chosen = nil } }),
+                                titleVisibility: .visible, presenting: chosen) { state in
+                Button("Load") { model.loadState(state, of: game) }
+                if current { Button("Save over it", role: .destructive) { model.saveState(game, over: state) } }
+                Button("Delete", role: .destructive) { model.deleteState(state, of: game) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                if current { Text("Loading loses what you did since you last saved.") }
+            }
+            .alert("Save states", isPresented: Binding(get: { model.stateNote != nil }, set: { if !$0 { model.stateNote = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(model.stateNote ?? "") }
+        }
+    }
+
+    private func row(_ state: EmulatorModel.SavedState) -> some View {
+        HStack(spacing: 14) {
+            ZStack {
+                Color.white.opacity(0.08)
+                if let picture = UIImage(contentsOfFile: state.picture.path(percentEncoded: false)) {
+                    Image(uiImage: picture).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "photo").foregroundStyle(.secondary)      // it was dark at that moment
+                }
+            }
+            .frame(width: 112, height: 84)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(state.date.formatted(date: .abbreviated, time: .shortened))
+                Text(ByteCountFormatter.string(fromByteCount: state.size, countStyle: .file)).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
     }
 }
 

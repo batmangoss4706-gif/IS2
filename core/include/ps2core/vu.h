@@ -15,6 +15,7 @@
 
 namespace ps2 {
 
+class Snap;
 struct VuFast;                                                    // translated microprograms (vu_fast.cpp)
 
 class VU {
@@ -62,6 +63,8 @@ public:
     // Registers and pipeline state, for graphics recordings.
     void saveState(std::string& out) const;
     bool loadState(const char*& p, const char* end);
+    // The same for save states, with everything a program in the middle of its run needs.
+    void snapshot(Snap& s);
     // Debugging: when set, every instruction pair and the registers it changed are reported.
     std::function<void(const char*)> traceOut;
 

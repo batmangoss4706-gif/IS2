@@ -186,17 +186,16 @@ void IopKernel::libLibsd(int fn) {
 void IopKernel::sdCallTransHandler(int c) {
     if (sd_.transHandler[c]) {
         const uint32_t h = sd_.transHandler[c], a = sd_.transArg[c], gp = sd_.transGp[c];
-        deferredCalls_.push_back([this, h, a, gp, c] { callInInterrupt(h, static_cast<uint32_t>(c), a, 0, gp, nullptr); });
+        defer(h, static_cast<uint32_t>(c), a, 0, gp);
     } else if (sd_.transCallback[c]) {
         const uint32_t h = sd_.transCallback[c], gp = sd_.transGp[c];
-        deferredCalls_.push_back([this, h, gp] { callInInterrupt(h, 0, 0, 0, gp, nullptr); });
+        defer(h, 0, 0, 0, gp);
     }
 }
 
 // Completion handlers for voice transfers and the block streams' half-buffer
 // interrupts; the SPU2 IRQ goes to the libsd SPU2 handler.
-void IopKernel::sdEvents() {
-    if (!hostLibsdUsed_) return;
+void IopKernel::sdHooks() {
     if (!spu.coreInput) {
         spu.coreInput = [this](int c, int32_t& l, int32_t& r) {
             if (!sd_.blockOn[c]) return;
@@ -222,10 +221,15 @@ void IopKernel::sdEvents() {
             if (sd_.spu2Handler) {
                 const uint32_t h = sd_.spu2Handler, a = sd_.spu2Arg, gp = sd_.spu2Gp;
                 const uint32_t bits = (spu.read16(0x7C2) >> 2) & 3;
-                deferredCalls_.push_back([this, h, a, gp, bits] { callInInterrupt(h, bits, a, 0, gp, nullptr); });
+                defer(h, bits, a, 0, gp);
             }
         };
     }
+}
+
+void IopKernel::sdEvents() {
+    if (!hostLibsdUsed_) return;
+    sdHooks();
     for (int c = 0; c < 2; ++c) {
         if (sd_.voiceTransPending[c]) { sd_.voiceTransPending[c] = false; sdCallTransHandler(c); }
         if (sd_.blockIrqPending & (1u << c)) { sd_.blockIrqPending &= ~(1u << c); sdCallTransHandler(c); }

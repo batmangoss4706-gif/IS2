@@ -425,6 +425,7 @@ struct SpineShelf: View {
                 .buttonStyle(.plain)
                 Menu {
                     if waiting { Button { play(game, shown, yaw) } label: { Label("Start over", systemImage: "arrow.counterclockwise") } }
+                    Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
                     Button { model.showingMods = game } label: { Label("Mods", systemImage: "puzzlepiece.extension") }
                     Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
                     if CoverFinder.problem(with: CoverFinder.address) == nil {
