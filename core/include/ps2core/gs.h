@@ -391,14 +391,14 @@ private:
     bool gpuQueued_ = false;                         // GPU runs queued and not waited for
     struct Surf { uint32_t psm, bp, bw; int x0, y0, x1, y1; };   // a rectangle of VRAM
     // blocks: this one is an upload the GPU puts into VRAM (whole 256-byte blocks).
-    struct RunSurfs { uint64_t seq; std::vector<Surf> drawn, read; std::vector<uint16_t> blocks; };
+    struct RunSurfs { uint64_t seq; std::vector<Surf> drawn, read; std::vector<uint32_t> blocks; };
     // Uploads into VRAM the GPU is still using. Games change small palettes all the time, and
     // waiting for the GPU each time left it and the CPU taking turns. The GPU copies them in
     // itself, in order, while the CPU reads its own copy: shadow_ is laid out like VRAM and
     // holds the newest uploads still on their way.
     std::vector<uint32_t> shadow_;
-    std::vector<uint16_t> blockList_; std::vector<uint64_t> blockSet_;
-    static bool blocksOf(const Surf& s, std::vector<uint16_t>& out, bool whole);
+    std::vector<uint32_t> blockList_; std::vector<uint64_t> blockSet_;
+    static bool blocksOf(const Surf& s, std::vector<uint32_t>& out, bool whole);
     bool uploadOnGpu(const Batch::Decode& d, const Surf& to);
     bool shadowed(const Surf& s);                 // true: read s from shadow_ instead of waiting
     bool gpuShadow_ = !(std::getenv("PS2_GPU_SHADOW") && *std::getenv("PS2_GPU_SHADOW") == '0');   // for comparisons

@@ -64,7 +64,7 @@ struct GpuRun {
     const GpuState* states; uint32_t nStates;
     const GpuPrim* prims; uint32_t nPrims;
     const uint32_t* pals; uint32_t nPals;         // nPals x 256 colours
-    const uint32_t* texels; uint32_t nTexels;     // decoded textures (colours, or palette indices)
+    const uint32_t* texels; uint32_t nTexels;     // decoded textures (colours, or palette indices, four to a word)
     int32_t left, top, right, bottom;             // pixels covered by the run
     // 8 KB VRAM pages the run samples while it also draws over them: copied before the run
     // starts, and states with kGsTexSnap sample the copy.
@@ -144,7 +144,12 @@ template <class Parts> inline bool rasterParts(const GpuRun& run, Parts& out) {
     }
     // A pass costs something to begin and end. Small jobs (copies in strips, a pixel read back
     // for a lens flare) are done quicker by the compute kernel, in one go.
+    // So are steps of a blur: a few sprites that sample what was just drawn (the pass before them has to
+    // end anyway, and the next step reads their result), each a pass of its own otherwise.
     uint64_t area = 0;
+    bool readsVram = run.nSnap != 0;
+    for (uint32_t i = 0; i < run.nStates && !readsVram; ++i) readsVram = (run.states[i].flags & kGsTexVram) != 0;
+    if (readsVram && run.nPrims <= 64 && static_cast<int64_t>(run.right - run.left) * (run.bottom - run.top) <= 256 * 256) return false;
     for (const RasterPart& r : out) area += static_cast<uint64_t>(r.right - r.left) * static_cast<uint64_t>(r.bottom - r.top);
     return area >= 4096 * out.size() && !(out.size() >= 4 && area < 32768 * out.size());
 }
@@ -160,9 +165,10 @@ public:
     // touched again by the CPU after finish(). By default the same as draw().
     virtual bool submit(const GpuRun& run) { return draw(run); }
     // Queues a copy of 256-byte blocks into VRAM, in order with the runs (and numbered like
-    // one): block k comes from image + k * 64 words, which is copied at once. No block twice.
+    // one): block k comes from image + k * 64 words, which is copied at once. No block twice. Bits 16-19
+    // of an entry say which quarters (64 bytes) of the block are written; the rest stays as it is.
     // False if this renderer can't; nothing is queued then.
-    virtual bool submitBlocks(const uint16_t* blocks, uint32_t n, const uint32_t* image) { (void)blocks; (void)n; (void)image; return false; }
+    virtual bool submitBlocks(const uint32_t* blocks, uint32_t n, const uint32_t* image) { (void)blocks; (void)n; (void)image; return false; }
     // Runs are numbered 1, 2, 3... as they are queued. lastSeq() is the newest one's number;
     // finish(seq) waits until that run and all before it are in VRAM (~0: every run) and
     // returns false if there was nothing to wait for.

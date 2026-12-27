@@ -16,7 +16,7 @@
 namespace ps2 {
 namespace {
 class EmuRenderer : public GpuRenderer {
-    struct Saved { GpuRun run; uint64_t seq = 0; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels, words; std::vector<uint16_t> snap, blocks; };
+    struct Saved { GpuRun run; uint64_t seq = 0; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels, words; std::vector<uint16_t> snap; std::vector<uint32_t> blocks; };
 public:
     explicit EmuRenderer(uint32_t* vram) : vram_(vram) {}
     bool draw(const GpuRun& run) override {
@@ -90,16 +90,16 @@ public:
         queue_.push_back(std::move(sv));
         return true;
     }
-    bool submitBlocks(const uint16_t* blocks, uint32_t n, const uint32_t* image) override {
+    bool submitBlocks(const uint32_t* blocks, uint32_t n, const uint32_t* image) override {
         ++seq_;
         if (model()) { readyAt_ = std::max(readyAt_, Clock::now()) + std::chrono::microseconds(static_cast<int>(8 * model())); ends_.push_back({seq_, readyAt_}); busy_ += 8e-6 * model(); return true; }
         Saved sv; sv.seq = seq_;
         sv.blocks.assign(blocks, blocks + n);
-        for (uint32_t k = 0; k < n; ++k) sv.words.insert(sv.words.end(), image + blocks[k] * 64ull, image + blocks[k] * 64ull + 64);
+        for (uint32_t k = 0; k < n; ++k) sv.words.insert(sv.words.end(), image + (blocks[k] & 0xFFFFu) * 64ull, image + (blocks[k] & 0xFFFFu) * 64ull + 64);
         if (std::getenv("PS2_GPU_EMU_DEFER")) queue_.push_back(std::move(sv)); else place(sv);
         return true;
     }
-    void place(const Saved& sv) { for (size_t k = 0; k < sv.blocks.size(); ++k) std::memcpy(&vram_[sv.blocks[k] * 64u], &sv.words[k * 64], 256); }
+    void place(const Saved& sv) { for (size_t k = 0; k < sv.blocks.size(); ++k) for (uint32_t c = 0; c < 4; ++c) if ((sv.blocks[k] >> (16 + c)) & 1) std::memcpy(&vram_[(sv.blocks[k] & 0xFFFFu) * 64u + c * 16], &sv.words[k * 64 + c * 16], 64); }
     uint64_t lastSeq() const override { return seq_; }
     bool finish(uint64_t seq) override {
         if (model()) {

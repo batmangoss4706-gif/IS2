@@ -1133,21 +1133,26 @@ bool GS::surfOverlap(const Surf& small, const Surf& big) {
     return false;
 }
 
-// The 256-byte blocks of a rectangle. whole: only if it fills every one of them.
-bool GS::blocksOf(const Surf& s, std::vector<uint16_t>& out, bool whole) {
+// The 256-byte blocks of a rectangle, each with the quarters (columns of 64 bytes) it touches in bits
+// 16-19. whole: only if it fills every one of those quarters. (A palette of 16 colours is one quarter.)
+bool GS::blocksOf(const Surf& s, std::vector<uint32_t>& out, bool whole) {
     out.clear();
     if (s.x0 < 0 || s.y0 < 0 || s.x1 <= s.x0 || s.y1 <= s.y0 || s.x1 > 2048 || s.y1 > 2048) return false;
     const BlockGeom a = blockGeom(s.psm);
-    if (whole && ((s.x0 | s.x1) % a.bw || (s.y0 | s.y1) % a.bh)) return false;
+    const int ch = a.bh / 4;                                 // rows of a column
+    if (whole && ((s.x0 | s.x1) % a.bw || (s.y0 | s.y1) % ch)) return false;
     const int bx0 = s.x0 / a.bw, bx1 = (s.x1 - 1) / a.bw, by0 = s.y0 / a.bh, by1 = (s.y1 - 1) / a.bh;
     if (static_cast<int64_t>(bx1 - bx0 + 1) * (by1 - by0 + 1) > 2048) return false;      // big: not worth it
     int d0, d1, perBw;
     pageGeom(s.psm, d0, d1, perBw); const int aw = std::max<int>(1, static_cast<int>(s.bw) * perBw / 2);
-    for (int by = by0; by <= by1; ++by)
+    for (int by = by0; by <= by1; ++by) {
+        const int c0 = by == by0 ? (s.y0 % a.bh) / ch : 0, c1 = by == by1 ? ((s.y1 - 1) % a.bh) / ch : 3;
+        const uint32_t quarters = ((2u << c1) - (1u << c0)) << 16;
         for (int bx = bx0; bx <= bx1; ++bx) {
             const int x = bx * a.bw, y = by * a.bh, page = x / a.pw + (y / a.ph) * aw;
-            out.push_back(static_cast<uint16_t>((s.bp + page * 32 + a.table[((y % a.ph) / a.bh) * a.cols + (x % a.pw) / a.bw]) & 16383));
+            out.push_back(((s.bp + page * 32 + a.table[((y % a.ph) / a.bh) * a.cols + (x % a.pw) / a.bw]) & 16383) | quarters);
         }
+    }
     return true;
 }
 
@@ -1166,8 +1171,9 @@ bool GS::uploadOnGpu(const Batch::Decode& d, const Surf& to) {
         to.x1 - to.x0 != static_cast<int>(w) || to.y1 - to.y0 != static_cast<int>(h) ||
         d.words.size() * 64 < static_cast<uint64_t>(w) * h * bpp || !blocksOf(to, blockList_, true)) return false;
     // A block written twice would come out in any order.
-    blockSet_.assign(256, 0);
-    for (uint16_t k : blockList_) { uint64_t& m = blockSet_[k >> 6]; if ((m >> (k & 63)) & 1) return false; m |= 1ull << (k & 63); }
+    blockSet_.assign(1024, 0);                               // four bits for each block
+    auto bitsOf = [](uint32_t k) { return static_cast<uint64_t>(k >> 16) << ((k & 15) * 4); };
+    for (uint32_t k : blockList_) { uint64_t& m = blockSet_[(k & 16383) >> 4]; if (m & (15ull << ((k & 15) * 4))) return false; m |= bitsOf(k); }
     if (shadow_.empty()) shadow_.resize(kVramWords);
     Trx t = d.trx;
     trxWords(t, d.words.data(), d.words.size(), true, shadow_.data());
@@ -1175,27 +1181,29 @@ bool GS::uploadOnGpu(const Batch::Decode& d, const Surf& to) {
     gpuQueued_ = true;
     ++gpuUploads;
     const uint64_t seq = gpu_->lastSeq();
-    for (uint16_t k : blockList_) gpuWrSeq_[k >> 5] = seq;
+    for (uint32_t k : blockList_) gpuWrSeq_[(k & 16383) >> 5] = seq;
     gpuSurfs_.push_back({seq, {to}, {}, blockList_});
     return true;
 }
 
 bool GS::shadowed(const Surf& s) {
     if (shadow_.empty() || !blocksOf(s, blockList_, false)) return false;
-    blockSet_.assign(256, 0);
-    size_t left = 0;
-    for (uint16_t k : blockList_) { uint64_t& m = blockSet_[k >> 6]; left += !((m >> (k & 63)) & 1); m |= 1ull << (k & 63); }
-    for (size_t k = gpuSurfs_.size(); k-- > 0 && left;) {    // newest first
+    blockSet_.assign(1024, 0);                               // quarters not found yet
+    auto bitsOf = [](uint32_t k) { return static_cast<uint64_t>(k >> 16) << ((k & 15) * 4); };
+    int left = 0;
+    for (uint32_t k : blockList_) { uint64_t& m = blockSet_[(k & 16383) >> 4]; left += __builtin_popcountll(bitsOf(k) & ~m); m |= bitsOf(k); }
+    for (size_t k = gpuSurfs_.size(); k-- > 0 && left > 0;) {    // newest first
         const RunSurfs& r = gpuSurfs_[k];
         if (!r.blocks.empty()) {
-            for (uint16_t q : r.blocks) { uint64_t& m = blockSet_[q >> 6]; left -= (m >> (q & 63)) & 1; m &= ~(1ull << (q & 63)); }
+            for (uint32_t q : r.blocks) { uint64_t& m = blockSet_[(q & 16383) >> 4]; left -= __builtin_popcountll(m & bitsOf(q)); m &= ~bitsOf(q); }
         } else {
             for (const Surf& u : r.drawn) if (surfOverlap(s, u)) return false;       // only the GPU knows these
         }
     }
     // What no queued run touches is in VRAM already.
-    for (uint16_t k : blockList_)
-        if ((blockSet_[k >> 6] >> (k & 63)) & 1) std::memcpy(&shadow_[k * 64u], &vram[k * 64u], 256);
+    for (uint32_t k : blockList_)
+        for (uint32_t c = 0; c < 4; ++c)
+            if ((blockSet_[(k & 16383) >> 4] >> ((k & 15) * 4 + c)) & 1) { const size_t at = (k & 16383) * 64u + c * 16u; std::memcpy(&shadow_[at], &vram[at], 64); }
     ++gpuShadowReads;
     return true;
 }
@@ -1305,8 +1313,9 @@ uint64_t GS::renderBatchGpu(const Batch& b) {
         return 0;
     };
     auto clutSurf = [](uint64_t tex0) {
-        const uint32_t cpsm = bits(tex0, 51, 4);
-        return Surf{static_cast<uint32_t>(cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16), bits(tex0, 37, 14), 1, 0, 0, 16, 16};
+        const uint32_t cpsm = bits(tex0, 51, 4), tpsm = bits(tex0, 20, 6);
+        const bool eight = tpsm == PSMT8 || tpsm == PSMT8H;   // as readClut: 256 colours, or a row of 8 and the one below
+        return Surf{static_cast<uint32_t>(cpsm == 0 ? PSMCT32 : cpsm == 10 ? PSMCT16S : PSMCT16), bits(tex0, 37, 14), 1, 0, 0, eight ? 16 : 8, eight ? 16 : 2};
     };
     auto uploadSurf = [](const Trx& t) {
         const uint64_t bb = t.bitbltbuf, tp = t.trxpos, tr = t.trxreg;
@@ -1481,7 +1490,8 @@ size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to, std::vector<uin
         if (k > from && vt && pages(drawn, true, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1)) return done(k);
         const int nv = j.type <= 0 ? 1 : (j.type <= 2 || j.type == 6) ? 2 : 3;
         int x0 = 4096, x1 = -1;
-        for (int i = 0; i < nv; ++i) { x0 = std::min(x0, (j.v[i].x >> 4) - 1); x1 = std::max(x1, (j.v[i].x >> 4) + 2); }
+        if (j.type == 6) { x0 = (std::min(j.v[0].x, j.v[1].x) + 15) >> 4; x1 = (std::max(j.v[0].x, j.v[1].x) + 15) >> 4; }
+        else for (int i = 0; i < nv; ++i) { x0 = std::min(x0, (j.v[i].x >> 4) - 1); x1 = std::max(x1, (j.v[i].x >> 4) + 2); }
         x0 = std::max(x0, ps.scx0); x1 = std::min(x1, ps.scx1 + 1);
         const bool wz = ps.zte && !ps.zmsk;
         if (!over && vt && snap) pages(read, false, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);   // GPU: its own pixels count as well
@@ -1510,8 +1520,30 @@ size_t GS::layoutHazard(const Batch& b, size_t from, size_t to) const {
     };
     auto keyOf = [&](uint32_t bp, uint32_t bw, uint32_t psm) { return (bp << 9) | (bw << 3) | swiz(psm); };
     auto usesZ = [](const PixSetup& ps) { return ps.zte && (ps.ztst >= 2 || !ps.zmsk); };
-    uint32_t firstF = 0, firstZ = 0; bool same = true, haveZ = false;
-    uint32_t last = ~0u;
+    // Only the alpha byte is written and a 24-bit depth is only read: other bits, whatever the layout.
+    // (Tenkaichi 3 marks the far parts of its pictures that way, frame and depth buffer in one place.)
+    auto apart = [](const PixSetup& ps) {
+        return (ps.fpsm == PSMCT32 || ps.fpsm == PSMZ32) && (ps.zpsm == PSMZ24 || ps.zpsm == PSMCT24) && ps.zmsk && (ps.fbmsk & 0xFFFFFF) == 0xFFFFFF;
+    };
+    // First what each buffer is drawn to as a whole. Mostly these don't meet, and that is that.
+    struct Area { uint32_t key, psm, bp, bw; int x0, y0, x1, y1; } areas[12]; int nAreas = 0; bool fits = true;
+    auto grow = [&](uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
+        const uint32_t key = keyOf(bp, bw, psm);
+        for (int i = 0; i < nAreas; ++i) {
+            Area& a = areas[i];
+            if (a.key == key) { a.x0 = std::min(a.x0, x0); a.y0 = std::min(a.y0, y0); a.x1 = std::max(a.x1, x1); a.y1 = std::max(a.y1, y1); return; }
+        }
+        if (nAreas == 12) { fits = false; return; }
+        areas[nAreas++] = {key, psm, bp, bw, x0, y0, x1, y1};
+    };
+    auto columns = [](const PrimJob& j, const PixSetup& ps, int& x0, int& x1) {
+        const int nv = j.type <= 0 ? 1 : (j.type <= 2 || j.type == 6) ? 2 : 3;
+        x0 = 4096; x1 = -1;
+        if (j.type == 6) { x0 = (std::min(j.v[0].x, j.v[1].x) + 15) >> 4; x1 = (std::max(j.v[0].x, j.v[1].x) + 15) >> 4; }
+        else for (int i = 0; i < nv; ++i) { x0 = std::min(x0, (j.v[i].x >> 4) - 1); x1 = std::max(x1, (j.v[i].x >> 4) + 2); }
+        x0 = std::max(x0, ps.scx0); x1 = std::min(x1, ps.scx1 + 1);
+    };
+    bool same = true; uint32_t firstF = 0, firstZ = 0, last = ~0u; bool haveZ = false;
     for (size_t k = from; k < to && same; ++k) {
         if (b.jobs[k].state == last) continue;
         last = b.jobs[k].state;
@@ -1524,7 +1556,50 @@ size_t GS::layoutHazard(const Batch& b, size_t from, size_t to) const {
         }
     }
     if (same) return to;
+    for (size_t k = from; k < to && fits;) {
+        const uint32_t state = b.jobs[k].state;
+        const PixSetup& ps = b.states[state].ps;
+        int x0 = 4096, y0 = 4096, x1 = -1, y1 = -1;
+        for (; k < to && b.jobs[k].state == state; ++k) {
+            const PrimJob& j = b.jobs[k];
+            int a0, a1; columns(j, ps, a0, a1);
+            if (a1 <= a0 || j.y1 <= j.y0) continue;
+            x0 = std::min(x0, a0); x1 = std::max(x1, a1); y0 = std::min(y0, j.y0); y1 = std::max(y1, j.y1);
+        }
+        if (x1 <= x0 || y1 <= y0) continue;
+        grow(ps.fpsm, ps.fbp, ps.fbw, x0, y0, x1, y1);
+        if (usesZ(ps)) grow(ps.zpsm, ps.zbp, ps.fbw, x0, y0, x1, y1);
+    }
+    if (fits) {
+        uint64_t taken[8] = {}; bool meet = false;
+        for (int i = 0; i < nAreas && !meet; ++i) {
+            const Area& a = areas[i];
+            uint64_t m[8] = {};
+            const int ax0 = std::max(0, a.x0), ay0 = std::max(0, a.y0), ax1 = std::min(2048, a.x1), ay1 = std::min(2048, a.y1);
+            if (ax1 <= ax0 || ay1 <= ay0) continue;
+            int pw, ph, perBw; pageGeom(a.psm, pw, ph, perBw);
+            const int bwPages = std::max<int>(1, static_cast<int>(a.bw) * perBw / 2), base = static_cast<int>(a.bp / 32), extra = (a.bp & 31) ? 1 : 0;
+            for (int py = ay0 / ph; py <= (ay1 - 1) / ph; ++py)
+                for (int px = ax0 / pw; px <= (ax1 - 1) / pw + extra; ++px) { const int pg = (base + py * bwPages + px) & 511; m[pg >> 6] |= 1ull << (pg & 63); }
+            for (int w = 0; w < 8; ++w) { meet |= (taken[w] & m[w]) != 0; taken[w] |= m[w]; }
+        }
+        if (!meet) return to;
+    }
     uint32_t owner[512]; std::memset(owner, 0xFF, sizeof owner);
+    uint64_t looked[8] = {}, coloured[8] = {};               // pages read as depth by an "apart" primitive; with colour (not just alpha) or depth written
+    auto pagesOf = [&](uint64_t* m, bool set, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
+        x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
+        if (x1 <= x0 || y1 <= y0) return false;
+        int pw, ph, perBw; pageGeom(psm, pw, ph, perBw);
+        const int bwPages = std::max<int>(1, static_cast<int>(bw) * perBw / 2), base = static_cast<int>(bp / 32), extra = (bp & 31) ? 1 : 0;
+        for (int py = y0 / ph; py <= (y1 - 1) / ph; ++py)
+            for (int px = x0 / pw; px <= (x1 - 1) / pw + extra; ++px) {
+                const int pg = (base + py * bwPages + px) & 511;
+                if (set) m[pg >> 6] |= 1ull << (pg & 63);
+                else if ((m[pg >> 6] >> (pg & 63)) & 1) return true;
+            }
+        return false;
+    };
     auto claim = [&](uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {   // false: taken by another layout
         x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
         if (x1 <= x0 || y1 <= y0) return true;
@@ -1542,13 +1617,16 @@ size_t GS::layoutHazard(const Batch& b, size_t from, size_t to) const {
     for (size_t k = from; k < to; ++k) {
         const PrimJob& j = b.jobs[k];
         const PixSetup& ps = b.states[j.state].ps;
-        const int nv = j.type <= 0 ? 1 : (j.type <= 2 || j.type == 6) ? 2 : 3;
-        int x0 = 4096, x1 = -1;
-        if (j.type == 6) { x0 = (std::min(j.v[0].x, j.v[1].x) + 15) >> 4; x1 = (std::max(j.v[0].x, j.v[1].x) + 15) >> 4; }
-        else for (int i = 0; i < nv; ++i) { x0 = std::min(x0, (j.v[i].x >> 4) - 1); x1 = std::max(x1, (j.v[i].x >> 4) + 2); }
-        x0 = std::max(x0, ps.scx0); x1 = std::min(x1, ps.scx1 + 1);
-        if ((!claim(ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) ||
-             (usesZ(ps) && !claim(ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1))) && k > from) return k;
+        int x0, x1; columns(j, ps, x0, x1);
+        if (usesZ(ps) && apart(ps)) {
+            if ((!claim(ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) || pagesOf(coloured, false, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1)) && k > from) return k;
+            pagesOf(looked, true, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1);
+            continue;
+        }
+        if ((!claim(ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) || pagesOf(looked, false, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) ||
+             (usesZ(ps) && (!claim(ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1) || pagesOf(looked, false, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1)))) && k > from) return k;
+        pagesOf(coloured, true, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1);
+        if (usesZ(ps) && !ps.zmsk) pagesOf(coloured, true, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1);
     }
     return to;
 }
@@ -1557,8 +1635,13 @@ uint64_t GS::renderJobs(const Batch& b, size_t from, size_t to) {
     if (from >= to) return 0;
     std::vector<uint16_t>* snap = useGpu_ ? &gpuSnap_ : nullptr;
     uint64_t n = 0;
+    size_t alike = from;                                     // up to here the buffers keep out of each other's way
     for (size_t at = from; at < to;) {
-        const size_t end = vramTexHazard(b, at, layoutHazard(b, at, to), snap);   // the GPU keeps the order
+        if (at >= alike) alike = layoutHazard(b, at, to);
+        size_t end = vramTexHazard(b, at, alike, snap);      // the GPU keeps the order
+        if (end == alike && alike < to && at > from) {       // it may be further from here than from where it was looked for
+            if (const size_t further = layoutHazard(b, at, to); further > alike) { alike = further; end = vramTexHazard(b, at, alike, snap); }
+        }
         n += renderRange(b, at, end);
         at = end;
     }
@@ -1875,22 +1958,55 @@ void GS::texRegion(const PixSetup& p, uint32_t type, const Vertex* v, int& x0, i
         if (!(std::fabs(u) < 1e6f) || !(std::fabs(w) < 1e6f)) return;
         u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, w); v1 = std::max(v1, w);
     }
+    // A sprite's texels: those of the first and the last pixel it draws (drawSpriteT's sums) and what lies
+    // between. Screens are copied in strips from one buffer to the one right behind it in memory: a row or
+    // column too many here, and each strip seems to read what the one before it drew.
+    if (type == 6) {
+        const Vertex& l = v[0].x <= v[1].x ? v[0] : v[1]; const Vertex& r = v[0].x <= v[1].x ? v[1] : v[0];
+        const Vertex& t = v[0].y <= v[1].y ? v[0] : v[1]; const Vertex& d = v[0].y <= v[1].y ? v[1] : v[0];
+        const int px0 = std::max((l.x + 15) >> 4, p.scx0), px1 = std::min((r.x + 15) >> 4, p.scx1 + 1);
+        const int py0 = std::max((t.y + 15) >> 4, p.scy0), py1 = std::min((d.y + 15) >> 4, p.scy1 + 1);
+        const float q = p.fst ? 1.0f : v[1].q;
+        if (px1 <= px0 || py1 <= py0) { x1 = y1 = 1; return; }     // draws nothing
+        auto span = [&](float lo, float hi, int from, int to, int a0, int a1, float scale, uint32_t mode, int size, int mn, int mx, int& a, int& b) {
+            const float inv = to > from ? 1.0f / static_cast<float>(to - from) : 0.0f;
+            int first = 0, last = 0;
+            for (int e = 0; e < 2; ++e) {
+                float c = lo + (hi - lo) * (((e ? a1 - 1 : a0) * 16.0f - static_cast<float>(from)) * inv);
+                c = p.fst ? c / 16.0f : c / q * scale;
+                if (p.linear) c -= 0.5f;
+                // (The GPU's sums are the same ones. A second texel that would count for less than 1/256 isn't mixed in.)
+                const int i0 = static_cast<int>(std::floor(c)), i1 = i0 + (p.linear && (c - static_cast<float>(i0)) * 256.0f >= 1.0f ? 1 : 0);
+                first = e ? std::min(first, i0) : i0; last = e ? std::max(last, i1) : i1;
+            }
+            int l2 = first, h2 = last + 1;
+            if (mode == 0) { if (l2 < 0 || h2 > size) return; }      // wraps: all of it
+            else if (mode == 1) { l2 = std::clamp(l2, 0, size - 1); h2 = std::clamp(h2, 1, size); }
+            else if (mode == 2) { mx = std::max(mn, mx); l2 = std::clamp(l2, mn, mx); h2 = std::clamp(h2, mn + 1, mx + 1); }
+            else return;
+            a = l2; b = std::max(l2 + 1, h2);
+        };
+        if (p.fst) {
+            span(l.u, r.u, l.x, r.x, px0, px1, 1, p.wmS, p.tw, p.minU, p.maxU, x0, x1);
+            span(t.v, d.v, t.y, d.y, py0, py1, 1, p.wmT, p.th, p.minV, p.maxV, y0, y1);
+        } else {
+            span(l.s, r.s, l.x, r.x, px0, px1, p.scaleU, p.wmS, p.tw, p.minU, p.maxU, x0, x1);
+            span(t.t, d.t, t.y, d.y, py0, py1, p.scaleV, p.wmT, p.th, p.minV, p.maxV, y0, y1);
+        }
+        return;
+    }
     const float half = p.linear ? 0.5f : 0.0f; const int extra = p.linear ? 2 : 1;
-    // A sprite with unfiltered pixel coordinates (screen copies): the first pixel is at the
-    // low corner or after it, the last one before the high corner, so no margin is needed.
-    const bool plain = type == 6 && p.fst && !p.linear;
-    auto axis = [&](float lo, float hi, uint32_t mode, int size, int mn, int mx, int span, int& a, int& b) {
-        int l = static_cast<int>(std::floor(lo - half)), h = static_cast<int>(std::floor(hi - half)) + extra, m = 1;
-        if (plain && (hi - lo) * 128.0f >= static_cast<float>(span)) { h = std::max(l + 1, static_cast<int>(std::ceil(hi))); m = 0; }
+    auto axis = [&](float lo, float hi, uint32_t mode, int size, int mn, int mx, int& a, int& b) {
+        int l = static_cast<int>(std::floor(lo - half)), h = static_cast<int>(std::floor(hi - half)) + extra;
+        const int m = 1;
         if (mode == 0) { if (l < 0 || h > size) return; l = std::max(l - m, 0); h = std::min(h + m, size); }   // wraps: all of it
         else if (mode == 1) { l = std::clamp(l - m, 0, size - 1); h = std::clamp(h + m, 1, size); }
         else if (mode == 2) { mx = std::max(mn, mx); l = std::clamp(l - m, mn, mx); h = std::clamp(h + m, mn + 1, mx + 1); }
         else return;
         a = l; b = std::max(l + 1, h);
     };
-    const int sx = type == 6 ? std::abs(v[1].x - v[0].x) : 0, sy = type == 6 ? std::abs(v[1].y - v[0].y) : 0;
-    axis(u0, u1, p.wmS, p.tw, p.minU, p.maxU, sx, x0, x1);
-    axis(v0, v1, p.wmT, p.th, p.minV, p.maxV, sy, y0, y1);
+    axis(u0, u1, p.wmS, p.tw, p.minU, p.maxU, x0, x1);
+    axis(v0, v1, p.wmT, p.th, p.minV, p.maxV, y0, y1);
 }
 
 void GS::protectPages(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
@@ -2121,18 +2237,35 @@ const GS::TexEntry* GS::cachedTexture() {
     return e;
 }
 
+// 64 bits that stand for the 8 KB of a page. Games that send their textures anew for every picture
+// (Tenkaichi 3) have a few hundred pages looked at each time, so it goes 64 bytes at a step, in vector
+// registers: each half of a word times the other, with a key that depends on the place.
+static uint64_t hashPage(const uint32_t* w) {
+    typedef uint64_t v2 __attribute__((vector_size(16)));
+    v2 acc[4] = {{0x9E3779B185EBCA87ull, 0xC2B2AE3D27D4EB4Full}, {0x165667B19E3779F9ull, 0x85EBCA77C2B2AE63ull},
+                 {0x27D4EB2F165667C5ull, 0x9FB21C651E98DF25ull}, {0xD6E8FEB86659FD93ull, 0xA0761D6478BD642Full}};
+    v2 key[4] = {{0xE7037ED1A0B428DBull, 0x8EBC6AF09C88C6E3ull}, {0x589965CC75374CC3ull, 0x1D8E4E27C47D124Full},
+                 {0xEB44ACCAB455D165ull, 0x2D358DCCAA6C78A5ull}, {0x8BB84B93962EACC9ull, 0x4B33A62ED433D4A3ull}};
+    const v2 step = {0x9E3779B97F4A7C15ull, 0xD1B54A32D192ED03ull}, mul = {0x9E3779B1ull, 0x9E3779B1ull}, low = {0xFFFFFFFFull, 0xFFFFFFFFull};
+    for (int i = 0; i < 2048; i += 16) {
+        for (int k = 0; k < 4; ++k) {
+            v2 x; std::memcpy(&x, w + i + k * 4, 16);
+            const v2 y = x ^ key[k];
+            key[k] += step;
+            acc[k] += (y & low) * (y >> 32) + __builtin_shufflevector(x, x, 1, 0);
+        }
+        if ((i & 255) == 240) for (v2& a : acc) { a ^= a >> 47; a = (a & low) * mul + (((a >> 32) * mul) << 32); }
+    }
+    uint64_t h = 0xFF51AFD7ED558CCDull;
+    for (const v2& a : acc) for (int k = 0; k < 2; ++k) { h = (h ^ a[k]) * 0x94D049BB133111EBull; h ^= h >> 29; }
+    return h;
+}
+
 uint64_t GS::contentOf(const std::vector<uint16_t>& pages) {
     uint64_t h = 0x243F6A8885A308D3ull;
     for (uint16_t pg : pages) {
         if (!pageHashOk_[pg] || pageHashGen_[pg] != pageGen_[pg]) {
-            const uint32_t* w = &vram[static_cast<size_t>(pg) * 2048];
-            uint64_t a = 0x9E3779B97F4A7C15ull, b = 0xC2B2AE3D27D4EB4Full;
-            for (int i = 0; i < 2048; i += 4) {
-                uint64_t x, y; std::memcpy(&x, w + i, 8); std::memcpy(&y, w + i + 2, 8);
-                a = (a ^ x) * 0xFF51AFD7ED558CCDull; a ^= a >> 29;
-                b = (b ^ y) * 0xC4CEB9FE1A85EC53ull; b ^= b >> 31;
-            }
-            pageHash_[pg] = a ^ (b * 0x94D049BB133111EBull) ^ pg;
+            pageHash_[pg] = hashPage(&vram[static_cast<size_t>(pg) * 2048]) ^ pg;
             pageHashGen_[pg] = pageGen_[pg]; pageHashOk_[pg] = true;
         }
         h = (h ^ pageHash_[pg]) * 0x100000001B3ull; h ^= h >> 32;
@@ -2196,31 +2329,57 @@ void GS::applyDecode(const Batch::Decode& d, const uint32_t* from) const {
     for (size_t r = 0; r + 3 < d.rects.size(); r += 4) decodeRect(*d.e, d.p, d.texa, d.rects[r], d.rects[r + 1], d.rects[r + 2], d.rects[r + 3], from);
 }
 
+// Texels as they lie in VRAM, a row at a time (sampling does the wrapping). Every texture a game uses goes
+// through here at least once, and those it sends anew for each picture each time: on the phone that was the
+// busiest thread of all when it went pixel by pixel.
 void GS::decodeRect(TexEntry& e, const PixSetup& p, uint64_t texa, int u0, int v0, int u1, int v1, const uint32_t* from) const {
-    if (e.indexed) {
-        for (int v = v0; v < v1; ++v)
-            for (int u = u0; u < u1; ++u) e.idx[static_cast<size_t>(v) * p.tw + u] = static_cast<uint8_t>(readPixelAt(from, p.tpsm, p.tbp, p.tbw, u & 2047, v & 2047));
-    } else {
-        for (int v = v0; v < v1; ++v)
-            for (int u = u0; u < u1; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, nullptr, u, v, from);
+    const uint8_t* const v8 = reinterpret_cast<const uint8_t*>(from);
+    for (int v = v0; v < v1; ++v) {
+        RowMap r;
+        if (!rowMap(p.tpsm, p.tbp, p.tbw, static_cast<uint32_t>(v) & 2047, &r)) {       // a format that doesn't exist
+            for (int u = u0; u < u1; ++u) {
+                const uint32_t w = readPixelAt(from, p.tpsm, p.tbp, p.tbw, u & 2047, v & 2047);
+                if (e.indexed) e.idx[static_cast<size_t>(v) * p.tw + u] = static_cast<uint8_t>(w); else e.rgba[static_cast<size_t>(v) * p.tw + u] = w;
+            }
+            continue;
+        }
+        auto each = [&](auto* out, auto get) {
+            for (int u = u0; u < u1;) {                      // page by page
+                const uint32_t x = static_cast<uint32_t>(u), in = x & (r.pw - 1), run = std::min(static_cast<uint32_t>(u1 - u), r.pw - in);
+                const uint32_t base = r.base + (x / r.pw) * r.page;
+                const uint16_t* const off = r.off + in;
+                // (A page only wraps around the end of VRAM if the texture starts between two pages.)
+                if (((base & r.mask) & (r.page - 1)) == 0) { const uint32_t at = base & r.mask; for (uint32_t i = 0; i < run; ++i) out[i] = get(at + off[i]); }
+                else for (uint32_t i = 0; i < run; ++i) out[i] = get((base + off[i]) & r.mask);
+                out += run; u += static_cast<int>(run);
+            }
+        };
+        const uint32_t ta0 = p.ta0 << 24; const bool aem = p.aem;
+        if (e.indexed) {
+            uint8_t* const out = &e.idx[static_cast<size_t>(v) * p.tw + u0];
+            switch (p.tpsm) {
+            case PSMT8: each(out, [&](uint32_t a) { return v8[a]; }); break;
+            case PSMT4: each(out, [&](uint32_t a) { return static_cast<uint8_t>((v8[a >> 1] >> ((a & 1) * 4)) & 15); }); break;
+            case PSMT8H: each(out, [&](uint32_t a) { return v8[a * 4ull + 3]; }); break;
+            case PSMT4HL: each(out, [&](uint32_t a) { return static_cast<uint8_t>(v8[a * 4ull + 3] & 15); }); break;
+            default: each(out, [&](uint32_t a) { return static_cast<uint8_t>(v8[a * 4ull + 3] >> 4); }); break;     // PSMT4HH
+            }
+        } else {
+            uint32_t* const out = &e.rgba[static_cast<size_t>(v) * p.tw + u0];
+            switch (p.tpsm) {
+            case PSMCT32: case PSMZ32: each(out, [&](uint32_t a) { return from[a]; }); break;
+            case PSMCT24: case PSMZ24: each(out, [&](uint32_t a) { const uint32_t c = from[a] & 0xFFFFFF; return c | (aem && !c ? 0u : ta0); }); break;
+            default: each(out, [&](uint32_t a) { uint16_t c; std::memcpy(&c, v8 + a * 2ull, 2); return expand16(c, texa, true); }); break;
+            }
+        }
     }
 }
 
 void GS::decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa, const uint32_t* from) const {
-    if (!from) from = vram.data();
     const size_t n = static_cast<size_t>(p.tw) * p.th;
-    const uint32_t psm = p.tpsm;
-    if (e.indexed) {
-        e.rgba.clear(); e.rgba.shrink_to_fit();
-        e.idx.resize(n);
-        for (int v = 0; v < p.th; ++v)
-            for (int u = 0; u < p.tw; ++u) e.idx[static_cast<size_t>(v) * p.tw + u] = static_cast<uint8_t>(readPixelAt(from, psm, p.tbp, p.tbw, u & 2047, v & 2047));
-    } else {
-        e.idx.clear(); e.idx.shrink_to_fit();
-        e.rgba.resize(n);
-        for (int v = 0; v < p.th; ++v)
-            for (int u = 0; u < p.tw; ++u) e.rgba[static_cast<size_t>(v) * p.tw + u] = texelVram(p, texa, nullptr, u, v, from);
-    }
+    if (e.indexed) { e.rgba.clear(); e.rgba.shrink_to_fit(); e.idx.resize(n); }
+    else { e.idx.clear(); e.idx.shrink_to_fit(); e.rgba.resize(n); }
+    decodeRect(e, p, texa, 0, 0, p.tw, p.th, from ? from : vram.data());
 }
 
 void GS::setupPixel() {
@@ -2861,11 +3020,14 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
             if (st.tex) {
                 auto it = std::find(texPtrs.begin(), texPtrs.end(), st.tex);
                 if (it == texPtrs.end()) {
-                    const size_t n = st.tex->indexed ? st.tex->idx.size() : st.tex->rgba.size();
+                    const size_t n = st.tex->indexed ? (st.tex->idx.size() + 3) / 4 : st.tex->rgba.size();
                     if (!gpuPrims_.empty() && gpuTexels_.size() + n > kTexelBudget) { splitAt = k; break; }
                     texPtrs.push_back(st.tex); texOffs.push_back(static_cast<uint32_t>(gpuTexels_.size()));
-                    if (st.tex->indexed) gpuTexels_.insert(gpuTexels_.end(), st.tex->idx.begin(), st.tex->idx.end());
-                    else gpuTexels_.insert(gpuTexels_.end(), st.tex->rgba.begin(), st.tex->rgba.end());
+                    if (st.tex->indexed) {                       // four indices to a word
+                        const size_t at = gpuTexels_.size();
+                        gpuTexels_.resize(at + n);
+                        std::memcpy(&gpuTexels_[at], st.tex->idx.data(), st.tex->idx.size());
+                    } else gpuTexels_.insert(gpuTexels_.end(), st.tex->rgba.begin(), st.tex->rgba.end());
                     it = texPtrs.end() - 1;
                 }
                 g.texOff = texOffs[it - texPtrs.begin()]; g.texW = static_cast<uint32_t>(st.tex->w);

@@ -128,14 +128,14 @@ public:
         queued();
         return true;
     }
-    bool submitBlocks(const uint16_t* blocks, uint32_t n, const uint32_t* image) override {
+    bool submitBlocks(const uint32_t* blocks, uint32_t n, const uint32_t* image) override {
         if (!blockPipe_ || !n) return false;
         @autoreleasepool {
             Slice data, list;
             if (!put(data, nullptr, n * 256ull) || !put(list, nullptr, n * 4ull) || !openEncoder()) return false;
             uint32_t* to = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(data.buf.contents) + data.off);
             uint32_t* at = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(list.buf.contents) + list.off);
-            for (uint32_t k = 0; k < n; ++k) { std::memcpy(to + k * 64ull, image + blocks[k] * 64ull, 256); at[k] = blocks[k]; }
+            for (uint32_t k = 0; k < n; ++k) { std::memcpy(to + k * 64ull, image + (blocks[k] & 0xFFFFu) * 64ull, 256); at[k] = blocks[k]; }
             [enc_ setComputePipelineState:blockPipe_];
             [enc_ setBuffer:data.buf offset:data.off atIndex:0];
             [enc_ setBuffer:list.buf offset:list.off atIndex:2];

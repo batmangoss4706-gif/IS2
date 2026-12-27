@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    uint64_t frames = 1000000; uint32_t pad = 0; const char* ppm = nullptr; const char* ramDump = nullptr; const char* iopDump = nullptr; std::string dumpSectors; std::string recordGfx; uint64_t schedFrom = ~0ull, schedTo = 0; uint64_t watchCallFrom = 0; int spuLog = 24; const char* vramDump = nullptr; uint64_t shotEvery = 0; uint64_t gsTrace = 0;
+    uint64_t frames = 1000000; uint32_t pad = 0; const char* ppm = nullptr; const char* ramDump = nullptr; const char* iopDump = nullptr; std::string dumpSectors; std::string recordGfx; uint64_t schedFrom = ~0ull, schedTo = 0; uint64_t watchCallFrom = 0; int spuLog = 24; const char* vramDump = nullptr; uint64_t shotEvery = 0; uint64_t gsTrace = 0; const char* codes = nullptr;
     const char* wavPath = nullptr;
     uint64_t scout = 0;
     bool timeOnly = false;
@@ -215,6 +215,7 @@ int main(int argc, char** argv) {
             if (e && *e == ':') { h.mask = static_cast<uint32_t>(std::strtoul(e + 1, nullptr, 16)); holds.push_back(h); }
         }
         else if (!std::strcmp(argv[i], "--record-on-sprites")) recordSprites = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--codes")) codes = argv[i + 1];      // a .pnach file: all its codes
         else if (!std::strcmp(argv[i], "--gs-trace")) gsTrace = std::strtoull(argv[i + 1], nullptr, 10);
         else if (!std::strcmp(argv[i], "--shots")) shotEvery = std::strtoull(argv[i + 1], nullptr, 10);
         else if (!std::strcmp(argv[i], "--dump-vram")) vramDump = argv[i + 1];
@@ -350,6 +351,12 @@ int main(int argc, char** argv) {
     for (char& c : ext) c = (char)std::tolower((unsigned char)c);
     if (ext == ".iso" || ext == ".bin" || ext == ".img" || ext == ".chd" || ext == ".cso" || ext == ".zso" || ext == ".zip") {
         if (const char* rec = std::getenv("PS2_RECORD_LIKE_APP"); rec && *rec) sys.recordTo = rec;
+        if (codes) {
+            std::ifstream in(codes, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(in)), {});
+            const ps2::ModFile file = ps2::parsePnach(text);
+            for (const auto& g : file.groups) sys.modCodes.insert(sys.modCodes.end(), g.codes.begin(), g.codes.end());
+        }
         if (!sys.bootDisc(path, &err)) { std::printf("disc boot failed: %s\n", err.c_str()); return 1; }
         if (!dumpSectors.empty() && sys.disc()) {
             char* e = nullptr;

@@ -39,6 +39,7 @@ struct ContentView: View {
             }
         }
         .sheet(item: $model.report) { ShareSheet(file: $0.file).presentationDetents([.medium, .large]) }
+        .sheet(item: $model.showingMods) { ModsView(model: model, game: $0).preferredColorScheme(.dark) }
         .sheet(isPresented: $showCards) { MemoryCardsView(model: model).preferredColorScheme(.dark) }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.wentToBackground() }
@@ -80,7 +81,7 @@ struct ContentView: View {
         ZStack {
             Color.black.opacity(0.6).ignoresSafeArea()
             VStack(spacing: 14) {
-                Text("Unpacking").font(.headline)
+                Text(job.title).font(.headline)
                 Text(job.name).font(.subheadline).lineLimit(2).multilineTextAlignment(.center).foregroundStyle(.secondary)
                 if job.total > 0 {
                     ProgressView(value: min(1, Double(job.done) / Double(job.total)))
@@ -338,6 +339,64 @@ struct MemoryCardsView: View {
             }
         }
     }
+}
+
+/// A game's mods: codes to switch on and off, and patches to add.
+struct ModsView: View {
+    @ObservedObject var model: EmulatorModel
+    let game: EmulatorModel.Game
+    @Environment(\.dismiss) private var dismiss
+    @State private var files: [EmulatorModel.CodeFile] = []
+    @State private var choosing = false
+    @State private var note: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button { choosing = true } label: { Label("Add a mod", systemImage: "plus") }
+                } footer: {
+                    Text("A patch (xdelta, PPF or IPS) makes a new game next to this one; your own copy stays as it is. Codes (.pnach files) change this game while it runs. A mod that comes as a whole disc image is added like any other game.")
+                }
+                ForEach(files) { file in
+                    Section {
+                        ForEach(file.groups) { group in
+                            Toggle(isOn: Binding(
+                                get: { model.usesCodes(game, file: file.name, group: group.name) },
+                                set: { model.setCodes(game, file: file.name, group: group.name, on: $0) })) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(group.name.isEmpty ? "Codes" : group.name)
+                                    if !group.about.isEmpty { Text(group.about).font(.caption).foregroundStyle(.secondary) }
+                                }
+                            }
+                        }
+                        Button("Remove this file", role: .destructive) { model.removeCodes(game, file: file.name); refresh() }
+                    } header: { Text(file.name) }
+                }
+                if !files.isEmpty {
+                    Section {} footer: { Text("Changes count from the next time the game is started.") }
+                }
+            }
+            .navigationTitle("Mods for \(game.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+            .onAppear(perform: refresh)
+            .fileImporter(isPresented: $choosing, allowedContentTypes: [.item]) { result in
+                switch result {
+                case .success(let url):
+                    note = model.addMod(url, to: game)
+                    refresh()
+                    if note == nil && model.unpacking != nil { dismiss() }     // the work shows over the menu
+                case .failure(let error): note = "Couldn't open that file: \(error.localizedDescription)"
+                }
+            }
+            .alert("Mods", isPresented: Binding(get: { note != nil }, set: { if !$0 { note = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(note ?? "") }
+        }
+    }
+
+    private func refresh() { files = model.codeFiles(for: game) }
 }
 
 /// iOS's own sheet for sending a file.

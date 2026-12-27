@@ -2,6 +2,7 @@
 #import "CrashLog.h"
 #include "ps2core/disc.h"
 #include "ps2core/packed.h"
+#include "ps2core/mods.h"
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #import <AVFoundation/AVFoundation.h>
@@ -16,6 +17,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 // How fast the core this thread is on runs right now, in MHz: a chain of multiply-adds, three
@@ -36,6 +39,40 @@ static int CurrentPriority(void) {
     const kern_return_t r = thread_info(self, THREAD_EXTENDED_INFO, (thread_info_t)&info, &count);
     mach_port_deallocate(mach_task_self(), self);
     return r == KERN_SUCCESS ? (int)info.pth_curpri : -1;
+}
+
+// What each of the app's threads used of a core since the last call, the busiest first: "drawing 41 ee 23...".
+// (The rest of the status line only knows the emulator's own clocks. What cost the most in Budokai
+// Tenkaichi 3 was a thread that none of them looked at.)
+static std::string ThreadLoads(double secs) {
+    static std::unordered_map<uint64_t, double> before;
+    std::unordered_map<uint64_t, double> now;
+    std::vector<std::pair<double, std::string>> loads;
+    thread_act_array_t list = nullptr; mach_msg_type_number_t n = 0;
+    if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return "";
+    for (mach_msg_type_number_t i = 0; i < n; ++i) {
+        thread_basic_info_data_t b{}; mach_msg_type_number_t bn = THREAD_BASIC_INFO_COUNT;
+        thread_identifier_info_data_t d{}; mach_msg_type_number_t dn = THREAD_IDENTIFIER_INFO_COUNT;
+        if (thread_info(list[i], THREAD_BASIC_INFO, (thread_info_t)&b, &bn) == KERN_SUCCESS &&
+            thread_info(list[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&d, &dn) == KERN_SUCCESS) {
+            const double t = b.user_time.seconds + b.system_time.seconds + (b.user_time.microseconds + b.system_time.microseconds) * 1e-6;
+            now[d.thread_id] = t;
+            const auto was = before.find(d.thread_id);
+            const double share = 100 * (t - (was == before.end() ? t : was->second)) / secs;
+            if (share >= 1) {
+                thread_extended_info_data_t x{}; mach_msg_type_number_t xn = THREAD_EXTENDED_INFO_COUNT;
+                const bool named = thread_info(list[i], THREAD_EXTENDED_INFO, (thread_info_t)&x, &xn) == KERN_SUCCESS && x.pth_name[0];
+                loads.emplace_back(share, i == 0 ? "main" : named ? std::string(x.pth_name, strnlen(x.pth_name, 24)) : "other");
+            }
+        }
+        mach_port_deallocate(mach_task_self(), list[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof(thread_act_t));
+    before.swap(now);
+    std::sort(loads.begin(), loads.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::string s;
+    for (size_t k = 0; k < loads.size() && k < 9; ++k) { char b[60]; snprintf(b, sizeof b, " %s %.0f", loads[k].second.c_str(), loads[k].first); s += b; }
+    return s;
 }
 
 static NSString *ToNSString(const std::string &s) {
@@ -234,6 +271,50 @@ using ps2::AudioRing;
     return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:made.c_str() length:made.size()];
 }
 
+static std::string TextOfFile(NSString *path) {
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data || data.length > (16u << 20)) return "";
+    return std::string(static_cast<const char *>(data.bytes), data.length);
+}
+
++ (NSString *)modKindAtPath:(NSString *)path { return ToNSString(ps2::modKind(path.fileSystemRepresentation)); }
+
++ (NSString *)applyPatchAtPath:(NSString *)patch
+                        toGame:(NSString *)game
+                        folder:(NSString *)folder
+                      progress:(NS_NOESCAPE BOOL (^)(uint64_t done, uint64_t total))progress
+                         error:(NSError **)error {
+    std::string why;
+    const std::string made = ps2::applyPatch(patch.fileSystemRepresentation, game.fileSystemRepresentation, folder.fileSystemRepresentation,
+                                             [&](uint64_t done, uint64_t total) { return progress(done, total) == YES; }, &why);
+    if (made.empty()) {
+        if (error) *error = [NSError errorWithDomain:@"PS2Mobile" code:4 userInfo:@{NSLocalizedDescriptionKey: ToNSString(why)}];
+        return nil;
+    }
+    return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:made.c_str() length:made.size()];
+}
+
++ (NSArray<NSDictionary<NSString *, NSString *> *> *)codeGroupsAtPath:(NSString *)path {
+    NSMutableArray *all = [NSMutableArray array];
+    const ps2::ModFile file = ps2::parsePnach(TextOfFile(path));
+    for (const auto &g : file.groups)
+        [all addObject:@{@"name": ToNSString(g.name), @"author": ToNSString(g.author), @"about": ToNSString(g.description)}];
+    return all;
+}
+
++ (NSString *)programNumberOfDiscAtPath:(NSString *)path {
+    ps2::Disc disc;
+    std::string why;
+    if (!disc.open(path.fileSystemRepresentation, &why)) return @"";
+    ps2::Iso9660 iso(disc);
+    ps2::DiscFile cnf, exe;
+    std::vector<uint8_t> data;
+    ps2::BootInfo info;
+    if (!iso.mount(&why) || !iso.find("SYSTEM.CNF", &cnf) || !iso.readFile(cnf, &data, 64 * 1024) ||
+        !ps2::parseSystemCnf(std::string(data.begin(), data.end()), &info) || !iso.find(info.fileOnDisc, &exe) || !iso.readFile(exe, &data)) return @"";
+    return [NSString stringWithFormat:@"%08X", ps2::programCrc(data)];
+}
+
 - (BOOL)bootDiscAtPath:(NSString *)path error:(NSError **)error {
     [self stop];
     std::string why;
@@ -247,6 +328,15 @@ using ps2::AudioRing;
     CrashLogAppend("[app] new console\n");
     [self newMachine];
     _sys->recordTo = self.recordPath.length ? self.recordPath.fileSystemRepresentation : "";
+    for (NSString *file in self.codes) {
+        NSArray<NSString *> *wanted = self.codes[file];
+        const ps2::ModFile parsed = ps2::parsePnach(TextOfFile(file));
+        for (const auto &g : parsed.groups) {
+            if (![wanted containsObject:ToNSString(g.name)]) continue;
+            CrashLogAppend(("[mods] " + std::string(file.lastPathComponent.UTF8String ?: "") + ": " + (g.name.empty() ? "codes" : g.name) + "\n").c_str());
+            _sys->modCodes.insert(_sys->modCodes.end(), g.codes.begin(), g.codes.end());
+        }
+    }
     if (!_sys->bootDisc(path.fileSystemRepresentation, &why)) {
         CrashLogAppend(("boot failed: " + why + "\n").c_str());
         if (error) {
@@ -391,7 +481,7 @@ using ps2::AudioRing;
     bool cool = false; int coolBad = 0;                // every other picture, while the phone is hot
     // The GPU's share of the time, twice a second: skipping frames only helps if that is the limit.
     double gpuShare = 0, gsShare = 0, gsBusy0 = _sys->hostTimes().gs, gpuBusy0 = _sys->gpuBusySeconds(), filter0 = _display.gpuSeconds; auto gpuTime = Clock::now();
-    uint64_t energy0 = 0; double filterStat = filter0;
+    uint64_t energy0 = 0; double filterStat = filter0, all0 = 0, fast0 = 0;
     int coolFor = 0;                                   // seconds since the phone was last hot
     uint32_t tapBits = 0; int tapLeft = 0;             // short presses being held a little longer
     double mhzLow = 0, mhzHigh = 0;                    // this thread's core, measured a few times a second
@@ -537,7 +627,8 @@ using ps2::AudioRing;
                     if (energy0 && pw.task_energy >= energy0) watts = (pw.task_energy - energy0) * 1e-9 / secs;
                     energy0 = pw.task_energy;
                     const double all = double(pw.cpu_energy.total_user + pw.cpu_energy.total_system);
-                    if (all > 0) fast = 100.0 * pw.task_ptime / all;
+                    if (all > all0) fast = 100.0 * (pw.task_ptime - fast0) / (all - all0);     // of the last second
+                    all0 = all; fast0 = double(pw.task_ptime);
                 }
                 const double filter = _display.gpuSeconds;
                 int even = 0, total = 0, longest = 0;
@@ -549,8 +640,9 @@ using ps2::AudioRing;
                                                even, total, longest, _display.frameTime * 1000, CurrentPriority());
                 filterStat = filter; mhzLow = mhzHigh = 0;
                 std::string full = std::string(status) + "\nstate: " + dbg + mem;
+                full += " | threads" + ThreadLoads(secs);
                 CrashLogSetStatus(full.c_str());
-                std::string line = "[status] " + std::string(status) + "\n[status] state: " + dbg + mem + "\n";
+                std::string line = "[status] " + std::string(status) + "\n[status] state: " + full.substr(full.find("\nstate: ") + 8) + "\n";
                 CrashLogAppend(line.c_str());
                 if (const std::string stuck = _sys->stuckReport(frames); !stuck.empty()) {
                     CrashLogAppend(stuck.c_str());

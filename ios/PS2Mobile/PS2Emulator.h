@@ -85,6 +85,22 @@ NS_ASSUME_NONNULL_BEGIN
                                progress:(NS_NOESCAPE BOOL (^)(uint64_t done, uint64_t total))progress
                                   error:(NSError **)error;
 
+/// What kind of mod a file is: "xdelta", "PPF" or "IPS" (a patch for the disc), "pnach" (codes), or "".
++ (NSString *)modKindAtPath:(NSString *)path;
+/// Makes a patched disc image in a folder from the player's own game; returns the new file's path. As
+/// slow as unpacking a game. `progress`: total is 0 when it isn't known.
++ (nullable NSString *)applyPatchAtPath:(NSString *)patch
+                                 toGame:(NSString *)game
+                                 folder:(NSString *)folder
+                               progress:(NS_NOESCAPE BOOL (^)(uint64_t done, uint64_t total))progress
+                                  error:(NSError **)error;
+/// The groups of codes in a .pnach file: "name" (empty for codes outside any group), "author", "about".
++ (NSArray<NSDictionary<NSString *, NSString *> *> *)codeGroupsAtPath:(NSString *)path;
+/// The number .pnach files name a game's program by (eight hex digits), or "".
++ (NSString *)programNumberOfDiscAtPath:(NSString *)path;
+/// Codes for the next disc that is booted: a .pnach file's path and the names of the groups to use.
+@property (nonatomic, copy) NSDictionary<NSString *, NSArray<NSString *> *> *codes;
+
 /// Game ID from the disc's SYSTEM.CNF (e.g. "SLUS-20312"), or nil for a plain ELF.
 @property (nonatomic, readonly, copy, nullable) NSString *gameID;
 - (BOOL)loadBIOSData:(NSData *)data;

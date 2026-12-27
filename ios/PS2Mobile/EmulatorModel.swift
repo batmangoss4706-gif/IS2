@@ -233,8 +233,10 @@ final class EmulatorModel: ObservableObject {
         var added = Date()
         var lastPlayed: Date?
         var secondsPlayed: Double?
-        /// The app made this file itself, from a compressed one.
+        /// The app made this file itself, from a compressed one or with a patch.
         var unpacked: Bool?
+        /// Files of codes (.pnach) added to this game, and the groups in each that are switched on.
+        var codes: [String: [String]]?
 
         /// The file's name without the usual tags: "Game (USA) [v1]" -> "Game".
         var name: String {
@@ -319,6 +321,7 @@ final class EmulatorModel: ObservableObject {
     /// A compressed game being unpacked: what the menu shows meanwhile.
     struct Unpacking: Equatable {
         var name: String
+        var title = "Unpacking"
         var done: Int64 = 0
         var total: Int64 = 0
     }
@@ -346,6 +349,11 @@ final class EmulatorModel: ObservableObject {
                 continue
             }
             let scoped = url.startAccessingSecurityScopedResource()
+            if !PS2Emulator.modKind(atPath: url.path(percentEncoded: false)).isEmpty {
+                failed.append("\(url.lastPathComponent): this is a mod, not a game. Hold the game it's for on the shelf, choose Mods and add it there.")
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                continue
+            }
             if PS2Emulator.needsUnpacking(atPath: url.path(percentEncoded: false)) {
                 packed.append(url)                      // (still accessible: unpack() ends that)
                 continue
@@ -373,7 +381,7 @@ final class EmulatorModel: ObservableObject {
             game.unpacked = unpacked ? true : nil
             // The same disc imported again replaces its old entry.
             if let old = library.first(where: { $0.fileName == game.fileName && $0.gameID == game.gameID }) {
-                game.id = old.id; game.added = old.added; game.lastPlayed = old.lastPlayed; game.secondsPlayed = old.secondsPlayed
+                game.id = old.id; game.codes = old.codes; game.added = old.added; game.lastPlayed = old.lastPlayed; game.secondsPlayed = old.secondsPlayed
                 library.removeAll { $0.id == old.id }
             }
             library.append(game)
@@ -445,6 +453,137 @@ final class EmulatorModel: ObservableObject {
                 self.finishAdding(failed)
             }
         }
+    }
+
+    // MARK: Mods
+
+    /// The game whose mods are being looked at.
+    @Published var showingMods: Game?
+
+    struct CodeFile: Identifiable {
+        struct Group: Identifiable { let name, about: String; var id: String { name } }
+        let name: String
+        let groups: [Group]
+        var id: String { name }
+    }
+
+    /// In the Files app under On My iPhone › IS2 › Mods, a folder for each game.
+    private func modsFolder(_ game: Game) -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Mods").appendingPathComponent(game.gameID.isEmpty ? game.id.uuidString : game.gameID)
+    }
+
+    func codeFiles(for game: Game) -> [CodeFile] {
+        let folder = modsFolder(game)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false))) ?? []
+        return names.filter { $0.lowercased().hasSuffix(".pnach") }.sorted().map { name in
+            let groups = PS2Emulator.codeGroups(atPath: folder.appendingPathComponent(name).path(percentEncoded: false))
+            return CodeFile(name: name, groups: groups.map { group in
+                let about = [group["about"] ?? "", group["author"].map { $0.isEmpty ? "" : "By \($0)" } ?? ""].filter { !$0.isEmpty }
+                return CodeFile.Group(name: group["name"] ?? "", about: about.joined(separator: "\n"))
+            })
+        }
+    }
+
+    func usesCodes(_ game: Game, file: String, group: String) -> Bool {
+        library.first { $0.id == game.id }?.codes?[file]?.contains(group) ?? false
+    }
+
+    func setCodes(_ game: Game, file: String, group: String, on: Bool) {
+        guard let i = library.firstIndex(where: { $0.id == game.id }) else { return }
+        var codes = library[i].codes ?? [:]
+        var groups = (codes[file] ?? []).filter { $0 != group }
+        if on { groups.append(group) }
+        codes[file] = groups.isEmpty ? nil : groups
+        library[i].codes = codes.isEmpty ? nil : codes
+        saveLibrary()
+    }
+
+    func removeCodes(_ game: Game, file: String) {
+        try? FileManager.default.removeItem(at: modsFolder(game).appendingPathComponent(file))
+        if let i = library.firstIndex(where: { $0.id == game.id }) { library[i].codes?[file] = nil; saveLibrary() }
+    }
+
+    /// Where a game's file is, ready to be read; stop accessing it afterwards if `scoped`.
+    private func openFile(of game: Game) -> (url: URL, scoped: Bool)? {
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: game.bookmark, bookmarkDataIsStale: &stale) else { return nil }
+        return (url, url.startAccessingSecurityScopedResource())
+    }
+
+    /// Adds a mod to a game: codes are copied into the game's folder; a patch makes a new game out of it.
+    /// Returns what there is to say about it.
+    func addMod(_ url: URL, to game: Game) -> String? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        let path = url.path(percentEncoded: false), kind = PS2Emulator.modKind(atPath: path)
+        guard !kind.isEmpty else {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            return "\(url.lastPathComponent) isn't a mod the app knows. It can use xdelta, PPF and IPS patches, and codes in .pnach files. If it came in a ZIP or 7-Zip file, unpack that first."
+        }
+        if kind != "pnach" { return patch(game, with: url, scoped: scoped) }
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let groups = PS2Emulator.codeGroups(atPath: path)
+        guard !groups.isEmpty else { return "There are no codes in \(url.lastPathComponent)." }
+        let folder = modsFolder(game), file = folder.appendingPathComponent(url.lastPathComponent)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: file)
+            try FileManager.default.copyItem(at: url, to: file)
+        } catch { return "Couldn't add \(url.lastPathComponent): \(error.localizedDescription)" }
+        CrashLogAppend("[mods] added \(url.lastPathComponent) to \(game.fileName)\n")
+        // Codes outside any group have no switch in the file: adding them means using them.
+        if groups.contains(where: { ($0["name"] ?? "").isEmpty }) { setCodes(game, file: url.lastPathComponent, group: "", on: true) }
+        // The files are named after the program they were made for.
+        let stem = url.deletingPathExtension().lastPathComponent
+        if let range = stem.range(of: "(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}(?![0-9A-Fa-f])", options: .regularExpression), let disc = openFile(of: game) {
+            let number = PS2Emulator.programNumberOfDisc(atPath: disc.url.path(percentEncoded: false))
+            if disc.scoped { disc.url.stopAccessingSecurityScopedResource() }
+            if !number.isEmpty, stem[range].uppercased() != number {
+                return "\(url.lastPathComponent) was made for another version of this game (yours is \(number)). It's added, but it may do nothing or make the game stop."
+            }
+        }
+        return nil
+    }
+
+    /// Makes a patched copy of a game, away from the main thread, and puts it on the shelf.
+    /// Returns why it can't begin, if so.
+    private func patch(_ game: Game, with url: URL, scoped: Bool) -> String? {
+        func over() { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard unpacking == nil else { over(); return "Another game is still being worked on. Add this again when it's done." }
+        guard let disc = openFile(of: game) else {
+            over()
+            return "Couldn't find \(game.fileName). It may have been moved or deleted; import it again."
+        }
+        let folder = gamesFolder.path(percentEncoded: false), name = url.lastPathComponent
+        let stop = Stopper()
+        stopper = stop
+        unpacking = Unpacking(name: name, title: "Patching")
+        UIApplication.shared.isIdleTimerDisabled = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            var made: String?, why = ""
+            do {
+                made = try PS2Emulator.applyPatch(atPath: url.path(percentEncoded: false), toGame: disc.url.path(percentEncoded: false), folder: folder) { done, total in
+                    DispatchQueue.main.async { if self.unpacking != nil { self.unpacking = Unpacking(name: name, title: "Patching", done: Int64(done), total: Int64(total)) } }
+                    return !stop.stopped
+                }
+            } catch { why = error.localizedDescription }
+            over()
+            if disc.scoped { disc.url.stopAccessingSecurityScopedResource() }
+            let result = made, reason = why
+            DispatchQueue.main.async {
+                self.unpacking = nil
+                self.stopper = nil
+                UIApplication.shared.isIdleTimerDisabled = false
+                CrashLogAppend("[mods] \(name) on \(game.fileName): \(result == nil ? reason : "done")\n")
+                var failed: [String] = []
+                if let result {
+                    let file = URL(fileURLWithPath: result)
+                    if let problem = self.addDisc(file, unpacked: true) { failed.append(problem); try? FileManager.default.removeItem(at: file) }
+                } else if !stop.stopped { failed.append("\(name): \(reason)") }
+                self.finishAdding(failed)
+            }
+        }
+        return nil
     }
 
     /// Covers being looked up: how many are done, out of how many.
@@ -531,6 +670,9 @@ final class EmulatorModel: ObservableObject {
         }
         playing = nil
         playingSince = nil
+        let folder = modsFolder(game)
+        let codes = library.first { $0.id == game.id }?.codes ?? [:]
+        emulator.codes = Dictionary(uniqueKeysWithValues: codes.map { (folder.appendingPathComponent($0.key).path(percentEncoded: false), $0.value) })
         bootDisc(url: url)
         if inGame { playing = game.id; playingSince = Date(); marksRunning(true) }
     }

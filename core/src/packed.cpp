@@ -303,9 +303,10 @@ struct Lzma {
 };
 
 // LZMA2: chunks, each with its own sizes and resets.
-void lzma2(ByteIn& in, Window& out, uint64_t total) {
-    Lzma z(in, out);
-    z.resetState();
+void lzma2(ByteIn& in, Window& out, uint64_t total, Lzma* going = nullptr) {
+    Lzma fresh(in, out);
+    Lzma& z = going ? *going : fresh;
+    if (!going) z.resetState();
     const uint64_t until = out.total + total;
     while (out.total < until) {
         const uint8_t c = in.next();
@@ -941,6 +942,72 @@ bool lzmaBlock(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen) {
     try { ByteIn i(in, inLen); Window w(out, outLen); Lzma z(i, w); z.resetState(); z.startCoder(); z.run(outLen); return w.total == outLen; }
     catch (const Damaged&) { return false; }
 }
+
+struct XzSections::State {
+    ByteIn in{nullptr, 0};
+    std::unique_ptr<Window> window; std::unique_ptr<Lzma> z;
+    uint8_t* to = nullptr; size_t room = 0, taken = 0;       // taken: how far of the window was handed out
+    void hand(const uint8_t* buf, size_t end) {
+        const size_t n = end - taken;
+        if (n > room) throw Damaged{};
+        if (n) std::memcpy(to, buf + taken, n);
+        to += n; room -= n; taken = end;
+    }
+};
+XzSections::XzSections() = default;
+XzSections::~XzSections() = default;
+
+bool XzSections::next(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen) {
+    try {
+        size_t at = 0;
+        if (!s_) {                                           // the stream's header and the block's
+            static const uint8_t magic[6] = {0xFD, '7', 'z', 'X', 'Z', 0};
+            if (inLen < 24 || std::memcmp(in, magic, 6)) return false;
+            const size_t head = (in[12] + 1u) * 4;
+            size_t p = 14;
+            const uint8_t flags = in[13];
+            if (!in[12] || 12 + head > inLen || (flags & 3)) return false;
+            for (int k = 6; k < 8; ++k) if ((flags >> k) & 1) { while (p < 12 + head && (in[p] & 128)) ++p; ++p; }     // sizes, if given
+            if (p + 3 > 12 + head || in[p] != 0x21 || in[p + 1] != 1 || in[p + 2] > 40) return false;
+            const uint32_t d = in[p + 2];
+            const uint64_t dict = d == 40 ? 0xFFFFFFFFull : (2ull | (d & 1)) << (d / 2 + 11);
+            if (dict > (1u << 28)) return false;
+            s_ = std::make_unique<State>();
+            State* const s = s_.get();
+            s->window = std::make_unique<Window>(static_cast<size_t>(std::max<uint64_t>(dict, 64 << 10)), [s](const uint8_t* b, size_t n) { s->hand(b, n); s->taken = 0; });
+            s->z = std::make_unique<Lzma>(s->in, *s->window);
+            s->z->resetState();
+            at = 12 + head;
+        }
+        s_->in.p = in + at; s_->in.end = in + inLen; s_->in.past = 0;
+        s_->to = out; s_->room = outLen;
+        const uint64_t before = s_->window->total;
+        lzma2(s_->in, *s_->window, outLen, s_->z.get());
+        s_->hand(s_->window->buf, s_->window->pos);
+        return s_->window->total - before == outLen && !s_->room;
+    } catch (const Damaged&) { return false; }
+}
+
+PlainFile::PlainFile(const std::string& path, bool create, bool change) {
+#ifdef _WIN32
+    f_ = openFile(path, create ? L"w+b" : change ? L"r+b" : L"rb");
+#else
+    f_ = std::fopen(path.c_str(), create ? "w+b" : change ? "r+b" : "rb");
+#endif
+    if (f_) size_ = fileLength(f_);
+}
+PlainFile::~PlainFile() { if (f_) std::fclose(f_); }
+bool PlainFile::read(uint64_t off, uint8_t* out, size_t n) {
+    at_ = ~0ull;
+    return f_ && seekTo(f_, off) && std::fread(out, 1, n, f_) == n;
+}
+bool PlainFile::write(uint64_t off, const uint8_t* d, size_t n) {
+    if (!f_ || (off != at_ && !seekTo(f_, off)) || std::fwrite(d, 1, n, f_) != n) { at_ = ~0ull; return false; }
+    at_ = off + n; size_ = std::max(size_, at_);
+    return true;
+}
+bool PlainFile::close() { std::FILE* f = f_; f_ = nullptr; return f && std::fclose(f) == 0; }
+void removePlainFile(const std::string& path) { removeFile(path); }
 
 bool lz4Block(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen) {
     size_t i = 0, o = 0;

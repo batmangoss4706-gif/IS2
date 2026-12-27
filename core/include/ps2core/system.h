@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include "ps2core/mods.h"
 #include "ps2core/bus.h"
 #include "ps2core/gs.h"
 #include "ps2core/vu.h"
@@ -62,6 +63,10 @@ public:
 
     // Opens a game disc image (.iso or .bin), reads SYSTEM.CNF and loads the
     // game's main executable from the disc. The disc stays open for later reads.
+    // Codes that change the game's memory (see mods.h). Set them before bootDisc: those for the start are
+    // written right after the program is loaded, the others also at every vblank.
+    std::vector<ModCode> modCodes;
+    uint32_t programCrc() const { return programCrc_; }     // of the disc's boot program, as PCSX2 counts it
     bool bootDisc(const std::string& imagePath, std::string* error);
     // Not empty: the next disc that is booted is recorded there (Disc::startRecording), at most 112 MB in parts of 28.
     std::string recordTo;
@@ -653,6 +658,8 @@ private:
     std::vector<UserCall> userCalls_;
     uint64_t cyclesInFrame_ = 0, vblanks_ = 0;
     bool vblankStartFired_ = false;
+    uint32_t programCrc_ = 0;
+    void writeCodes(bool start);
     static constexpr uint32_t kInterruptStack = 0x80018000u;   // top of the kernel's own stack, for handlers
     static constexpr uint32_t kTrampoline = 0x80001000u;   // kernel RAM the game never uses
     std::string lineBuf_;

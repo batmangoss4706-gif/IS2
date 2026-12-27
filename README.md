@@ -16,6 +16,8 @@ so it needs no StikDebug, no debugger tricks, and works on iOS 26.
   and unpacks games in `.zip`, `.7z` and `.gz` files,
   reads the ISO9660 file system, finds the boot file in `SYSTEM.CNF`, and loads the
   game's main program from the disc. The image is read on demand, never loaded whole.
+- **Mods:** patches (`.xdelta`, `.ppf`, `.ips`) make a new disc from your own copy of a game, and codes in
+  `.pnach` files change a game while it runs: hold a game on the shelf and choose Mods.
 - **The full set of R5900 128-bit multimedia (MMI) instructions.**
 - **Kernel calls done in C++** for program start-up (SetupThread, SetupHeap, FlushCache, Exit).
 - **iPhone app:** picture display, on-screen D-pad/buttons, Bluetooth controllers

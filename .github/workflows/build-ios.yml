@@ -29,6 +29,7 @@ jobs:
           python3 tests/make_test_iso.py plain.iso tests/bin/disctest.elf
           zip -q packed.zip plain.iso && zip -q -0 stored.zip plain.iso && gzip -k plain.iso
           ./build/packed_unit plain.iso packed.zip stored.zip plain.iso.gz
+          ./build/mods_unit
           ./build/ipu_unit tests/data/ipu_a.m2v tests/data/ipu_a.rgb 96 64
           ./build/ipu_unit tests/data/ipu_b.m2v tests/data/ipu_b.rgb 96 64
           ./build/ps2run tests/bin/cputest.elf | grep -v '^Loaded\|^Program\|^instructions' > got.txt

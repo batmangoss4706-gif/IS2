@@ -40,4 +40,31 @@ bool inflateBlock(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen);
 bool lz4Block(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen);
 bool lzmaBlock(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen);
 
+// An .xz stream that arrives in pieces, each to be unpacked by itself while the dictionary goes on
+// from one to the next (what xdelta3 does with the parts of its patches). False on damaged data.
+class XzSections {
+public:
+    XzSections(); ~XzSections();
+    bool next(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen);
+private:
+    struct State; std::unique_ptr<State> s_;
+};
+
+// A file by its path (UTF-8) and 64-bit positions, on every platform.
+class PlainFile {
+public:
+    // create: a new, empty file; change: an existing one, to be written to as well.
+    PlainFile(const std::string& path, bool create, bool change = false);
+    ~PlainFile();
+    PlainFile(const PlainFile&) = delete; PlainFile& operator=(const PlainFile&) = delete;
+    bool ok() const { return f_ != nullptr; }
+    uint64_t size() const { return size_; }
+    bool read(uint64_t off, uint8_t* out, size_t n);
+    bool write(uint64_t off, const uint8_t* d, size_t n);
+    bool close();                                            // false: the last bytes didn't fit
+private:
+    std::FILE* f_ = nullptr; uint64_t size_ = 0, at_ = ~0ull;
+};
+void removePlainFile(const std::string& path);
+
 } // namespace ps2

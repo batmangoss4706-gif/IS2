@@ -304,6 +304,7 @@ struct RoomView: View {
                              isOut: out == game.id, open: { open(game, $0) })
                         .contextMenu {
                             Button { open(game, .zero) } label: { Label("Play", systemImage: "play") }
+                            Button { model.showingMods = game } label: { Label("Mods", systemImage: "puzzlepiece.extension") }
                             Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
                             if CoverFinder.problem(with: CoverFinder.address) == nil {
                                 Button { model.findCovers(for: [game], replace: true, tell: false) } label: { Label("Look up cover", systemImage: "arrow.down.circle") }

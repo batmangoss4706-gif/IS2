@@ -155,6 +155,7 @@ bool System::applyExec() {
     cpu_.gpr[28].lo = sext(e.gp);
     cpu_.gpr[29].lo = sext(Bus::kRamSize - 0x10);
     resetKernel(true);
+    if (!modCodes.empty()) { writeCodes(true); writeCodes(false); }          // the program may be the one they are for
     return true;
 }
 

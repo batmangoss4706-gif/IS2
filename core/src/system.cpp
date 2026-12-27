@@ -113,6 +113,7 @@ bool System::bootDisc(const std::string& path, std::string* error) {
 
     bootArgs_ = {info.bootPath};
     if (!loadElf(elf, &why)) { bootArgs_.clear(); return bad(info.fileOnDisc + ": " + why); }
+    programCrc_ = ps2::programCrc(elf);
 
     disc_ = std::move(disc);
     iso_ = std::move(iso);
@@ -128,7 +129,23 @@ bool System::bootDisc(const std::string& path, std::string* error) {
                   disc_->isRaw() ? ", raw BIN" : "", *disc_->packedFormat() ? ", inside " : "", disc_->packedFormat());
     emit(buf);
     emit("Booting " + info.bootPath + (info.videoMode.empty() ? "" : " (" + info.videoMode + ")") + "\n");
+    if (!modCodes.empty()) {
+        emit("[mods] " + std::to_string(modCodes.size()) + " codes\n");
+        writeCodes(true); writeCodes(false);
+    }
     return true;
+}
+
+void System::writeCodes(bool start) {
+    static constexpr uint32_t kIopRam = 2u << 20;
+    ModMemory m;
+    m.at = [this](bool iop, uint32_t addr, uint32_t len) -> uint8_t* {
+        addr &= 0x1FFFFFFF;
+        if (iop) return iopk_ && addr + len <= kIopRam ? iopk_->ram(addr, len) : nullptr;
+        return addr + len <= Bus::kRamSize ? bus_.ram.data() + addr : nullptr;
+    };
+    m.changing = [this](bool iop, uint32_t addr, uint32_t len) { if (!iop) bus_.noteRamWrite(addr & 0x1FFFFFFF, len); };
+    runCodes(modCodes, start, m);
 }
 
 namespace {
@@ -213,6 +230,7 @@ StopReason System::runFrame() {
         }
         if (!vblankStartFired_ && cyclesInFrame_ >= kVBlankStartCycle) {
             vblankStartFired_ = true;
+            if (!modCodes.empty()) writeCodes(false);
             gsCsr_ |= 1u << 3;                              // VSINT
             gsCsr_ ^= 1u << 13;                             // FIELD: a new one starts
             if (!(gsImr_ & (1u << 11))) intcStat_ |= 1;     // GS interrupt for VSync, unless masked

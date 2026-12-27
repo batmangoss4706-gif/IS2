@@ -392,3 +392,29 @@ were compared on 500,000 random programs (VU_VERIFY) without a difference.
 Homebrew that runs: wLaunchELF, Open PS2 Loader 1.1 and 1.2 (own disc, pad, sound and hard disk drivers), the demos in
 PSI-Rockin/ps2demos. They showed two faults: a flip to a picture drawn earlier was never shown (still
 screens stayed black), and reading GS_CSR in a loop cost a thread hand-over each time.
+
+## Budokai Tenkaichi 3, and mods (27 Dec)
+
+A log of a fight: 30 pictures a second to begin with, the GPU busy for 80-130 % of the time, 2.5 W for the
+processor although the emulator's own clocks added up to a fraction of a core.
+
+- **The thread nobody looked at.** With `PS2_WORKERS=1` the desktop runner uses the same threads as the phone.
+  The one that prepares drawing (`renderLoop`) turned out to be the busiest of all: textures sent anew for each
+  picture were decoded pixel by pixel. They go row by row from tables now (`decodeRect`): -65 % on that thread.
+  The log's status line lists every thread's share of a core ("threads drawing 41 ee 23 ..."), and "fast cores"
+  is about the last second only.
+- **Strips.** The game copies its screen in strips 32 pixels wide, from one buffer to the one right behind it in
+  memory. The margin added to the texels a strip reads reached into that next buffer, so each strip had to wait
+  for the one before it: 16 jobs for the GPU, each with a copy of the pages. `texRegion` now works out exactly the
+  texels a sprite reads. Alpha written where a 24-bit depth is read is no conflict either (`layoutHazard`, `apart`).
+- **Blur steps** (a few sprites up to 256x256 that read what was just drawn) go to the compute kernel in one
+  encoder instead of a render pass each. Render passes from menu to fight: 68,824 -> 32,001.
+- **Small palettes** (8x2 pixels) go into VRAM on the GPU's side, a quarter of a block at a time; each used to
+  stop the CPU until the GPU was done. **Palette textures** are sent as bytes instead of words.
+- **Page hashes** (is this texture the one from before?) 64 bytes at a step.
+
+Checked with `tools/gpu_emu` (raster, defer and shuffle on): Tenkaichi 3 from start to fight, five Midnight Club 3
+recordings, Crash and Colossus: 232 pictures, none different.
+
+Mods: `mods.cpp` applies xdelta (VCDIFF with lzma, djw or no second compression), PPF and IPS patches to a copy of
+the player's own disc, and runs .pnach codes at every vblank. Mods that come as whole discs need nothing.

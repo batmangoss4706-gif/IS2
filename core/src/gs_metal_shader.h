@@ -201,8 +201,9 @@ inline uint texelVram(device const uint* mem, device const GpuState& p, device c
 }
 // A decoded texel (GS::texelFast); indexed formats go through the palette.
 inline uint texelDecoded(device const uint* texels, device const GpuState& p, device const uint* pal, int u, int v) {
-    const uint t = texels[p.texOff + uint(min(v, p.th - 1)) * p.texW + uint(min(u, p.tw - 1))];   // a region clamp can reach past the texture
-    if (!(p.flags & kFeatures & kTexIndexed)) return t;
+    const uint at = uint(min(v, p.th - 1)) * p.texW + uint(min(u, p.tw - 1));   // a region clamp can reach past the texture
+    if (!(p.flags & kFeatures & kTexIndexed)) return texels[p.texOff + at];
+    const uint t = (texels[p.texOff + (at >> 2)] >> ((at & 3u) * 8u)) & 255u;    // palette indices: four to a word
     const uint tpsm = (p.fmt >> 16) & 255u;
     const bool four = tpsm == PSMT4 || tpsm == PSMT4HL || tpsm == PSMT4HH;
     return pal[four ? (((p.fmt >> 24) * 16 + t) & 255u) : t];
@@ -516,9 +517,10 @@ kernel void copyPages(device const uint4* from [[buffer(0)]], device uint4* to [
     const uint at = pages[gid >> 9] * 512u + (gid & 511u);
     to[at] = from[at];
 }
-// Puts uploaded 256-byte blocks where they belong in VRAM.
+// Puts uploaded 256-byte blocks where they belong in VRAM: the quarters of each that bits 16-19 name.
 kernel void copyBlocks(device const uint4* data [[buffer(0)]], device uint4* vram [[buffer(1)]],
                        device const uint* blocks [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
-    vram[blocks[gid >> 4] * 16u + (gid & 15u)] = data[gid];
+    const uint block = blocks[gid >> 4], part = gid & 15u;
+    if (((block >> (16u + (part >> 2))) & 1u) != 0u) vram[(block & 0xFFFFu) * 16u + part] = data[gid];
 }
 )MSL";

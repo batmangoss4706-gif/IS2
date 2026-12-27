@@ -26,6 +26,7 @@ namespace ps2 {
 enum ThreadRole { kHelperThread = 0, kGsRenderThread = 42, kGsThread = 44, kVuThread = 45, kEeThread = 46 };
 inline void promoteThread([[maybe_unused]] ThreadRole role = kHelperThread) {
 #if defined(__APPLE__)
+    pthread_setname_np(role == kEeThread ? "ee" : role == kVuThread ? "vu1" : role == kGsThread ? "gs" : role == kGsRenderThread ? "drawing" : "helper");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     if (role == kHelperThread) return;
     sched_param sp{};
