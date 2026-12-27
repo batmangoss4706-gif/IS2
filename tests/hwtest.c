@@ -155,6 +155,19 @@ int main(void) {
       unsigned wrong = 0, out = 0; while (out < 2600 && moved[2 * out]) ++out;
       for (unsigned i = 0; i < out; ++i) if (moved[2 * i] != i + 1 || moved[2 * i + 1] != ~(u64)(i + 1)) ++wrong;
       SHOW("the block moved: wrong quadwords", wrong + (out < 2000)); }
+    // The chain is over (END is still in CHCR). A plain copy started by setting only STR, as RenderWare does, is
+    // that copy and nothing more, although the mode still says "chain".
+    { for (unsigned i = 0x400; i < 0x440; ++i) spr[i] = 0;
+      for (unsigned i = 0; i < 16; ++i) moved[i] = 0;
+      spr[0x400] = 0x5555;
+      spr[0x404] = 1 | 1u << 28; spr[0x405] = (unsigned)(unsigned long)&moved[4]; spr[0x408] = 0x6666;     // looks like a tag
+      spr[0x40C] = 7u << 28;
+      SHOW("the END tag stays in CHCR", REG32(0x1000D000) >> 28 == 7);
+      REG32(0x1000D080) = 0x1100; REG32(0x1000D010) = (unsigned)(unsigned long)moved; REG32(0x1000D020) = 1;
+      REG32(0x1000D000) |= 0x100;
+      while (REG32(0x1000D000) & 0x100) {}
+      volatile u64* got = moved;
+      SHOW("a plain copy after a chain", got[0] == 0x5555 && !got[2] && !got[4]); }
     // The same without anyone taking it out: it runs over itself and ends.
     REG32(0x1000D480) = 0; dma(0x1000D400, from, 1500, 0x100);
     while (REG32(0x1000D400) & 0x100) {}

@@ -405,7 +405,7 @@ __attribute__((always_inline)) inline void VU::lower(uint32_t op, uint32_t& next
         case 0x64: if (ft) for (int c = 0; c < 4; ++c) if (field(mask, c)) vf[ft][c] = p; break;   // MFP
         case 0x68: setVi(it, readTop ? readTop() : 0); break;                  // XTOP
         case 0x69: setVi(it, readItop ? readItop() : 0); break;                // XITOP
-        case 0x6C: fKick(static_cast<uint32_t>(viS(is)) * 16); break;   // XGKICK
+        case 0x6C: holdKick(static_cast<uint32_t>(viS(is)) * 16); break;   // XGKICK
         // EFU (result in P after a latency)
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A:
         case 0x7C: case 0x7D: case 0x7E: {
@@ -563,6 +563,7 @@ uint64_t VU::runVerify(uint32_t start, uint64_t maxInstr) {
 
 // Lets everything in flight land before the unit goes idle.
 void VU::settle() {
+    sendKick();
     for (int i = 0; i < 64 && (pendingFlags_ || qWait_ || pWait_); ++i) tickDelays();
     if (flagsStale_) resolveFlags();
     for (InFlight& f : flight_) f = InFlight{};
@@ -611,6 +612,7 @@ uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
             if (br) { takeBranch = true; branchTo = target; }
         }
         if (!upperNop) commit(up);
+        if (kickHeld_ == 2) kickHeld_ = 1; else if (kickHeld_) sendKick();
         tickDelays();
         ++count;
         if (__builtin_expect(trace, 0)) {

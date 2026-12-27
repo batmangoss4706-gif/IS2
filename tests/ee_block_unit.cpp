@@ -10,6 +10,7 @@
 //
 // Prints speed figures for both engines on the same code at the end.
 #include "ps2core/ee.h"
+#include "ps2core/vu.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -156,6 +157,63 @@ uint32_t randomOp(uint32_t at, uint32_t textLo, uint32_t textHi) {
 
 double secondsSince(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+// VU1's XGKICK: the packet leaves after the next instruction pair, wherever that pair is, in both engines.
+long testKicks() {
+    constexpr uint32_t kNop = 0x8000033Cu, kUp = 0x000002FFu, kEnd = 0x400002FFu;
+    auto kick = [](int is) { return 0x800006FCu | uint32_t(is) << 11; };
+    auto isw = [](int it, int is, int at) { return 5u << 25 | 8u << 21 | uint32_t(it) << 16 | uint32_t(is) << 11 | (uint32_t(at) & 0x7FF); };
+    auto iaddiu = [](int it, int is, uint32_t n) { return 8u << 25 | uint32_t(it) << 16 | uint32_t(is) << 11 | n; };
+    auto branch = [](int skip) { return 0x20u << 25 | (uint32_t(skip) & 0x7FF); };
+    auto ibne = [](int it, int is, int skip) { return 0x29u << 25 | uint32_t(it) << 16 | uint32_t(is) << 11 | (uint32_t(skip) & 0x7FF); };
+    struct Sent { uint32_t at; uint32_t word; bool operator==(const Sent& o) const { return at == o.at && word == o.word; } };
+    std::vector<uint8_t> code(16384), data(16384);
+    auto runIt = [&](const std::vector<std::pair<uint32_t, uint32_t>>& prog, bool fast) {
+        for (size_t k = 0; k < code.size() / 8; ++k) {
+            const uint32_t w[2] = {k < prog.size() ? prog[k].second : kNop, k < prog.size() ? prog[k].first : kEnd};
+            std::memcpy(&code[k * 8], w, 8);
+        }
+        std::fill(data.begin(), data.end(), uint8_t(0));
+        VU v(code.data(), 16384, data.data(), 16384);
+        v.allowLazyFlags = true;
+        v.useFast = fast;
+        std::vector<Sent> sent;
+        v.onXgkick = [&](uint32_t a) { uint32_t w; std::memcpy(&w, &data[a & 0x3FF0], 4); sent.push_back({a, w}); };
+        v.run(0, 5000);
+        return sent;
+    };
+    long bad = 0, n = 0;
+    auto expect = [&](const char* what, const std::vector<std::pair<uint32_t, uint32_t>>& prog, const std::vector<Sent>& want) {
+        for (int fast = 0; fast < 2; ++fast) { ++n; if (!(runIt(prog, fast) == want)) { ++bad; std::printf("kick, %s, %s: wrong\n", what, fast ? "translated" : "interpreter"); } }
+    };
+    const std::pair<uint32_t, uint32_t> one{kUp, iaddiu(1, 0, 1)}, two{kUp, iaddiu(2, 0, 2)}, at{kUp, iaddiu(3, 0, 5)};
+    expect("store right after", {one, two, at, {kUp, kick(3)}, {kUp, isw(1, 0, 5)}, {kUp, isw(2, 0, 5)}, {kEnd, kNop}, {kUp, kNop}}, {{80, 1}});
+    expect("store in the last pair", {one, two, at, {kEnd, kick(3)}, {kUp, isw(1, 0, 5)}, {kUp, isw(2, 0, 5)}}, {{80, 1}});
+    expect("in the last pair", {one, two, at, {kEnd, kNop}, {kUp, kick(3)}, {kUp, isw(2, 0, 5)}}, {{80, 0}});
+    expect("in a delay slot", {one, two, at, {kUp, branch(3)}, {kUp, kick(3)}, {kUp, isw(2, 0, 5)}, {kUp, kNop}, {kUp, isw(1, 0, 5)}, {kUp, isw(2, 0, 5)}, {kEnd, kNop}, {kUp, kNop}}, {{80, 1}});
+    expect("two in a row", {one, two, at, {kUp, isw(1, 0, 5)}, {kUp, kick(3)}, {kUp, kick(0)}, {kUp, isw(2, 0, 0)}, {kUp, isw(1, 0, 0)}, {kEnd, kNop}, {kUp, kNop}}, {{80, 1}, {0, 2}});
+    std::mt19937 rnd(4711);
+    for (int c = 0; c < 20000; ++c) {
+        std::vector<std::pair<uint32_t, uint32_t>> prog;
+        const int len = 6 + int(rnd() % 60);
+        for (int k = 0; k < len; ++k) {
+            uint32_t lo = kNop;
+            const int a = 1 + int(rnd() % 3), b = int(rnd() % 4);
+            switch (rnd() % 8) {
+            case 0: case 1: lo = kick(b); break;
+            case 2: case 3: lo = isw(a, b, int(rnd() % 6)); break;
+            case 4: case 5: lo = iaddiu(a, b, rnd() % 4); break;
+            case 6: if (k + 8 < len && !prog.empty() && (prog.back().second >> 25) != 0x20 && (prog.back().second >> 25) != 0x29) lo = rnd() % 2 ? branch(1 + int(rnd() % 5)) : ibne(a, b, 1 + int(rnd() % 5)); break;
+            default: break;
+            }
+            prog.push_back({kUp, lo});
+        }
+        if ((prog.back().second >> 25) == 0x20 || (prog.back().second >> 25) == 0x29) prog.back().second = kNop;
+        ++n;
+        if (!(runIt(prog, false) == runIt(prog, true)) && ++bad <= 5) std::printf("kick, random program %d: the engines differ\n", c);
+    }
+    std::printf("VU1 packets: %ld checks, %ld wrong\n", n, bad);
+    return bad;
 }
 } // namespace
 
@@ -315,6 +373,8 @@ int main(int argc, char** argv) {
                     (unsigned long long)b.cpu.blockStats.loopsSkipped, (unsigned long long)b.cpu.blockStats.itersSkipped);
         fails += loopFails;
     }
+
+    fails += testKicks();
 
     // Speed: long runs from the same states (errors and wild jumps just keep going).
     g_dataOnly = true;

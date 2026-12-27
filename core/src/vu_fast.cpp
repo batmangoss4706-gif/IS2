@@ -75,9 +75,10 @@ struct VuFast {
         uint8_t q = 0, p = 0;                                  // cycles until Q / P land
         uint8_t clip = 0, mac = 0;                             // bit a-1: a CLIP / flag-setting op was issued a cycles ago (1..3)
         uint8_t viReg = 0;                                     // integer register whose previous value a branch would see (0: none)
+        bool kick = false;                                     // an XGKICK was the last thing: it goes out after the first pair
         uint16_t late = 0;                                     // results under way that this code has to wait for (index into `lates`)
         uint64_t key(uint32_t pc) const {
-            return pc | (uint64_t(q) << 16) | (uint64_t(p) << 24) | (uint64_t(clip) << 32) | (uint64_t(mac) << 36) | (uint64_t(viReg) << 40) | (uint64_t(late) << 44);
+            return pc | (uint64_t(q) << 16) | (uint64_t(p) << 24) | (uint64_t(clip) << 32) | (uint64_t(mac) << 36) | (uint64_t(viReg) << 40) | (uint64_t(late) << 44) | (uint64_t(kick) << 60);
         }
     };
     struct Link { uint32_t pc; Shape shape; };
@@ -418,10 +419,8 @@ HANDLER(hJump) {
 }
 HANDLER(hEnd) { X::fast(c).left -= op->n; c->fEndPc(op->raw); STOP }
 HANDLER(hSlowExit) { VuFast& f = X::fast(c); f.toSlow = true; f.slowAt = f.cur->links[op->link]; STOP }
-HANDLER(hKick) {
-    c->fKick(static_cast<uint32_t>(viAt(c, op->s)) * 16);
-    GO(op + 1)
-}
+HANDLER(hHoldKick) { c->holdKick(static_cast<uint32_t>(viAt(c, op->s)) * 16); GO(op + 1) }
+HANDLER(hSendKick) { c->sendKick(); GO(op + 1) }
 
 
 // ---- handler tables ----
@@ -790,6 +789,7 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
 #ifdef VU_FAST_STATS
     add(statCount); out.back().raw = 0;
 #endif
+    bool kick = sh.kick;                                       // an XGKICK in the pair before this one
     for (int k = 0; k < n; ++k) {
         const Dec& d = p[k];
         // The new Q or P is there by now. (WAITQ, or a second division, holds up the whole pair: the upper half
@@ -899,7 +899,7 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
                 case 0x64: if (it && m) { add(h1<Splat>, vfOff(it), X::p, 0, mo); newVec(0); } break;
                 case 0x68: if (it & 15) add(h1<Top>, viOff(it)); break;
                 case 0x69: if (it & 15) add(h1<Itop>, viOff(it)); break;
-                case 0x6C: add(hKick, 0, viOff(is)); break;
+                case 0x6C: add(hHoldKick, 0, viOff(is)); break;
                 case 0x7B: break;                              // WAITP: done above
                 case 0x40: add(h1<Slow>, 0, 0, 0, 0, 0, lo); newVec(15); break;
                 case 0x42: case 0x43: add(h1<Slow>, 0, 0, 0, 0, 0, lo); break;
@@ -950,7 +950,13 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
             upperOp(upperReads ? d.lDst : -1);
         }
         clean[0] = 15;
+        // (Two in a row: issuing the second sends the first.)
+        const bool kicks = !d.loi && (d.lo >> 25) == 0x40 && (d.lo & 0x7FF) == 0x6FC;
+        if (kick && !kicks) add(hSendKick);
+        kick = kicks;
     }
+    ex.kick = kick && !ends;
+    if (kick && ends) add(hSendKick);
     if (ends) {
         if (qLand >= 0) add(h1<Land>, X::q, X::qp);
         if (pLand >= 0) add(h1<Land>, X::p, X::pp);
@@ -1071,6 +1077,7 @@ uint64_t VU::runFast(uint32_t start, uint64_t maxInstr) {
         FlushToZero ftz;
         f.enter(*this, f.block(*this, start & (codeSize_ - 8), VuFast::Shape{}));
     }
+    if (kickHeld_) { if (f.toSlow) kickHeld_ = 1; else sendKick(); }
     uint64_t count = maxInstr - static_cast<uint64_t>(std::max<int64_t>(f.left, 0));
     qWait_ = pWait_ = 0; viBackupAge_ = 0; viBackupReg_ = -1;
     if (f.toSlow) {

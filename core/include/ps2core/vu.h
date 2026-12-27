@@ -132,6 +132,12 @@ private:
 public:                                              // called by the handlers
     void lowerSlow(uint32_t op);
     void fKick(uint32_t addr);
+    // XGKICK starts sending one instruction later: the pair after it can still finish the packet (Ratchet writes the
+    // tag's "last one" there). 2: just issued, 1: goes out after the next pair.
+    void holdKick(uint32_t addr) { sendKick(); kickAt_ = addr; kickHeld_ = 2; }
+    void sendKick() { if (kickHeld_) { kickHeld_ = 0; fKick(kickAt_); } }
+    int kickHeld_ = 0;
+    uint32_t kickAt_ = 0;
     void fEndPc(uint32_t pc);
     void fStopPc(uint32_t link);
 private:

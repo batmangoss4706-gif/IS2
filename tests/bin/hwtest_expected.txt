@@ -22,6 +22,8 @@ tags in the scratchpad: 1
 a big block moved through the scratchpad: wrong quadwords: 0
 both wait: 1
 the block moved: wrong quadwords: 0
+the END tag stays in CHCR: 1
+a plain copy after a chain: 1
 a big one into the scratchpad ends: 1
 waits at its tag: 1
 goes on when it is changed: 1

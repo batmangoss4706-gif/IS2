@@ -285,9 +285,13 @@ void System::dmaStart(int ch) {
             }
             if (skip && inBlock == block) c.madr += skip * 16;    // the last one's gap counts too
         };
+        // As with the other chains: data left over from an END tag (still in CHCR) is the end of it. RenderWare
+        // starts plain copies by setting only STR; after a chain (Vice City's animations) the mode is still
+        // "chain", and going on from there read tags where there were none.
+        const bool over = c.qwc && (((c.chcr >> 28) & 7) == 7 || ((c.chcr >> 31) & 1 && ((c.chcr >> 7) & 1)));
         copyOut(c.qwc);
         c.qwc = 0;
-        if (mode == 1) {
+        if (mode == 1 && !over) {
             // Destination chain: tags in the scratchpad say where the data after them goes.
             // CNTS (0) also moves the stall address, CNT (1) doesn't, END (7) stops.
             ++dmaStats_.fromSprChains;
