@@ -697,6 +697,7 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
     std::vector<uint32_t> pcs;
     int branchAt = -1;
     bool ends = false;
+    int64_t leaveTo = -1;
     for (uint32_t pc = start;; pc = nextPc(v, pc)) {
         const Dec d = decode(v, pc);
         const bool slot = branchAt >= 0 && branchAt == static_cast<int>(p.size()) - 1;    // delay slot
@@ -705,7 +706,10 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
             break;                                            // the next block starts here and goes to the interpreter
         }
         if ((slot || ends) && d.branch != Dec::none) return slow();
-        if ((slot || d.branch != Dec::none) && d.ebit) return slow();
+        // An end that is a jump as well (Hulk): the pair after it is the last, and the next start is at the target.
+        const bool leaves = d.ebit && d.branch == Dec::jump && (d.lo >> 25) == 0x20 && !slot;
+        if (leaves) leaveTo = branchTarget(v, d, pc);
+        if ((slot || d.branch != Dec::none) && d.ebit && !leaves) return slow();
         p.push_back(d); pcs.push_back(pc);
         if (slot || ends) break;
         if (d.ebit) { ends = true; continue; }
@@ -713,7 +717,7 @@ const Op* VuFast::translate(VU& v, uint32_t start, const Shape& sh) {
         if (static_cast<int>(p.size()) >= kMaxPairs - 2) break;
     }
     const int n = static_cast<int>(p.size());
-    const uint32_t after = nextPc(v, pcs.back());
+    const uint32_t after = leaveTo >= 0 ? static_cast<uint32_t>(leaveTo) : nextPc(v, pcs.back());
     const Dec* br = branchAt >= 0 ? &p[branchAt] : nullptr;
     const uint32_t target = br && br->branch != Dec::reg ? branchTarget(v, *br, pcs[branchAt]) : 0;
 
