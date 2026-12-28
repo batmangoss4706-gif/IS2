@@ -442,6 +442,25 @@ that way (Crash 100 % to 27 %, Ratchet to 20 %, Colossus' cutscenes to 30 %: "pr
 stayed there after the hint was switched off. No log from before it has a single such second. Fixed priorities
 (`promoteThread`) don't have that problem.
 
+## Shared faults from the user's game reports (28 Dec)
+
+- **Mipmaps** (`GS::mipLevel`): the smaller copies of a texture were never used, so games that stream textures in small
+  copies first (Hulk, Ratchet) showed whatever lay in memory where the large one goes. `mip_unit`.
+- **Q in packed ST** waits for the next packed RGBAQ, and is 1 at each GIFtag. Jak's shadows.
+- **Frame skip** left out parts of buffers that a game makes from the main picture (Colossus' light): brightness jumped.
+  Such a buffer is now left out as a whole or not at all.
+- **Memory card on the wire** (`rawcard.cpp`): Colossus brings its own card driver, which talks to the card through SIO2
+  and never asks `MemoryCards`. It gets an 8 MB card of its own, `.card.ps2` in the card's folder. Checked through its
+  driver (finds, reads, erases, writes); not with a save made in the game.
+- **VU0 programs** go through the same translator as VU1's (`vu0_fast.cpp`); VU1 programs that end in a jump too (Hulk).
+- **Macro instructions that keep flags** have handlers. Their first version turned denormal results into zero, which only
+  `ee_block_unit` noticed (10 of 200000 cases; no recording did). It now checks each such instruction by itself, with flags.
+
+Two runs of Colossus differ in a few bytes of memory: the time of day. Hold the clock still before comparing.
+
+Open: Vice City (SLUS-20552) stops after its films (IOP calls 0x65686579, 0x65686578, black picture); Hulk's films, with
+"Original disc speed" on, have not been measured without it.
+
 ## Achievements (27 Dec)
 
 `achievements.cpp` wraps rcheevos' rc_client: signing in, the running game's set (looked at once a frame, only on the
