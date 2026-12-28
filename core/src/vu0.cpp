@@ -195,7 +195,7 @@ void EE::vu0Macro(uint32_t op) {
     auto arith = [&](Kind kind, Src src, bool toAcc) {
         float b[4];
         for (int k = 0; k < 4; ++k)
-            b[k] = src == kVec ? T[k] : src == kBc ? T[bc] : src == kQ ? v.q : v.i;
+            b[k] = src == kVec ? T[k] : src == kBc ? T[bc] : ps2operand(src == kQ ? v.q : v.i);
         float r[4];
         for (int k = 0; k < 4; ++k) {
             switch (kind) {

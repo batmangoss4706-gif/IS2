@@ -215,6 +215,68 @@ long testKicks() {
     std::printf("VU1 packets: %ld checks, %ld wrong\n", n, bad);
     return bad;
 }
+// Every COP2 macro instruction and 128-bit one with a handler, alone, on numbers with many zeros, denormals and
+// huge ones among them; in blocks that keep the MAC and status flags the flags have to be right as well.
+long testMacro(Machine& a, Machine& b) {
+    std::vector<uint32_t> heads;
+    for (uint32_t f = 0; f < 0x32; ++f) heads.push_back(f);
+    for (uint32_t i = 0; i < 0x33; ++i) if (i != 0x23 && i != 0x27) heads.push_back((i >> 2) << 6 | 0x3C | (i & 3));
+    static const uint32_t mmi[] = {0x09 | 0x10 << 6, 0x09 | 0x1C << 6, 0x09 | 0x1F << 6, 0x09 | 0x13 << 6, 0x08 | 0x02 << 6, 0x08 | 0x03 << 6,
+                                   0x08 | 0x07 << 6, 0x28 | 0x03 << 6, 0x28 | 0x07 << 6, 0x28 | 0x1A << 6, 0x30 | 0x03 << 6, 0x30 | 0x04 << 6};
+    const uint32_t base = 0x00190000u;
+    long n = 0, bad = 0;
+    for (int flags = 0; flags < 2; ++flags) {
+        a.cpu.vu0FlagsRead = b.cpu.vu0FlagsRead = flags;
+        b.cpu.flushBlocks();
+        for (size_t h = 0; h < heads.size() + 12; ++h) {
+            long wrong = 0;
+            for (int c = 0; c < 3000; ++c) {
+                const uint32_t rt = r64() % 32, rs = r64() % 32, rd = r64() % 8 ? r64() % 32 : 0;
+                const uint32_t mask = r64() % 2 ? 15u : static_cast<uint32_t>(r64() % 16);
+                uint32_t op;
+                if (h >= heads.size()) op = 0x1Cu << 26 | rs << 21 | rt << 16 | rd << 11 | mmi[h - heads.size()];
+                else op = 0x12u << 26 | (16u | mask) << 21 | rt << 16 | rs << 11 | heads[h] | (heads[h] < 0x3C ? rd << 6 : 0);
+                const uint32_t code[3] = {op, 31u << 21 | 8u, 0};                 // op; jr ra; nop
+                for (uint32_t i = 0; i < 3; ++i) {
+                    std::memcpy(a.bus.ram.data() + base + 4 * i, &code[i], 4);
+                    std::memcpy(b.bus.hostPointer(base + 4 * i, 4), &code[i], 4);
+                }
+                randomState(a.cpu, base, base + 0x100);
+                static const uint32_t odd[] = {0, 0x80000000u, 1, 0x807FFFFFu, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u, 0xFFFFFFFFu, 0x00800000u, 0x80800000u, 0x4F000000u, 0xCF000000u};
+                for (int i = 1; i < 32; ++i) for (int k = 0; k < 4; ++k) if (r64() % 6 == 0) std::memcpy(&a.cpu.vu0.vf[i][k], &odd[r64() % 12], 4);
+                for (int k = 0; k < 4; ++k) if (r64() % 6 == 0) std::memcpy(&a.cpu.vu0.acc[k], &odd[r64() % 12], 4);
+                if (r64() % 3 == 0) std::memcpy(&a.cpu.vu0.q, &odd[r64() % 12], 4); else a.cpu.vu0.q = 1.5f;
+                if (r64() % 3 == 0) std::memcpy(&a.cpu.vu0.i, &odd[r64() % 12], 4); else a.cpu.vu0.i = -2.25f;
+                a.cpu.vu0.mac = r64() & 0xFFFF; a.cpu.vu0.status = r64() & 0xFFF;
+                a.cpu.gpr[31].lo = base + 0x80;
+                a.cpu.pc = base; a.cpu.nextPc = base + 4;
+                a.cpu.requestStop(StopReason::None); b.cpu.requestStop(StopReason::None);
+                a.cpu.errorMessage.clear(); b.cpu.errorMessage.clear();
+                copyState(a.cpu, b.cpu);
+                const EE::VU0 was = a.cpu.vu0;
+                const uint32_t k = b.cpu.runOneBlock();
+                for (uint32_t i = 0; i < k; ++i) { a.cpu.requestStop(StopReason::None); a.cpu.errorMessage.clear(); a.cpu.run(1); }
+                ++n;
+                std::string why;
+                bool ok = same(a.cpu, b.cpu, why);
+                if (ok && flags && (a.cpu.vu0.mac != b.cpu.vu0.mac || a.cpu.vu0.status != b.cpu.vu0.status)) { ok = false; why = "vu0 flags"; }
+                if (!ok && ++wrong <= 2) {
+                    std::printf("macro %08x (flags %d): %s\n", op, flags, why.c_str());
+                    auto line = [](const char* what, const float* v) { uint32_t u[4]; std::memcpy(u, v, 16); std::printf("    %-9s %08x %08x %08x %08x\n", what, u[0], u[1], u[2], u[3]); };
+                    line("s", was.vf[rs]); line("t", was.vf[rt]); line("acc", was.acc);
+                    line("d", a.cpu.vu0.vf[rd]); line("d fast", b.cpu.vu0.vf[rd]); line("t", a.cpu.vu0.vf[rt]); line("t fast", b.cpu.vu0.vf[rt]);
+                    line("acc", a.cpu.vu0.acc); line("acc fast", b.cpu.vu0.acc);
+                    std::printf("    mac %x/%x status %x/%x\n", a.cpu.vu0.mac, b.cpu.vu0.mac, a.cpu.vu0.status, b.cpu.vu0.status);
+                }
+            }
+            bad += wrong;
+        }
+    }
+    a.cpu.vu0FlagsRead = b.cpu.vu0FlagsRead = false;
+    b.cpu.flushBlocks();
+    std::printf("vector instructions: %ld checks, %ld mismatches\n", n, bad);
+    return bad;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -375,6 +437,7 @@ int main(int argc, char** argv) {
     }
 
     fails += testKicks();
+    fails += testMacro(a, b);
 
     // Speed: long runs from the same states (errors and wild jumps just keep going).
     g_dataOnly = true;

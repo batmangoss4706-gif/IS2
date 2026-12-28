@@ -381,7 +381,7 @@ template <VOp K, bool Bc, bool Full> struct VArithF { BODY {
         const V4 acc = operand4(rd<U4>(e, X::vacc)), p = a * b;
         if constexpr (K == vMadd) r = acc + p; else r = acc - p;
     }
-    put4<Full>(e, op, (U4)operand4((U4)r));
+    put4<Full>(e, op, result4(r));
     U4 m; std::memcpy(&m, kFields[op->imm], 16);
     const U4 zero = (U4)(r == V4{0.f, 0.f, 0.f, 0.f}) & m, minus = (U4)((SI4)(U4)r >> 31) & ~zero & m, w = {8, 4, 2, 1};
     const uint32_t mac = lanesOr((zero & w) | (minus & (w << 4)));
