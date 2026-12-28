@@ -1024,15 +1024,22 @@ bool GS::autoSkipped() {
         lastSkipped_ = skipFrame_;
         skipFrame_ = !lastSkipped_ && behind.load(std::memory_order_relaxed);
         ++framesSeen; framesSkipped += skipFrame_;
-        fromMain_.clear();
+        for (size_t i = 0; i < fromMain_.size();) {                          // (not used that way for a while)
+            if ((fromMain_[i] += 0x10000u) >> 16 > 8) { fromMain_[i] = fromMain_.back(); fromMain_.pop_back(); } else ++i;
+        }
+    }
+    if (!skipFrame_ && p.fbp == mainFbp_) return false;                       // most of it
+    // What is made from the main scene (glow, blur, how bright it is) is known from the frames before. All of it is
+    // left out as well, also what is drawn there from elsewhere: Shadow of the Colossus lets its glow fade a little
+    // and adds the new picture's every frame. Only the fading was done, and the light went dark and came back
+    // whenever the phone fell behind.
+    auto made = [&](uint32_t bp) { for (uint32_t& f : fromMain_) if ((f & 0xFFFF) == bp) return &f; return static_cast<uint32_t*>(nullptr); };
+    if (mainFbp_ != ~0u && p.fbp != mainFbp_ && p.fbp != shownFbp_ && p.tme && (p.tbp == mainFbp_ || made(p.tbp))) {
+        if (uint32_t* f = made(p.fbp)) *f = p.fbp;
+        else if (fromMain_.size() < 32) fromMain_.push_back(p.fbp);
     }
     if (!skipFrame_) return false;
-    if (p.fbp == mainFbp_ || p.fbp == shownFbp_) return true;
-    if (p.tme && (p.tbp == mainFbp_ || std::find(fromMain_.begin(), fromMain_.end(), p.tbp) != fromMain_.end())) {
-        if (std::find(fromMain_.begin(), fromMain_.end(), p.fbp) == fromMain_.end()) fromMain_.push_back(p.fbp);
-        return true;
-    }
-    return false;
+    return p.fbp == mainFbp_ || p.fbp == shownFbp_ || made(p.fbp);
 }
 
 void GS::enqueuePrim(uint32_t type, const Vertex* v) {

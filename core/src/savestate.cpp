@@ -25,6 +25,7 @@ void EE::snapshot(Snap& s) {
 }
 
 void VU::snapshot(Snap& s) {
+    if (s.saving()) leaveFast(); else midway_ = false;
     s.io(vf, vi, acc, q, p, i, r, status, mac, clip, pc_, hitLimit_, hold_, portions_, lastV_, lastM_, flagsStale_);
     s.io(qPending_, pPending_, qWait_, pWait_, flight_, ring_, cyc_, pendingFlags_, viBackupReg_, viBackupAge_, viBackupOld_, kickHeld_, kickAt_);
     if (s.loading()) { codeChanged(); fFlagsValid_ = false; }

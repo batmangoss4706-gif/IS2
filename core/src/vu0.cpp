@@ -86,7 +86,7 @@ void EE::cop2Move(uint32_t rs, uint32_t rt, uint32_t rd, uint32_t op) {
         uint32_t val;
         if (rd < 16) val = v.vi[rd];
         else switch (rd) {
-            case 16: val = v.status; break;
+            case 16: val = v.status; vu0StatusRead = true; break;
             case 17: val = v.mac; break;
             case 18: val = v.clip; break;
             case 20: val = v.r & 0x7FFFFF; break;

@@ -17,6 +17,7 @@ namespace ps2 {
 
 class Snap;
 struct VuFast;                                                    // translated microprograms (vu_fast.cpp)
+struct VuFast0;                                                   // the same for VU0 (vu0_fast.cpp)
 
 class VU {
 public:
@@ -32,8 +33,8 @@ public:
     // The same in portions, for a program that works together with the EE while both run: what is under
     // way (branches, results on their way) is kept in between. False once the end flag was reached.
     // toMbit: also come back after an instruction with the M bit (it lets a waiting EE go on).
-    bool begin(uint32_t pc, uint64_t maxInstr) { portions_ = true; hold_ = Hold{}; fFlagsValid_ = false; runSlow(pc, maxInstr); return hitLimit_; }
-    bool goOn(uint64_t maxInstr, bool toMbit) { hold_.toMbit = toMbit; runSlow(pc_, maxInstr); return hitLimit_; }
+    bool begin(uint32_t pc, uint64_t maxInstr);
+    bool goOn(uint64_t maxInstr, bool toMbit);
     bool atMbit() const { return hold_.toMbit; }    // that is why it came back
     void stop();                                    // give the program up
     // Is it in a loop that does nothing but look at integer registers, which nothing but the EE can change?
@@ -60,6 +61,7 @@ public:
     // microcode tests the sticky status bits, MAC/status are worked out only when read.
     bool allowLazyFlags = false;
     bool useFast = true;                            // translated microprograms (needs allowLazyFlags)
+    bool wantSticky = false;                        // VU0: the EE looks at the status bits that stay: every result's count
     // Registers and pipeline state, for graphics recordings.
     void saveState(std::string& out) const;
     bool loadState(const char*& p, const char* end);
@@ -78,7 +80,7 @@ private:
     bool portions_ = false;
     void settle();
     // MAC/status results are only worked out when some loaded microcode can read them.
-    bool codeScanned_ = false, macUsed_ = true, lazy_ = false;
+    bool codeScanned_ = false, macUsed_ = true, lazy_ = false, stickyUsed_ = false;
     // Lazy flags: the last FMAC result that landed, turned into MAC/status when read.
     float lastV_[4] = {}; uint32_t lastM_ = 0; bool flagsStale_ = false;
     void resolveFlags();
@@ -130,8 +132,11 @@ private:
     // ---- translated microprograms (vu_fast.cpp) ----
     friend struct VuFastAccess;
     friend struct VuFast;
+    friend struct VuFast0Access;
+    friend struct VuFast0;
     uint64_t runSlow(uint32_t pc, uint64_t maxInstr);
     uint64_t runFast(uint32_t pc, uint64_t maxInstr);
+    uint64_t runFast0(uint32_t pc, uint64_t maxInstr);
 #ifdef VU_VERIFY
     uint64_t runVerify(uint32_t pc, uint64_t maxInstr);
 #endif
@@ -147,8 +152,14 @@ public:                                              // called by the handlers
     uint32_t kickAt_ = 0;
     void fEndPc(uint32_t pc);
     void fStopPc(uint32_t link);
+    void fStopPc0(uint32_t link);
+    uint32_t fHandOver();
+    uint32_t fHandOver0();
+    void leaveFast();                                // VU0, in the middle of a program: the interpreter goes on with it
 private:
     std::shared_ptr<VuFast> fast_;
+    std::shared_ptr<VuFast0> fast0_;
+    bool midway_ = false;                            // VU0: a translated program has stopped between two blocks
     bool fCodeSeen_ = false, fFlagsValid_ = false;
     alignas(16) uint32_t fMask_[16][4] = {};         // field masks, by the instruction's xyzw bits
     alignas(16) float fTmp_[4] = {}, fSink_[4] = {};

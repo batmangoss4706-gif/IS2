@@ -1014,6 +1014,7 @@ void System::runVu0Micro(uint32_t pc) {
     }
     const bool together = std::find(vu0Together_.begin(), vu0Together_.end(), pc) != vu0Together_.end();
     vu0Registers(true);
+    vu0Micro_->wantSticky = cpu_.vu0StatusRead;
     bool goesOn = vu0Micro_->begin(pc, together ? 16 : kAtOnce), parked = false;
     for (uint64_t n = 16; together && goesOn && n < kBeforeWaiting && !(parked = vu0Micro_->onlyWaits()); n += 16) goesOn = vu0Micro_->goOn(16, false);
     vu0Registers(false);

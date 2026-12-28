@@ -30,6 +30,20 @@
 #include <immintrin.h>
 #endif
 
+// This file is compiled twice: as it is for VU1, and by vu0_fast.cpp for VU0, whose handlers have its smaller data
+// memory and its adder built in.
+#ifndef VU_UNIT
+#define VU_UNIT 1
+#endif
+#if VU_UNIT == 0
+#define VuFast VuFast0
+#define VuFastAccess VuFast0Access
+#define fast_ fast0_
+#define runFast runFast0
+#define fStopPc fStopPc0
+#define fHandOver fHandOver0
+#endif
+
 // Handlers pass the accumulator and two constants along in vector registers and end in a
 // tail call. Clang guarantees that with musttail, GCC does it whenever it optimises. On
 // Windows (other calling convention) and in debug builds a plain loop calls them instead.
@@ -192,7 +206,7 @@ VU_INLINE v4f maxMin(v4f a, v4f b, bool wantMax) {             // sign-magnitude
     return wantMax ? sel((v4u)(ka >= kb), a, b) : sel((v4u)(ka <= kb), a, b);
 }
 VU_INLINE uint8_t* qwAt(VU* c, uint8_t* data, const Op* op) {  // data memory at vi[s] * 16 + imm (bytes)
-    return data + (((static_cast<uint32_t>(viAt(c, op->s)) << 4) + static_cast<uint32_t>(op->imm)) & 0x3FF0u);
+    return data + (((static_cast<uint32_t>(viAt(c, op->s)) << 4) + static_cast<uint32_t>(op->imm)) & (VU_UNIT ? 0x3FF0u : 0xFF0u));
 }
 VU_INLINE uint32_t orLanes(v4u v) {
 #if defined(__ARM_NEON)
@@ -209,6 +223,21 @@ VU_INLINE uint32_t orLanes(v4u v) {
 enum { kAdd, kSub, kMul, kMadd, kMsub, kMax, kMin };
 // Splat: the second operand is one field (or Q / I) copied to all lanes. Acc: result goes
 // to ACC. Full: all four fields. Raw: an operand may hold exponent 255.
+#if VU_UNIT == 0
+// The adder keeps one bit below the larger number's last (fpu::add, four at a time). The lost bits matter: tri-Ace's
+// games decode their data with them.
+VU_INLINE v4f addExact(v4f a, v4f b) {
+    const v4i d = (v4i)(((v4u)a >> 23) & 255u) - (v4i)(((v4u)b >> 23) & 255u);
+    auto keep = [](v4i apart) {                                // how many bits go: apart - 1, all of them from 24 on
+        v4i n = apart - 1;
+        n &= ~(n >> 31);
+        const v4i far = n > 23;
+        n = (n & ~far) | (far & 31);
+        return (v4u)v4i{-1, -1, -1, -1} << (v4u)n;
+    };
+    return (v4f)((v4u)a & keep(-d)) + (v4f)((v4u)b & keep(d));
+}
+#endif
 template <int Kind, bool Splat, bool Acc, bool Full, bool Raw> struct Fmac {
     BODY {
         v4f s = ldv(at(c, op->s)), t = Splat ? splatAt(at(c, op->t)) : ldv(at(c, op->t));
@@ -216,11 +245,25 @@ template <int Kind, bool Splat, bool Acc, bool Full, bool Raw> struct Fmac {
         if (Kind >= kMax) v = maxMin(s, t, Kind == kMax);
         else {
             if (Raw) { s = huge(s, kp, kn); t = huge(t, kp, kn); }
+#if VU_UNIT == 0
+            if (Kind == kMul) v = s * t;
+            else if (Kind == kAdd) v = addExact(s, t);
+            else if (Kind == kSub) v = addExact(s, -t);
+            else {
+                const v4f a = huge(acc, kp, kn);
+                v4f p = s * t;
+                if (Kind == kMsub) p = -p;
+                v = addExact(a, p);
+                if (__builtin_expect(orLanes((v4u)(((v4u)p & 0x7FFFFFFFu) >= 0x7F7FFFFFu)) != 0, 0))      // a product that is too big: one by one
+                    for (int k = 0; k < 4; ++k) v[k] = fpu::held(fpu::madd(fpu::asBits(a[k]), fpu::asBits(s[k]), fpu::asBits(t[k]), Kind == kMsub ? fpu::kSign : 0));
+            }
+#else
             if (Kind == kAdd) v = s + t;
             else if (Kind == kSub) v = s - t;
             else if (Kind == kMul) v = s * t;
             else if (Kind == kMadd) v = acc + s * t;
             else v = acc - s * t;
+#endif
             v = huge(v, kp, kn);
         }
         if (Acc) acc = Full ? v : sel((v4u)ldv(at(c, op->m)), v, acc);
@@ -393,7 +436,12 @@ __attribute__((noinline)) const Op* resolveJump(VU* c, const Op* op) {
 // Rare cases in handlers of their own, so the usual ones need no stack frame.
 __attribute__((noinline)) HANDLER(hLinkA) { GO(resolve(c, op, false)) }
 __attribute__((noinline)) HANDLER(hLinkB) { GO(resolve(c, op, true)) }
-__attribute__((noinline)) HANDLER(hLimit) { c->fStopPc(op->link + (cond ? 1 : 0)); STOP }
+__attribute__((noinline)) HANDLER(hLimit) {
+    VuFast& f = X::fast(c);
+    f.slowAt = f.cur->links[op->link + (cond ? 1 : 0)];        // (VU0 goes on from there)
+    c->fStopPc(op->link + (cond ? 1 : 0));
+    STOP
+}
 HANDLER(hGoto) {
     if (__builtin_expect((X::fast(c).left -= op->n) <= 0, 0)) { cond = 0; GIVE_TO(hLimit) }
     const Op* t = op->a;
@@ -413,7 +461,12 @@ HANDLER(hCond) {
 }
 HANDLER(hJump) {
     X::fast(c).left -= op->n;
-    if (__builtin_expect(X::fast(c).left <= 0, 0)) { c->fStopPc(~0u); STOP }
+    if (__builtin_expect(X::fast(c).left <= 0, 0)) {
+        VuFast& f = X::fast(c);
+        f.slowAt = f.cur->links[op->link]; f.slowAt.pc = X::jump(c);
+        c->fStopPc(~0u);
+        STOP
+    }
     const Op* t = resolveJump(c, op);
     GO(t)
 }
@@ -1033,6 +1086,7 @@ void VuFast::enter(VU& v, const Op* op) {
 }
 
 // ---- the parts that belong to VU ----
+#if VU_UNIT
 void VU::fKick(uint32_t addr) {
     if (!onXgkick) return;
     const uint64_t mode = FlushToZero::get();
@@ -1042,8 +1096,10 @@ void VU::fKick(uint32_t addr) {
 }
 
 void VU::fEndPc(uint32_t pc) { pc_ = pc; }
+#endif
 void VU::fStopPc(uint32_t link) { hitLimit_ = true; pc_ = link == ~0u ? fJump_ : fast_->cur->links[link].pc; }
 
+#if VU_UNIT
 void VU::lowerSlow(uint32_t op) {
     const uint64_t mode = FlushToZero::get();
     FlushToZero::set(FlushToZero::normal(mode));
@@ -1052,6 +1108,40 @@ void VU::lowerSlow(uint32_t op) {
     FlushToZero::set(mode);
 }
 
+#endif
+
+// The state between two translated blocks (`slowAt`), as the interpreter keeps it. Returns where it carries on.
+uint32_t VU::fHandOver() {
+    VuFast& f = *fast_;
+    const VuFast::Shape sh = f.slowAt.shape;
+    const bool flagsKept = VU_UNIT || macUsed_;                // VU0: as in the interpreter, not if no program looks at them
+    qWait_ = sh.q; pWait_ = sh.p;
+    int ahead = 0;
+    for (int a = 1; a <= 3; ++a) {
+        FlagSlot& sl = ring_[(cyc_ - static_cast<uint32_t>(a)) & 3];
+        sl = FlagSlot{};
+        const bool cl = (sh.clip >> (a - 1)) & 1, mc = (sh.mac >> (a - 1)) & 1;
+        if (!cl && !mc) continue;
+        sl.used = true;
+        if (cl) { sl.clip = true; sl.clipValue = static_cast<uint32_t>(fClip_ >> (6 * ahead)) & 0xFFFFFF; ++ahead; }
+        if (mc && flagsKept) { sl.mac = true; float v[4]; std::memcpy(v, fFlags_[a], 16); macOf(v, fFlags_[a][4], sl.macValue, sl.statusBits); }
+        ++pendingFlags_;
+    }
+    clip = static_cast<uint32_t>(fClip_ >> (6 * ahead)) & 0xFFFFFF;
+    if (flagsKept) { std::memcpy(lastV_, fFlags_[0], 16); lastM_ = fFlags_[0][4]; resolveFlags(); }
+    viBackupAge_ = 0; viBackupReg_ = -1;
+    if (sh.viReg) { viBackupReg_ = sh.viReg; viBackupAge_ = 2; }
+    for (InFlight& fl : flight_) fl = InFlight{};
+    for (const VuFast::Late& l : f.lates[sh.late]) {
+        InFlight& fl = flight_[(cyc_ - l.age) & 3];
+        if (l.w.reg) fl.w[fl.w[0].reg ? 1 : 0] = l.w;
+        if (l.vi) fl.vi = l.vi;
+    }
+    fFlagsValid_ = false;
+    return f.slowAt.pc;
+}
+
+// VU0 (`start` ~0): goes on with a program where it stopped.
 uint64_t VU::runFast(uint32_t start, uint64_t maxInstr) {
     if (!fast_) {
         fast_ = std::make_shared<VuFast>();
@@ -1062,56 +1152,42 @@ uint64_t VU::runFast(uint32_t start, uint64_t maxInstr) {
     if (!fCodeSeen_) { f.selectImage(*this); fCodeSeen_ = true; }
     vf[0][0] = vf[0][1] = vf[0][2] = 0; vf[0][3] = 1.0f; vi[0] = 0;
     hitLimit_ = false;
-    fClip_ = clip;
-    if (!fFlagsValid_) {                                       // MAC came from elsewhere: a result that has these flags
-        for (int c = 0; c < 4; ++c) {
-            const uint32_t z = (mac >> (3 - c)) & 1, s = (mac >> (7 - c)) & 1, o = (mac >> (15 - c)) & 1;
-            fFlags_[0][c] = (s << 31) | (z ? 0u : o ? 0x7F7FFFFFu : 0x3F800000u);
+    const bool fresh = VU_UNIT || start != ~0u;
+    if (fresh) {
+        fClip_ = clip;
+        if (!fFlagsValid_) {                                   // MAC came from elsewhere: a result that has these flags
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t z = (mac >> (3 - c)) & 1, s = (mac >> (7 - c)) & 1, o = (mac >> (15 - c)) & 1;
+                fFlags_[0][c] = (s << 31) | (z ? 0u : o ? 0x7F7FFFFFu : 0x3F800000u);
+            }
+            fFlags_[0][4] = 15;
+            fFlagsValid_ = true;
         }
-        fFlags_[0][4] = 15;
-        fFlagsValid_ = true;
     }
     f.left = static_cast<int64_t>(maxInstr);
     f.toSlow = false;
     {
         FlushToZero ftz;
-        f.enter(*this, f.block(*this, start & (codeSize_ - 8), VuFast::Shape{}));
+        f.enter(*this, fresh ? f.block(*this, start & (codeSize_ - 8), VuFast::Shape{}) : f.block(*this, f.slowAt.pc, f.slowAt.shape));
     }
     if (kickHeld_) { if (f.toSlow) kickHeld_ = 1; else sendKick(); }
     uint64_t count = maxInstr - static_cast<uint64_t>(std::max<int64_t>(f.left, 0));
+#if VU_UNIT == 0
+    midway_ = hitLimit_ && !f.toSlow;
+    if (midway_) { totalInstr += count; return count; }
+#endif
     qWait_ = pWait_ = 0; viBackupAge_ = 0; viBackupReg_ = -1;
     if (f.toSlow) {
-        // Hand the state over to the interpreter: it carries on from this block.
-        const VuFast::Shape sh = f.slowAt.shape;
-        qWait_ = sh.q; pWait_ = sh.p;
-        int ahead = 0;
-        for (int a = 1; a <= 3; ++a) {
-            FlagSlot& sl = ring_[(cyc_ - static_cast<uint32_t>(a)) & 3];
-            sl = FlagSlot{};
-            const bool cl = (sh.clip >> (a - 1)) & 1, mc = (sh.mac >> (a - 1)) & 1;
-            if (!cl && !mc) continue;
-            sl.used = true;
-            if (cl) { sl.clip = true; sl.clipValue = static_cast<uint32_t>(fClip_ >> (6 * ahead)) & 0xFFFFFF; ++ahead; }
-            if (mc) { sl.mac = true; float v[4]; std::memcpy(v, fFlags_[a], 16); macOf(v, fFlags_[a][4], sl.macValue, sl.statusBits); }
-            ++pendingFlags_;
-        }
-        clip = static_cast<uint32_t>(fClip_ >> (6 * ahead)) & 0xFFFFFF;
-        std::memcpy(lastV_, fFlags_[0], 16); lastM_ = fFlags_[0][4]; resolveFlags();
-        if (sh.viReg) { viBackupReg_ = sh.viReg; viBackupAge_ = 2; }
-        for (InFlight& fl : flight_) fl = InFlight{};
-        for (const VuFast::Late& l : f.lates[sh.late]) {
-            InFlight& fl = flight_[(cyc_ - l.age) & 3];
-            if (l.w.reg) fl.w[fl.w[0].reg ? 1 : 0] = l.w;
-            if (l.vi) fl.vi = l.vi;
-        }
-        fFlagsValid_ = false;
+        const uint32_t pc = fHandOver();
         totalInstr += count;
-        return count + runSlow(f.slowAt.pc, maxInstr - count);
+        return count + runSlow(pc, maxInstr - std::min(count, maxInstr - 1));
     }
     clip = static_cast<uint32_t>(fClip_) & 0xFFFFFF;
-    float last[4]; std::memcpy(last, fFlags_[0], 16);
-    uint32_t st; macOf(last, fFlags_[0][4], mac, st);
-    status = (status & 0xFF0) | st | (st << 6);
+    if (VU_UNIT || macUsed_) {
+        float last[4]; std::memcpy(last, fFlags_[0], 16);
+        uint32_t st; macOf(last, fFlags_[0][4], mac, st);
+        status = (status & 0xFF0) | st | (st << 6);
+    }
     totalInstr += count;
     return count;
 }

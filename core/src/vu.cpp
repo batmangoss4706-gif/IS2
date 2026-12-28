@@ -500,6 +500,7 @@ void VU::scanCode() {
         if (op7 == 0x14 || ((op7 == 0x16 || op7 == 0x17) && (imm & 0xFC0))) sticky = true;   // FSEQ sees every bit
     }
     lazy_ = allowLazyFlags && macUsed_ && !sticky;
+    stickyUsed_ = sticky;
 }
 
 void VU::lowerOnce(uint32_t op, uint32_t& nextPc, bool& branched) { lower(op, nextPc, branched); }
@@ -512,6 +513,63 @@ uint64_t VU::run(uint32_t start, uint64_t maxInstr) {
     if (useFast && !off && allowLazyFlags && codeSize_ == 16384 && !traceOut) return runFast(start, maxInstr);
     fFlagsValid_ = false;
     return runSlow(start, maxInstr);
+}
+
+bool VU::begin(uint32_t start, uint64_t maxInstr) {
+    static const bool off = std::getenv("PS2_VU0_FAST") && *std::getenv("PS2_VU0_FAST") == '0';     // for comparisons
+    portions_ = true; hold_ = Hold{};
+    midway_ = false;
+    fFlagsValid_ = false;                                      // the EE's own vector instructions leave flags too
+    if (!codeScanned_) { scanCode(); usesKnown_.assign(codeSize_ / 8, 0); uses_.resize(codeSize_ / 8); }
+    // (Translated, only the last result's flags are worked out, not all that ever were.)
+    if (off || traceOut || stickyUsed_ || wantSticky) { runSlow(start, maxInstr); return hitLimit_; }
+#ifdef VU_VERIFY
+    // Test builds: in the interpreter as well; both must leave the same state.
+    static uint64_t runs = 0, bad = 0;
+    std::string before, sa, sb; saveState(before);
+    std::string d0(reinterpret_cast<char*>(data_), dataSize_);
+    const uint64_t na = runSlow(start, maxInstr);
+    const bool limitA = hitLimit_;
+    std::string da(reinterpret_cast<char*>(data_), dataSize_); saveState(sa);
+    std::memcpy(data_, d0.data(), dataSize_);
+    const char* p0 = before.data(); loadState(p0, p0 + before.size());
+    portions_ = true; hold_ = Hold{};
+    const uint64_t nb = runFast0(start, maxInstr);
+    constexpr size_t kept = sizeof vf + sizeof vi + sizeof acc + 4 * sizeof(float) + 4 * sizeof(uint32_t);      // up to pc
+    constexpr size_t stAt = sizeof vf + sizeof vi + sizeof acc + 4 * sizeof(float);
+    saveState(sb);
+    for (std::string* s : {&sa, &sb}) { uint32_t v; std::memcpy(&v, &(*s)[stAt], 4); v &= ~0x3C0u; std::memcpy(&(*s)[stAt], &v, 4); }
+    if (!limitA) {
+        ++runs;
+        if (na != nb || hitLimit_ || std::memcmp(da.data(), data_, dataSize_) != 0 || sa.compare(0, kept, sb, 0, kept) != 0) {
+            size_t at = 0; while (at < kept && sa[at] == sb[at]) ++at;
+            if (++bad <= 20) std::fprintf(stderr, "[verify] VU0 run %llu pc %04X: %llu / %llu pairs, state differs at %zu\n", (unsigned long long)runs, start, (unsigned long long)na, (unsigned long long)nb, at);
+        }
+        if (runs % 20000 == 0) std::fprintf(stderr, "[verify] VU0: %llu runs, %llu differ\n", (unsigned long long)runs, (unsigned long long)bad);
+    }
+#else
+    runFast0(start, maxInstr);
+#endif
+    if (!hitLimit_) { portions_ = false; hold_ = Hold{}; }
+    return hitLimit_;
+}
+
+bool VU::goOn(uint64_t maxInstr, bool toMbit) {
+    if (midway_ && !toMbit) {
+        runFast0(~0u, maxInstr);
+        if (!hitLimit_) { portions_ = false; hold_ = Hold{}; }
+        return hitLimit_;
+    }
+    leaveFast();
+    hold_.toMbit = toMbit;
+    runSlow(pc_, maxInstr);
+    return hitLimit_;
+}
+
+void VU::leaveFast() {
+    if (!midway_) return;
+    midway_ = false;
+    pc_ = fHandOver0();
 }
 
 #ifdef VU_VERIFY
@@ -640,7 +698,7 @@ bool VU::onlyWaits() const {
     return false;
 }
 
-void VU::stop() { portions_ = false; hold_ = Hold{}; settle(); }
+void VU::stop() { leaveFast(); portions_ = false; hold_ = Hold{}; settle(); }
 
 uint64_t VU::runSlow(uint32_t start, uint64_t maxInstr) {
     if (!codeScanned_) { scanCode(); usesKnown_.assign(codeSize_ / 8, 0); uses_.resize(codeSize_ / 8); }

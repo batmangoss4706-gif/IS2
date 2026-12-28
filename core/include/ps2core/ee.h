@@ -84,6 +84,7 @@ public:
     // Whether anything the game runs looks at VU0's MAC/status flags. Until such code turns up
     // the block engine doesn't work them out (most games never read them).
     bool vu0FlagsRead = false;
+    bool vu0StatusRead = false;                     // the EE has looked at VU0's status register, bits that stay included
     // Runs a VU0 microprogram (VCALLMS/VCALLMSR) starting at byte address pc, sharing vu0's registers.
     std::function<void(uint32_t pc)> onVu0Micro;
     // A VU0 program that waits for the EE (they hand each other data through VU0's registers, as Ratchet &

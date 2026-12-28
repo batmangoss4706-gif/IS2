@@ -451,7 +451,7 @@ private:
     uint32_t shownFbp_ = ~0u, mainFbp_ = ~0u;     // buffer on screen; buffer the game copies into it
     bool copying_ = false, skipFrame_ = false, lastSkipped_ = false;
     int vblanksSinceCopy_ = 0;
-    std::vector<uint32_t> fromMain_;              // buffers filled from the main one in the frame being skipped
+    std::vector<uint32_t> fromMain_;              // buffers filled from the main one (and, from bit 16 on, how many frames ago)
     uint32_t texelFast(const DrawState& st, int u, int v) const;
     uint32_t sampleFast(const DrawState& st, float u, float v) const;
 };
