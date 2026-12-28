@@ -434,7 +434,7 @@ To check a change: `ps2run DISC --save-state FRAME:FILE`, `--load-state FILE`, `
 interrupted (Tenkaichi 3 in its opening film, at the menus and in a fight; Crash; Colossus, but for the time of
 day). With the phone's threads and GPU, saved and loaded every 137 frames: 71 pictures, none different.
 
-**Deadline hint** (`FrameDeadline.mm`, off by default): in menus the phone's log showed 2.9 GHz and 2 W for work that
+**Deadline hint** (`FrameDeadline.mm`, on by default, with a switch): in menus the phone's log showed 2.9 GHz and 2 W for work that
 took 0.1-0.6 W elsewhere: iOS sees a burst of work, not that there is time for it. A work interval tells it when each
 picture is due. Apple documents this for sound only, and only real-time threads may take part, so the four threads
 of the frame's main line become that while it is on. Not measured yet: the status line shows "deadline hint on, 4

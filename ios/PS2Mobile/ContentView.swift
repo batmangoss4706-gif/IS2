@@ -19,7 +19,7 @@ struct ContentView: View {
     @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
     @AppStorage("ownPadDriver") private var ownPadDriver = false
     @AppStorage("vuLag") private var vuLag = true
-    @AppStorage("frameDeadline") private var frameDeadline = false
+    @AppStorage("frameDeadline") private var frameDeadline = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
