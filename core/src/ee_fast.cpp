@@ -115,7 +115,8 @@ static_assert(sizeof(EeFast::Op) == 16 && sizeof(EeFast::Ways) == 16, "EE record
 #endif
 struct EeFastAccess {
     static constexpr uint32_t gpr = offsetof(EE, gpr), fpr = offsetof(EE, fpr), acc = offsetof(EE, acc), vf = offsetof(EE, vu0);
-    static constexpr uint32_t vacc = offsetof(EE, vu0.acc), vi = offsetof(EE, vu0.vi), clip = offsetof(EE, vu0.clip);
+    static constexpr uint32_t vacc = offsetof(EE, vu0.acc), vi = offsetof(EE, vu0.vi), clip = offsetof(EE, vu0.clip),
+                              vq = offsetof(EE, vu0.q), vimm = offsetof(EE, vu0.i), vmac = offsetof(EE, vu0.mac), vstat = offsetof(EE, vu0.status);
     static constexpr uint32_t hi = offsetof(EE, hi), lo = offsetof(EE, lo), sink = offsetof(EE, fSink_);
     static int64_t& left(EE* e) { return e->left_; }
     static uint32_t& jump(EE* e) { return e->fJump_; }
@@ -334,6 +335,14 @@ EE_INLINE V4 operand4(U4 u) {                                    // as operand()
     const U4 big = (U4)(ex == all4(0x7F800000u)), zero = (U4)(ex == all4(0));
     return (V4)((u & (~(big | zero) | 0x80000000u)) | (big & 0x7F7FFFFFu));
 }
+typedef int32_t SI4 __attribute__((vector_size(16)));
+EE_INLINE uint32_t lanesOr(U4 v) {
+#if defined(__ARM_NEON)
+    return vaddvq_u32((uint32x4_t)v);                          // (no two lanes have a bit in common)
+#else
+    return v[0] | v[1] | v[2] | v[3];
+#endif
+}
 EE_INLINE U4 result4(V4 f) {
     const U4 u = (U4)f, inf = (U4)((u & 0x7F800000u) == all4(0x7F800000u));
     return (u & (~inf | 0x80000000u)) | (inf & 0x7F7FFFFFu);
@@ -359,6 +368,45 @@ template <VOp K, bool Bc, bool Full> struct VArith { BODY {
         if constexpr (K == vMadd) r = acc + p; else r = acc - p;
     }
     put4<Full>(e, op, result4(r)); } };
+// The same for games that look at the flags: zero and sign of each field written.
+template <VOp K, bool Bc, bool Full> struct VArithF { BODY {
+    const V4 a = operand4(rd<U4>(e, op->s));
+    V4 b;
+    if constexpr (Bc) { const float f = operand(T32); b = V4{f, f, f, f}; } else b = operand4(rd<U4>(e, op->t));
+    V4 r;
+    if constexpr (K == vAdd) r = a + b;
+    else if constexpr (K == vSub) r = a - b;
+    else if constexpr (K == vMul) r = a * b;
+    else {
+        const V4 acc = operand4(rd<U4>(e, X::vacc)), p = a * b;
+        if constexpr (K == vMadd) r = acc + p; else r = acc - p;
+    }
+    put4<Full>(e, op, (U4)operand4((U4)r));
+    U4 m; std::memcpy(&m, kFields[op->imm], 16);
+    const U4 zero = (U4)(r == V4{0.f, 0.f, 0.f, 0.f}) & m, minus = (U4)((SI4)(U4)r >> 31) & ~zero & m, w = {8, 4, 2, 1};
+    const uint32_t mac = lanesOr((zero & w) | (minus & (w << 4)));
+    wr<uint32_t>(e, X::vmac, mac);
+    const uint32_t st = static_cast<uint32_t>((mac & 0xF) != 0) | static_cast<uint32_t>((mac & 0xF0) != 0) << 1;
+    wr<uint32_t>(e, X::vstat, (rd<uint32_t>(e, X::vstat) & ~3u) | st | st << 6); } };
+// MAX, MINI: compared as sign and magnitude, passed through untouched.
+template <bool Most, bool Bc, bool Full> struct VPick { BODY {
+    const U4 a = rd<U4>(e, op->s), b = Bc ? all4(T32) : rd<U4>(e, op->t);
+    const SI4 sa = (SI4)a >> 31, sb = (SI4)b >> 31;
+    const SI4 ka = ((SI4)a ^ (SI4)((U4)sa & 0x7FFFFFFFu)) - sa, kb = ((SI4)b ^ (SI4)((U4)sb & 0x7FFFFFFFu)) - sb;
+    const U4 first = Most ? (U4)(ka >= kb) : (U4)(ka <= kb);
+    put4<Full>(e, op, (a & first) | (b & ~first)); } };
+template <int Shift, bool Full> struct VItof { BODY {
+    static constexpr float sc[4] = {1.0f, 1.0f / 16, 1.0f / 4096, 1.0f / 32768};
+    put4<Full>(e, op, (U4)(__builtin_convertvector((SI4)rd<U4>(e, op->s), V4) * sc[Shift])); } };
+template <int Shift, bool Full> struct VFtoi { BODY {
+    static constexpr float sc[4] = {1.0f, 16.0f, 4096.0f, 32768.0f};
+    const V4 v = operand4(rd<U4>(e, op->s));
+    SI4 i;
+    for (int k = 0; k < 4; ++k) {                               // (saturates)
+        const float f = v[k] * sc[Shift];
+        i[k] = f >= 2147483648.0f ? INT32_MAX : f < -2147483648.0f ? INT32_MIN : static_cast<int32_t>(f);
+    }
+    put4<Full>(e, op, (U4)i); } };
 template <bool Full> struct VMove { BODY { put4<Full>(e, op, rd<U4>(e, op->s)); } };
 template <bool Full> struct VMr32 { BODY { const U4 v = rd<U4>(e, op->s); put4<Full>(e, op, U4{v[1], v[2], v[3], v[0]}); } };
 // The outer product's halves: ACC = s.yzx * t.zxy; d = ACC - s.yzx * t.zxy. Only xyz.
@@ -412,6 +460,15 @@ struct Psrah { BODY { wr<SH8>(e, op->d, rd<SH8>(e, op->t) >> static_cast<int16_t
 struct PmfhlSh { BODY { const SW4 l = rd<SW4>(e, X::lo), h = rd<SW4>(e, X::hi); auto c = [](int32_t v) { return static_cast<int16_t>(v > 32767 ? 32767 : v < -32768 ? -32768 : v); };
     wr<SH8>(e, op->d, SH8{c(l[0]), c(l[1]), c(h[0]), c(h[1]), c(l[2]), c(l[3]), c(h[2]), c(h[3])}); } };
 struct PmfhlLh { BODY { const H8 l = rd<H8>(e, X::lo), h = rd<H8>(e, X::hi); wr<H8>(e, op->d, H8{l[0], l[2], h[0], h[2], l[4], l[6], h[4], h[6]}); } };
+struct Pmaddh { BODY { const SH8 s = rd<SH8>(e, op->s), t = rd<SH8>(e, op->t); uint32_t p[8];
+    for (int k = 0; k < 8; ++k) p[k] = static_cast<uint32_t>(int32_t(s[k]) * t[k]);
+    const U4 l = rd<U4>(e, X::lo) + U4{p[0], p[1], p[4], p[5]}, h = rd<U4>(e, X::hi) + U4{p[2], p[3], p[6], p[7]};
+    wr<U4>(e, X::lo, l); wr<U4>(e, X::hi, h);
+    if (op->d != X::sink) wr<U4>(e, op->d, U4{l[0], h[0], l[2], h[2]}); } };
+struct Pcgtw { BODY { wr<U4>(e, op->d, (U4)(rd<SW4>(e, op->s) > rd<SW4>(e, op->t))); } };
+template <bool Most, class T> struct Ppick { BODY { const T s = rd<T>(e, op->s), t = rd<T>(e, op->t); const T m = Most ? (T)(s > t) : (T)(s < t);
+    wr<T>(e, op->d, (s & m) | (t & ~m)); } };
+struct Prot3w { BODY { const U4 t = rd<U4>(e, op->t); wr<U4>(e, op->d, U4{t[1], t[2], t[0], t[3]}); } };
 struct Pmulth { BODY { const SH8 s = rd<SH8>(e, op->s), t = rd<SH8>(e, op->t); int32_t p[8];
     for (int k = 0; k < 8; ++k) p[k] = int32_t(s[k]) * t[k];
     wr<SW4>(e, X::lo, SW4{p[0], p[1], p[4], p[5]}); wr<SW4>(e, X::hi, SW4{p[2], p[3], p[6], p[7]});
@@ -716,7 +773,15 @@ bool readsVu0Flags(uint32_t w) {
     const uint32_t rs = (w >> 21) & 31, rdr = (w >> 11) & 31;
     return rs == 0x02 && (rdr == 16 || rdr == 17);
 }
-template <VOp K, bool Bc> Fn arithFn(uint32_t mask) { return mask == 15 ? h1<VArith<K, Bc, true>> : h1<VArith<K, Bc, false>>; }
+template <VOp K, bool Bc> Fn arithFn(uint32_t mask, bool flags) {
+    if (flags) return mask == 15 ? h1<VArithF<K, Bc, true>> : h1<VArithF<K, Bc, false>>;
+    return mask == 15 ? h1<VArith<K, Bc, true>> : h1<VArith<K, Bc, false>>;
+}
+template <bool Most, bool Bc> Fn pickFn(uint32_t mask) { return mask == 15 ? h1<VPick<Most, Bc, true>> : h1<VPick<Most, Bc, false>>; }
+template <template <int, bool> class T> Fn shiftFn(uint32_t shift, uint32_t mask) {
+    static const Fn t[8] = {h1<T<0, false>>, h1<T<0, true>>, h1<T<1, false>>, h1<T<1, true>>, h1<T<2, false>>, h1<T<2, true>>, h1<T<3, false>>, h1<T<3, true>>};
+    return t[shift * 2 + (mask == 15 ? 1 : 0)];
+}
 // COP2 instructions with a handler of their own. False: none; o.fn is then null if nothing
 // needs doing at all.
 bool cop2For(uint32_t w, Draft& o, bool flags) {
@@ -731,40 +796,50 @@ bool cop2For(uint32_t w, Draft& o, bool flags) {
         if (rs == 0x06 && rdr == 18) return set(h1<ToClip>, 0, G(rt), 0, 0);
         return false;
     }
-    if (flags) return false;
     const uint32_t s = V(rdr), t = V(rt), tb = t + 4 * bc;
     if (f < 0x3C) {
         if (fd == 0) return false;
         const uint32_t d = V(fd);
         switch (f) {
-        case 0x00: case 0x01: case 0x02: case 0x03: return set(arithFn<vAdd, true>(m), d, s, tb, m);
-        case 0x04: case 0x05: case 0x06: case 0x07: return set(arithFn<vSub, true>(m), d, s, tb, m);
-        case 0x08: case 0x09: case 0x0A: case 0x0B: return set(arithFn<vMadd, true>(m), d, s, tb, m);
-        case 0x0C: case 0x0D: case 0x0E: case 0x0F: return set(arithFn<vMsub, true>(m), d, s, tb, m);
-        case 0x18: case 0x19: case 0x1A: case 0x1B: return set(arithFn<vMul, true>(m), d, s, tb, m);
-        case 0x28: return set(arithFn<vAdd, false>(m), d, s, t, m);
-        case 0x29: return set(arithFn<vMadd, false>(m), d, s, t, m);
-        case 0x2A: return set(arithFn<vMul, false>(m), d, s, t, m);
-        case 0x2C: return set(arithFn<vSub, false>(m), d, s, t, m);
-        case 0x2D: return set(arithFn<vMsub, false>(m), d, s, t, m);
-        case 0x2E: return set(h1<VOuter<true>>, d, s, t, 0);
+        case 0x00: case 0x01: case 0x02: case 0x03: return set(arithFn<vAdd, true>(m, flags), d, s, tb, m);
+        case 0x04: case 0x05: case 0x06: case 0x07: return set(arithFn<vSub, true>(m, flags), d, s, tb, m);
+        case 0x08: case 0x09: case 0x0A: case 0x0B: return set(arithFn<vMadd, true>(m, flags), d, s, tb, m);
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: return set(arithFn<vMsub, true>(m, flags), d, s, tb, m);
+        case 0x18: case 0x19: case 0x1A: case 0x1B: return set(arithFn<vMul, true>(m, flags), d, s, tb, m);
+        case 0x28: return set(arithFn<vAdd, false>(m, flags), d, s, t, m);
+        case 0x29: return set(arithFn<vMadd, false>(m, flags), d, s, t, m);
+        case 0x2A: return set(arithFn<vMul, false>(m, flags), d, s, t, m);
+        case 0x2C: return set(arithFn<vSub, false>(m, flags), d, s, t, m);
+        case 0x2D: return set(arithFn<vMsub, false>(m, flags), d, s, t, m);
+        case 0x1C: return set(arithFn<vMul, true>(m, flags), d, s, X::vq, m);
+        case 0x1E: return set(arithFn<vMul, true>(m, flags), d, s, X::vimm, m);
+        case 0x20: return set(arithFn<vAdd, true>(m, flags), d, s, X::vq, m);
+        case 0x22: return set(arithFn<vAdd, true>(m, flags), d, s, X::vimm, m);
+        case 0x24: return set(arithFn<vSub, true>(m, flags), d, s, X::vq, m);
+        case 0x10: case 0x11: case 0x12: case 0x13: return set(pickFn<true, true>(m), d, s, tb, m);
+        case 0x14: case 0x15: case 0x16: case 0x17: return set(pickFn<false, true>(m), d, s, tb, m);
+        case 0x2B: return set(pickFn<true, false>(m), d, s, t, m);
+        case 0x2F: return set(pickFn<false, false>(m), d, s, t, m);
+        case 0x2E: return flags ? false : set(h1<VOuter<true>>, d, s, t, 0);
         default: return false;
         }
     }
     const uint32_t acc = X::vacc;
     switch ((fd << 2) | bc) {
-    case 0x00: case 0x01: case 0x02: case 0x03: return set(arithFn<vAdd, true>(m), acc, s, tb, m);
-    case 0x04: case 0x05: case 0x06: case 0x07: return set(arithFn<vSub, true>(m), acc, s, tb, m);
-    case 0x08: case 0x09: case 0x0A: case 0x0B: return set(arithFn<vMadd, true>(m), acc, s, tb, m);
-    case 0x0C: case 0x0D: case 0x0E: case 0x0F: return set(arithFn<vMsub, true>(m), acc, s, tb, m);
-    case 0x18: case 0x19: case 0x1A: case 0x1B: return set(arithFn<vMul, true>(m), acc, s, tb, m);
-    case 0x28: return set(arithFn<vAdd, false>(m), acc, s, t, m);
-    case 0x29: return set(arithFn<vMadd, false>(m), acc, s, t, m);
-    case 0x2A: return set(arithFn<vMul, false>(m), acc, s, t, m);
-    case 0x2C: return set(arithFn<vSub, false>(m), acc, s, t, m);
-    case 0x2D: return set(arithFn<vMsub, false>(m), acc, s, t, m);
+    case 0x00: case 0x01: case 0x02: case 0x03: return set(arithFn<vAdd, true>(m, flags), acc, s, tb, m);
+    case 0x04: case 0x05: case 0x06: case 0x07: return set(arithFn<vSub, true>(m, flags), acc, s, tb, m);
+    case 0x08: case 0x09: case 0x0A: case 0x0B: return set(arithFn<vMadd, true>(m, flags), acc, s, tb, m);
+    case 0x0C: case 0x0D: case 0x0E: case 0x0F: return set(arithFn<vMsub, true>(m, flags), acc, s, tb, m);
+    case 0x18: case 0x19: case 0x1A: case 0x1B: return set(arithFn<vMul, true>(m, flags), acc, s, tb, m);
+    case 0x28: return set(arithFn<vAdd, false>(m, flags), acc, s, t, m);
+    case 0x29: return set(arithFn<vMadd, false>(m, flags), acc, s, t, m);
+    case 0x2A: return set(arithFn<vMul, false>(m, flags), acc, s, t, m);
+    case 0x2C: return set(arithFn<vSub, false>(m, flags), acc, s, t, m);
+    case 0x2D: return set(arithFn<vMsub, false>(m, flags), acc, s, t, m);
     case 0x2E: return set(h1<VOuter<false>>, acc, s, t, 0);
     case 0x1F: return set(h1<VClip>, 0, s, t + 12, 0);
+    case 0x10: case 0x11: case 0x12: case 0x13: if (rt == 0) return false; return set(shiftFn<VItof>(bc, m), t, s, 0, m);
+    case 0x14: case 0x15: case 0x16: case 0x17: if (rt == 0) return false; return set(shiftFn<VFtoi>(bc, m), t, s, 0, m);
     case 0x2F: case 0x3B: o.fn = nullptr; return false;       // VNOP, VWAITQ
     case 0x30: if (rt == 0) return false; return set(m == 15 ? h1<VMove<true>> : h1<VMove<false>>, t, s, 0, m);
     case 0x31: if (rt == 0) return false; return set(m == 15 ? h1<VMr32<true>> : h1<VMr32<false>>, t, s, 0, m);
@@ -831,8 +906,9 @@ Class recordFor(uint32_t w, Draft& o, bool flags) {
     case 0x2F: case 0x33: return kNone;                         // CACHE, PREF
     case 0x12: return cop2For(w, o, flags) ? kPlain : (o.fn ? generic() : kNone);
     case 0x1C: {
-        if (rdr == 0) return generic();
         const uint32_t f = w & 0x3F;
+        if (rdr == 0 && f == 0x09 && (sa == 0x1C || sa == 0x10)) return set(sa == 0x1C ? h1<Pmulth> : h1<Pmaddh>, X::sink, G(rs), G(rt), 0);
+        if (rdr == 0) return generic();
         if (f == 0x09 && sa == 0x0E) return set(h1<Pcpyld>, G(rdr), G(rs), G(rt), 0);
         if (f == 0x29 && sa == 0x0E) return set(h1<Pcpyud>, G(rdr), G(rs), G(rt), 0);
         if (f == 0x09 && sa == 0x12) return set(h1<Pand>, G(rdr), G(rs), G(rt), 0);
@@ -856,6 +932,13 @@ Class recordFor(uint32_t w, Draft& o, bool flags) {
         case 0x28 << 5 | 0x1A: return two(h1<Pextub>);
         case 0x09 << 5 | 0x13: return two(h1<Pxor>);
         case 0x09 << 5 | 0x1C: return two(h1<Pmulth>);
+        case 0x09 << 5 | 0x10: return two(h1<Pmaddh>);
+        case 0x09 << 5 | 0x1F: return two(h1<Prot3w>);
+        case 0x08 << 5 | 0x02: return two(h1<Pcgtw>);
+        case 0x08 << 5 | 0x03: return two(h1<Ppick<true, SW4>>);
+        case 0x08 << 5 | 0x07: return two(h1<Ppick<true, SH8>>);
+        case 0x28 << 5 | 0x03: return two(h1<Ppick<false, SW4>>);
+        case 0x28 << 5 | 0x07: return two(h1<Ppick<false, SH8>>);
         case 0x30 << 5 | 0x03: return two(h1<PmfhlLh>);
         case 0x30 << 5 | 0x04: return two(h1<PmfhlSh>);
         default: break;
@@ -885,7 +968,7 @@ Class recordFor(uint32_t w, Draft& o, bool flags) {
     case 0x36: return rt ? set(h1<Lq>, V(rt), G(rs), 0, imm) : generic();
     case 0x11: {
         const uint32_t fmt = rs, ft = rt, fs = rdr, fd = sa;
-        if (fmt == 0x00) return ft ? set(h1<Mfc1>, G(ft), F(fs), 0, 0) : generic();
+        if (fmt == 0x00) { if (!ft) return kNone; return set(h1<Mfc1>, G(ft), F(fs), 0, 0); }      // (into r0: what Jak and Daxter's code is padded with)
         if (fmt == 0x04) return set(h1<Mtc1>, F(fs), G(ft), 0, 0);
         if (fmt == 0x14 && (w & 0x3F) == 0x20) return set(h1<CvtS>, F(fd), F(fs), 0, 0);
         if (fmt != 0x10) return generic();
