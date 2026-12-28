@@ -748,10 +748,10 @@ final class EmulatorModel: ObservableObject {
                 guard let self, !Task.isCancelled else { break }
                 self.coverSearch = CoverSearch(done: i, total: wanted.count)
                 switch await CoverFinder.find(address, serial: game.gameID, title: game.name) {
-                case .cover(let data):
+                case .cover(let cover):
                     // (The game may have been removed, or been given a cover by hand, meanwhile.)
                     guard self.library.contains(where: { $0.id == game.id }), replace || GameArt.cover(game.id) == nil else { continue }
-                    GameArt.saveCover(data, for: game.id)
+                    GameArt.saveCover(cover, for: game.id)
                     self.artChanged()
                     found += 1
                 case .missing: missing += 1

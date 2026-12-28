@@ -59,6 +59,10 @@ struct MenuView: View {
         .onChange(of: model.arrived) { _, new in if !new.isEmpty { showArrivals() } }
         .onAppear {
             if !model.arrived.isEmpty { showArrivals() }
+            let model = self.model, games = model.library.map(\.id)
+            DispatchQueue.global(qos: .utility).async {
+                if GameArt.cutOldSleeves(games) { DispatchQueue.main.async { model.artChanged() } }
+            }
             GameArt.warmUp(["SceneConsole.jpg", "SceneConsoleLit.jpg", "BoxTray.png", "BoxInside.png", "GameDisc.png", "ShelfClose.jpg", "GameSpine.png"])
         }
     }
@@ -114,8 +118,8 @@ struct MenuView: View {
     }
 
     @MainActor private func useCover(_ item: PhotosPickerItem, for game: EmulatorModel.Game) async {
-        if let data = try? await item.loadTransferable(type: Data.self), let small = GameArt.coverData(from: data) {
-            GameArt.saveCover(small, for: game.id)
+        if let data = try? await item.loadTransferable(type: Data.self), let cover = GameArt.coverParts(from: data) {
+            GameArt.saveCover(cover, for: game.id)
             model.artChanged()
         } else {
             model.alertMessage = "Couldn't use that photo as a cover."

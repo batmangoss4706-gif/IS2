@@ -60,14 +60,18 @@ struct GameSpine: View {
     /// GameSpine.png has a little room around the box. Parts of the picture (0...1).
     private static let outline = CGRect(x: 0.0968, y: 0.0133, width: 0.8065, height: 0.9735)
     private static let paper = CGRect(x: 0.1613, y: 0.1427, width: 0.6774, height: 0.8296)
+    /// Where a sleeve that goes round the box is: also over the part with the mark.
+    private static let sleeve = CGRect(x: 0.1613, y: 0.0300, width: 0.6774, height: 0.9423)
 
     @Environment(\.themeVersion) private var themeVersion
+    @Environment(\.artVersion) private var artVersion
     var body: some View {
-        let _ = themeVersion
+        let _ = (themeVersion, artVersion)
+        let sleeve = GameArt.spine(game.id)
         let w = width / Self.outline.width, h = height / Self.outline.height
         let pw = Self.paper.width * w + 1, ph = Self.paper.height * h + 1
         ZStack(alignment: .topLeading) {
-            ZStack {
+            if sleeve == nil { ZStack {
                 GamePrint(game: game, showTitle: false).frame(width: pw, height: ph).clipped()
                 LinearGradient(stops: [.init(color: .black.opacity(0.8), location: 0.45), .init(color: .black.opacity(0.12), location: 0.85)], startPoint: .top, endPoint: .bottom)
                 Text(game.name)
@@ -78,8 +82,13 @@ struct GameSpine: View {
                     .frame(width: pw, height: ph)
             }
             .frame(width: pw, height: ph)
-            .offset(x: Self.paper.minX * w - 0.5, y: Self.paper.minY * h - 0.5)
+            .offset(x: Self.paper.minX * w - 0.5, y: Self.paper.minY * h - 0.5) }
             if let image = GameArt.bundled("GameSpine.png") { Image(uiImage: image).resizable().frame(width: w, height: h) }
+            if let sleeve {
+                SleevePrint(picture: sleeve, corner: width * 0.05)
+                    .frame(width: Self.sleeve.width * w, height: Self.sleeve.height * h)
+                    .offset(x: Self.sleeve.minX * w, y: Self.sleeve.minY * h)
+            }
         }
         .frame(width: w, height: h, alignment: .topLeading)
         .offset(x: -Self.outline.minX * w, y: -Self.outline.minY * h)
@@ -87,7 +96,8 @@ struct GameSpine: View {
     }
 }
 
-/// A closed box in space, turned by `yaw` degrees: 0 shows its cover, 90 its back.
+/// A closed box in space, turned by `yaw` degrees: 0 shows its cover, 90 its spine, 180 its back and 270
+/// the side it opens at.
 /// The point of it nearest to the player is always at its true size.
 struct BoxInSpace: View, Animatable {
     let game: EmulatorModel.Game
@@ -108,6 +118,8 @@ struct BoxInSpace: View, Animatable {
         // A side can be seen when it faces the player's eye.
         let coverSide: CGFloat = c * far - t / 2 - back * c, spineSide: CGFloat = s * far - width / 2 - back * s
         let cover = coverSide > 0, spine = spineSide > 0
+        let rearSide: CGFloat = -c * (far - back) - t / 2, openSide: CGFloat = -s * (far - back) - width / 2
+        let rear = rearSide > 0, edge = openSide > 0
         ZStack(alignment: .topLeading) {
             if spine {
                 GameSpine(game: game, width: t, height: h)
@@ -115,9 +127,19 @@ struct BoxInSpace: View, Animatable {
                     .projectionEffect(place(fromX: -width / 2, fromZ: -t / 2, alongX: 0, alongZ: 1, s: s, c: c, far: far, back: back, h: h))
             }
             if cover {
-                GameBox(game: game, width: width)
+                GameBox(game: game, width: width, sharp: true)
                     .colorMultiply(Color(white: 0.55 + 0.45 * Double(max(0, c))))
                     .projectionEffect(place(fromX: -width / 2, fromZ: t / 2, alongX: 1, alongZ: 0, s: s, c: c, far: far, back: back, h: h))
+            }
+            if edge {
+                GameEdge(width: t, height: h)
+                    .colorMultiply(Color(white: 0.5 + 0.5 * Double(max(0, -s))))
+                    .projectionEffect(place(fromX: width / 2, fromZ: t / 2, alongX: 0, alongZ: -1, s: s, c: c, far: far, back: back, h: h))
+            }
+            if rear {
+                GameBack(game: game, width: width)
+                    .colorMultiply(Color(white: 0.55 + 0.45 * Double(max(0, -c))))
+                    .projectionEffect(place(fromX: width / 2, fromZ: -t / 2, alongX: -1, alongZ: 0, s: s, c: c, far: far, back: back, h: h))
             }
         }
     }
@@ -277,6 +299,8 @@ struct SpineShelf: View {
     @State private var pulledFrom: CGFloat = 0
     @State private var turn: CGFloat = 0
     @State private var turning: CGFloat = 0
+    /// How far round the box is when it stands on the shelf: 90, or whole turns more or less, so that it doesn't unwind.
+    @State private var home: CGFloat = 90
 
     private var m: SpineMetrics { SpineMetrics(size: size, topInset: topInset) }
     private var at: CGFloat { min(max(CGFloat(selected) + drag, -0.45), CGFloat(max(games.count, 1)) - 0.55) }
@@ -347,7 +371,7 @@ struct SpineShelf: View {
         guard picked == nil, games.indices.contains(i) else { return }
         pulledFrom = place(i)
         pulled = false
-        turn = 0; turning = 0
+        turn = 0; turning = 0; home = 90
         picked = games[i]
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { selected = i; drag = 0 }
@@ -355,7 +379,8 @@ struct SpineShelf: View {
     }
     private func putBack() {
         pulledFrom = place(selected)
-        withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) { pulled = false; turn = 0; turning = 0 }
+        home = 90 + 360 * ((yaw - 90) / 360).rounded()
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) { pulled = false }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { if !pulled { picked = nil } }
     }
 
@@ -366,7 +391,18 @@ struct SpineShelf: View {
         let c = m.wide ? CGPoint(x: size.width * 0.30, y: size.height * 0.45) : CGPoint(x: size.width / 2, y: topInset + 22 + h / 2)
         return CGRect(x: c.x - w / 2, y: c.y - h / 2, width: w, height: h)
     }
-    private var yaw: CGFloat { min(max(24 + turn + turning, 0), 90) }
+    private var yaw: CGFloat { 24 + turn + turning }
+    /// The same without whole turns (-180...180), for the way to the disc.
+    private var facing: CGFloat { yaw - 360 * (yaw / 360).rounded() }
+
+    /// To its other side, past the spine.
+    private func turnOver() {
+        let goal: CGFloat = abs(facing) < 90 ? 156 : 24
+        var way = goal - facing
+        way -= 360 * (way / 360).rounded()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.spring(response: 0.75, dampingFraction: 0.82)) { turn += way }
+    }
 
     private func info(_ game: EmulatorModel.Game) -> some View {
         let to = shown, near = m.width * 1.055
@@ -378,18 +414,26 @@ struct SpineShelf: View {
                 .frame(width: to.height * 1.7, height: to.height * 1.7)
                 .position(x: to.midX, y: to.midY)
                 .opacity(pulled ? 1 : 0).allowsHitTesting(false)
-            BoxInSpace(game: game, width: pulled ? to.width : near, yaw: pulled ? yaw : 90,
+            BoxInSpace(game: game, width: pulled ? to.width : near, yaw: pulled ? yaw : home,
                        x: pulled ? to.midX : pulledFrom, y: pulled ? to.midY : m.base - near * ShelfInfo.boxShape / 2 + 2)
                 .opacity(here ? 1 : 0)
                 .allowsHitTesting(false)
-            // Turning it with a finger.
+            // Turning it with a finger, all the way round; a tap turns it over.
             Color.clear.contentShape(Rectangle())
-                .frame(width: to.width * 1.2, height: to.height)
-                .position(x: to.midX, y: to.midY)
+                .frame(width: to.width * 1.35, height: to.height)
+                .onTapGesture { turnOver() }
                 .gesture(DragGesture(minimumDistance: 4)
-                    .onChanged { turning = $0.translation.width * 0.45 }
-                    .onEnded { _ in withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) { turn = min(max(turn + turning, -24), 66); turning = 0 } })
-                .accessibilityHidden(true)
+                    .onChanged { turning = $0.translation.width * 0.8 }
+                    .onEnded { value in
+                        let on = min(max((value.predictedEndTranslation.width - value.translation.width) * 0.8, -220), 220)
+                        withAnimation(.spring(response: 0.8, dampingFraction: 0.95)) { turn += turning + on; turning = 0 }
+                    })
+                .accessibilityElement()
+                .accessibilityLabel("Game box")
+                .accessibilityHint("Turns it over")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { turnOver() }
+                .position(x: to.midX, y: to.midY)
             facts(game)
                 .frame(width: m.wide ? min(size.width * 0.38, 330) : size.width - 42)
                 .frame(maxHeight: .infinity, alignment: m.wide ? .center : .top)
@@ -414,7 +458,7 @@ struct SpineShelf: View {
             .padding(.top, m.wide ? 12 : 18)
             HStack(spacing: 10) {
                 PlayButton(title: waiting ? "Continue" : "Play", height: m.wide ? 46 : 52) {
-                    if waiting { model.continuePaused() } else { play(game, shown, yaw) }
+                    if waiting { model.continuePaused() } else { play(game, shown, facing) }
                 }
                 Button(action: putBack) {
                     Text("Put back").font(.system(size: 17, weight: .semibold))
@@ -424,7 +468,7 @@ struct SpineShelf: View {
                 }
                 .buttonStyle(.plain)
                 Menu {
-                    if waiting { Button { play(game, shown, yaw) } label: { Label("Start over", systemImage: "arrow.counterclockwise") } }
+                    if waiting { Button { play(game, shown, facing) } label: { Label("Start over", systemImage: "arrow.counterclockwise") } }
                     Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
                     Button { model.showingTrophies = game } label: { Label("Achievements", systemImage: "trophy") }
                     Button { model.showingMods = game } label: { Label("Mods", systemImage: "puzzlepiece.extension") }

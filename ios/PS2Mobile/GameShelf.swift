@@ -35,6 +35,8 @@ enum ShelfInfo {
     static let boxPicture = CGSize(width: 660, height: 916)
     static let boxOutline = CGRect(x: 0.0354, y: 0.0383, width: 0.9292, height: 0.9362)
     static let paper = CGRect(x: 0.059, y: 0.1245, width: 0.882, height: 0.8362)
+    /// Where a sleeve that goes round the box is: also over the strip with the mark.
+    static let sleeve = CGRect(x: 0.059, y: 0.0535, width: 0.882, height: 0.9072)
     /// A box's height for its width, and a disc's width for its box's.
     static let boxShape: CGFloat = 1.3968
     static let disc: CGFloat = 0.889
@@ -54,10 +56,12 @@ struct GamePrint: View {
     let game: EmulatorModel.Game
     var fontSize: CGFloat = 13
     var showTitle = true
+    /// For a box that is held up close.
+    var sharp = false
     @Environment(\.artVersion) private var artVersion
     var body: some View {
         let _ = artVersion
-        if let cover = GameArt.small(GameArt.coverName(game.id)) {
+        if let cover = sharp ? GameArt.cover(game.id) : GameArt.small(GameArt.coverName(game.id)) {
             Color.black.overlay { Image(uiImage: cover).resizable().scaledToFill() }.clipped()
         } else {
             NameArt(title: game.name, shot: GameArt.small(GameArt.shotName(game.id)), showTitle: showTitle, fontSize: fontSize)
@@ -92,8 +96,98 @@ private struct BoxPart<Under: View>: View {
 struct GameBox: View {
     let game: EmulatorModel.Game
     let width: CGFloat
+    var sharp = false
+    @Environment(\.artVersion) private var artVersion
     var body: some View {
-        BoxPart(name: "GameBox.png", width: width) { GamePrint(game: game, fontSize: width * 0.145) }
+        let _ = artVersion
+        if GameArt.spine(game.id) != nil, let front = sharp ? GameArt.cover(game.id) : GameArt.small(GameArt.coverName(game.id)) {
+            SleeveSide(picture: front, width: width)
+        } else {
+            BoxPart(name: "GameBox.png", width: width) { GamePrint(game: game, fontSize: width * 0.145, sharp: sharp) }
+        }
+    }
+}
+
+/// The front or the back of a box whose sleeve goes all the way round.
+private struct SleeveSide: View {
+    let picture: UIImage
+    let width: CGFloat
+    var body: some View {
+        let w = width / ShelfInfo.boxOutline.width, h = w * ShelfInfo.boxPicture.height / ShelfInfo.boxPicture.width
+        let p = ShelfInfo.sleeve, o = ShelfInfo.boxOutline
+        BoxPart(name: "GameBox.png", width: width) { Color.black }
+            .overlay(alignment: .topLeading) {
+                SleevePrint(picture: picture, corner: width * 0.008)
+                    .frame(width: p.width * w, height: p.height * h)
+                    .offset(x: (p.minX - o.minX) * w, y: (p.minY - o.minY) * h)
+            }
+    }
+}
+
+/// Printed paper behind the box's clear foil.
+struct SleevePrint: View {
+    let picture: UIImage
+    let corner: CGFloat
+    var body: some View {
+        Image(uiImage: picture).resizable()
+            .overlay {
+                LinearGradient(stops: [.init(color: .white.opacity(0.13), location: 0), .init(color: .white.opacity(0.03), location: 0.42), .init(color: .black.opacity(0.10), location: 1)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: corner))
+            .overlay { RoundedRectangle(cornerRadius: corner).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6) }
+    }
+}
+
+/// The back of a closed box: the sleeve's, or one made from the last picture of the game.
+struct GameBack: View {
+    let game: EmulatorModel.Game
+    let width: CGFloat
+    @Environment(\.artVersion) private var artVersion
+    var body: some View {
+        let _ = artVersion
+        if let back = GameArt.back(game.id) {
+            SleeveSide(picture: back, width: width)
+        } else {
+            BoxPart(name: "GameBox.png", width: width) { plain }
+        }
+    }
+
+    private var plain: some View {
+        VStack(alignment: .leading, spacing: width * 0.04) {
+            Color.clear.aspectRatio(4 / 3, contentMode: .fit)
+                .overlay { NameArt(title: game.name, shot: GameArt.small(GameArt.shotName(game.id)), showTitle: false) }
+                .clipShape(RoundedRectangle(cornerRadius: width * 0.015))
+            Text(game.name).font(.system(size: width * 0.085, weight: .bold)).tracking(-0.3).lineLimit(3).minimumScaleFactor(0.7)
+            Text(game.gameID).font(.system(size: width * 0.05, weight: .medium)).opacity(0.6)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.white)
+        .padding(width * 0.05)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(LinearGradient(colors: [Color(white: 0.17), Color(white: 0.07)], startPoint: .top, endPoint: .bottom))
+    }
+}
+
+/// The side a box opens at: leather, with the line between its two halves and the dent for a finger.
+struct GameEdge: View {
+    let width: CGFloat, height: CGFloat
+    var body: some View {
+        ZStack {
+            Color(white: 0.09)
+            if let leather = GameArt.leather() { Image(uiImage: leather).resizable().colorMultiply(Color(red: 0.62, green: 0.50, blue: 0.40)).opacity(0.8) }
+            LinearGradient(stops: [.init(color: .black.opacity(0.65), location: 0), .init(color: .clear, location: 0.22), .init(color: .clear, location: 0.78), .init(color: .black.opacity(0.65), location: 1)],
+                           startPoint: .leading, endPoint: .trailing)
+            RoundedRectangle(cornerRadius: width * 0.18).fill(LinearGradient(colors: [.black.opacity(0.7), .black.opacity(0.35)], startPoint: .top, endPoint: .bottom))
+                .overlay { RoundedRectangle(cornerRadius: width * 0.18).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6) }
+                .frame(width: width * 0.62, height: height * 0.15)
+            HStack(spacing: 0) {
+                Color.black.opacity(0.85).frame(width: max(1, width * 0.05))
+                Color.white.opacity(0.14).frame(width: max(0.5, width * 0.02))
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: width * 0.12))
     }
 }
 
@@ -436,7 +530,7 @@ struct DiscShow: View {
             }
             Group {
                 if angle < 90 {
-                    GameBox(game: game, width: width)
+                    GameBox(game: game, width: width, sharp: true)
                 } else {
                     BoxPart(name: "BoxInside.png", width: width) { Color.clear }.scaleEffect(x: -1)
                 }

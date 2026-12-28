@@ -20,6 +20,8 @@ so it needs no StikDebug, no debugger tricks, and works on iOS 26.
   `.pnach` files change a game while it runs: hold a game on the shelf and choose Mods.
 - **Save states:** the clock button in the bar at the top keeps a game exactly as it is at that moment, as often
   as wanted; from there, or by holding the game on the shelf, it goes back to any of them.
+- **Covers all the way round:** a picture of a whole sleeve (back, spine and front in one) is cut into its three sides.
+  The box pulled off the shelf can be spun all the way round; a tap turns it over.
 - **Achievements:** from [RetroAchievements](https://retroachievements.org), with an account there (casual mode). They
   pop up while playing; the Trophies tab has every game's list, and so has each game on the shelf. Uses their library
   rcheevos (MIT, `third_party/rcheevos`).

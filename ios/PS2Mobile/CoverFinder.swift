@@ -8,7 +8,7 @@ enum CoverFinder {
     static let key = "coverAddress"
     static let biggest = 12_000_000
 
-    enum Found { case cover(Data), missing, failed(String) }
+    enum Found { case cover(GameArt.Cover), missing, failed(String) }
 
     private static let session: URLSession = {
         let settings = URLSessionConfiguration.ephemeral
@@ -55,7 +55,7 @@ enum CoverFinder {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             if code == 404 || code == 410 { return .missing }
             guard code == 200 else { return .failed("the site answered with error \(code)") }
-            guard data.count <= biggest, let small = GameArt.coverData(from: data) else { return .failed("the site didn't send a picture") }
+            guard data.count <= biggest, let small = GameArt.coverParts(from: data) else { return .failed("the site didn't send a picture") }
             return .cover(small)
         } catch {
             return .failed(error.localizedDescription)

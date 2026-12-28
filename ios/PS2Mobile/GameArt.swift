@@ -15,6 +15,11 @@ enum GameArt {
 
     static func coverName(_ id: UUID) -> String { "\(id.uuidString)-cover.jpg" }
     static func shotName(_ id: UUID) -> String { "\(id.uuidString)-shot.jpg" }
+    /// A cover that goes all the way round the box is kept as three pictures: its front is the game's cover.
+    static func spineName(_ id: UUID) -> String { "\(id.uuidString)-spine.jpg" }
+    static func backName(_ id: UUID) -> String { "\(id.uuidString)-back.jpg" }
+    static func spine(_ id: UUID) -> UIImage? { load(spineName(id)) }
+    static func back(_ id: UUID) -> UIImage? { load(backName(id)) }
     static func cover(_ id: UUID) -> UIImage? { load(coverName(id)) }
     static func shot(_ id: UUID) -> UIImage? { load(shotName(id)) }
 
@@ -29,12 +34,21 @@ enum GameArt {
         cache.setObject(made, forKey: key as NSString)
         return made
     }
-    static func saveCover(_ data: Data, for id: UUID) { save(data, "\(id.uuidString)-cover.jpg") }
+    static func saveCover(_ cover: Cover, for id: UUID) {
+        save(cover.front, coverName(id))
+        if let spine = cover.spine, let back = cover.back {
+            save(spine, spineName(id))
+            save(back, backName(id))
+        } else {
+            remove(spineName(id))
+            remove(backName(id))
+        }
+    }
     static func saveShot(_ data: Data, for id: UUID) { save(data, "\(id.uuidString)-shot.jpg") }
-    static func removeCover(_ id: UUID) { remove("\(id.uuidString)-cover.jpg") }
+    static func removeCover(_ id: UUID) { for name in [coverName(id), spineName(id), backName(id)] { remove(name) } }
     static func removeAll(_ id: UUID) {
-        remove("\(id.uuidString)-cover.jpg")
-        remove("\(id.uuidString)-shot.jpg")
+        removeCover(id)
+        remove(shotName(id))
     }
 
     /// One of the pictures that come with the app, in the colours of the theme if it is painted already.
@@ -97,22 +111,68 @@ enum GameArt {
         return made
     }
 
-    /// A photo made small enough for a cover.
-    static func coverData(from data: Data) -> Data? {
+    /// What goes on a box: only a front, or a whole sleeve.
+    struct Cover {
+        var front: Data
+        var spine: Data?
+        var back: Data?
+    }
+
+    /// A box's paper laid flat is 273 mm wide and 184 mm high: the back, 14 mm of spine, the front.
+    private static let spineFrom: CGFloat = 0.4737, spineTo: CGFloat = 0.5263
+    private static func isSleeve(_ size: CGSize) -> Bool { size.height > 0 && (1.38...1.62).contains(size.width / size.height) }
+
+    /// A photo made small enough for a cover, and cut into its sides if it goes all the way round.
+    static func coverParts(from data: Data) -> Cover? {
         guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
-        let scale = min(1, 900 / max(image.size.width, image.size.height))
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        guard isSleeve(image.size) else { return part(of: image, from: 0, to: 1, limit: 900).map { Cover(front: $0) } }
+        guard let front = part(of: image, from: spineTo, to: 1, limit: 1140), let spine = part(of: image, from: spineFrom, to: spineTo, limit: 1140),
+              let back = part(of: image, from: 0, to: spineFrom, limit: 1140) else { return nil }
+        return Cover(front: front, spine: spine, back: back)
+    }
+
+    /// An upright strip of a picture, `from` and `to` being parts of its width.
+    private static func part(of image: UIImage, from: CGFloat, to: CGFloat, limit: CGFloat) -> Data? {
+        let wide = image.size.width * (to - from)
+        let scale = min(1, limit / max(wide, image.size.height))
+        let size = CGSize(width: max(1, (wide * scale).rounded()), height: max(1, (image.size.height * scale).rounded()))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        let small = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
+        format.opaque = true
+        let whole = size.width / (to - from)
+        let made = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(x: -from * whole, y: 0, width: whole, height: size.height))
         }
-        return small.jpegData(compressionQuality: 0.85)
+        return made.jpegData(compressionQuality: 0.88)
+    }
+
+    /// Covers from before sleeves were cut up. True if there were any.
+    static func cutOldSleeves(_ games: [UUID]) -> Bool {
+        var any = false
+        for id in games where !FileManager.default.fileExists(atPath: folder.appendingPathComponent(spineName(id)).path) {
+            let file = folder.appendingPathComponent(coverName(id))
+            guard let image = UIImage(contentsOfFile: file.path), isSleeve(image.size),
+                  let data = try? Data(contentsOf: file), let cover = coverParts(from: data) else { continue }
+            saveCover(cover, for: id)
+            any = true
+        }
+        return any
+    }
+
+    /// The leather of the box, from its inside: for the side it opens at.
+    static func leather() -> UIImage? {
+        let key = "leather" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let part = bundled("BoxTray.png")?.cgImage?.cropping(to: CGRect(x: 40, y: 64, width: 540, height: 62)) else { return nil }
+        let made = UIImage(cgImage: part, scale: 1, orientation: .right)
+        cache.setObject(made, forKey: key)
+        return made
     }
 
     private static func load(_ name: String) -> UIImage? {
         if let hit = cache.object(forKey: name as NSString) { return hit }
-        guard let image = UIImage(contentsOfFile: folder.appendingPathComponent(name).path) else { return nil }
+        guard let file = UIImage(contentsOfFile: folder.appendingPathComponent(name).path) else { return nil }
+        let image = file.preparingForDisplay() ?? file
         cache.setObject(image, forKey: name as NSString)
         return image
     }
