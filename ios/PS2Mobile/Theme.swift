@@ -84,7 +84,7 @@ extension EnvironmentValues {
 /// one is ready the app shows its original.
 final class ThemeStore: ObservableObject {
     static let shared = ThemeStore()
-    private static let key = "consoleTheme", edition = "1"
+    private static let key = "consoleTheme", edition = "2"
 
     @Published private(set) var current: ConsoleTheme
     /// Goes up when pictures have changed: whoever shows one looks again.
