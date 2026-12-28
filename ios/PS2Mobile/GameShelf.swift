@@ -305,6 +305,7 @@ struct RoomView: View {
                         .contextMenu {
                             Button { open(game, .zero) } label: { Label("Play", systemImage: "play") }
                             Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
+                            Button { model.showingTrophies = game } label: { Label("Achievements", systemImage: "trophy") }
                             Button { model.showingMods = game } label: { Label("Mods", systemImage: "puzzlepiece.extension") }
                             Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
                             if CoverFinder.problem(with: CoverFinder.address) == nil {

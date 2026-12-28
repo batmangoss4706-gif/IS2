@@ -8,7 +8,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     CLANG_CXX_LANGUAGE_STANDARD: c++17
-    MARKETING_VERSION: "0.1.0"
+    MARKETING_VERSION: "0.2.0"                    # (RetroAchievements is told it: only ever goes up)
     CURRENT_PROJECT_VERSION: "1"
 targets:
   PS2Mobile:
@@ -20,6 +20,11 @@ targets:
         group: Core
       - path: ../core/include
         group: Core
+        buildPhase: none
+      - path: ../third_party/rcheevos/src         # RetroAchievements' library
+        group: ThirdParty
+      - path: ../third_party/rcheevos/include
+        group: ThirdParty
         buildPhase: none
     dependencies:
       - sdk: AVFoundation.framework
@@ -59,7 +64,8 @@ targets:
         PRODUCT_NAME: PS2Mobile
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_OBJC_BRIDGING_HEADER: PS2Mobile/PS2Mobile-Bridging-Header.h
-        HEADER_SEARCH_PATHS: $(SRCROOT)/../core/include
+        HEADER_SEARCH_PATHS: ["$(SRCROOT)/../core/include", "$(SRCROOT)/../third_party/rcheevos/include"]
+        GCC_PREPROCESSOR_DEFINITIONS: ["RC_HASH_NO_ROM=1", "RC_HASH_NO_ENCRYPTED=1", "RC_HASH_NO_ZIP=1", "$(inherited)"]
         CLANG_ENABLE_OBJC_ARC: YES
       configs:
         Release:
@@ -67,7 +73,7 @@ targets:
           SWIFT_OPTIMIZATION_LEVEL: "-O"
           LLVM_LTO: YES_THIN
           GCC_UNROLL_LOOPS: YES
-          GCC_PREPROCESSOR_DEFINITIONS: ["NDEBUG=1", "$(inherited)"]
+          GCC_PREPROCESSOR_DEFINITIONS: ["NDEBUG=1", "RC_HASH_NO_ROM=1", "RC_HASH_NO_ENCRYPTED=1", "RC_HASH_NO_ZIP=1", "$(inherited)"]
           OTHER_CPLUSPLUSFLAGS: ["$(inherited)", "-fno-math-errno", "-ffp-contract=off"]
           OTHER_CFLAGS: ["$(inherited)", "-fno-math-errno"]
     scheme: {}

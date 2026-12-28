@@ -1,6 +1,7 @@
 #import "PS2Emulator.h"
 #import "CrashLog.h"
 #import "FrameDeadline.h"
+#include "ps2core/achievements.h"
 #include "ps2core/disc.h"
 #include "ps2core/packed.h"
 #include "ps2core/mods.h"
@@ -378,6 +379,8 @@ static std::string TextOfFile(NSString *path) {
     }});
 }
 
+- (ps2::Achievements *)achievements { return static_cast<ps2::Achievements *>(self.trophies.core); }
+
 - (BOOL)halted { return !_sys || _sys->halted(); }
 
 // The emulator needs more stack than most threads have.
@@ -403,13 +406,15 @@ static BOOL StateError(NSError **error, const std::string &why) {
 - (BOOL)saveStateToPath:(NSString *)path error:(NSError **)error {
     if (self.running || !_sys || !_booted) return StateError(error, "no game to save");
     ps2::System *sys = _sys.get();
+    ps2::Achievements *trophies = [self achievements];
     std::string trouble;
     std::string *why = &trouble;                 // (blocks copy what they use; this thread waits meanwhile)
     const std::string file = path.fileSystemRepresentation;
     OnBigStack(^{
         // Something may be under way that can't be written down: that passes within a few frames.
         int frames = 0;
-        for (; !sys->snapshotReady() && !sys->halted() && frames < 300; ++frames) { sys->runFrame(); sys->takeAudio(); }
+        for (; !sys->snapshotReady() && !sys->halted() && frames < 300; ++frames) { sys->runFrame(); sys->takeAudio(); if (trophies) trophies->frame(*sys); }
+        sys->alongside = trophies ? trophies->progress() : std::string();
         std::vector<uint8_t> state;
         if (sys->halted()) *why = "the game has stopped, so there is nothing to save";
         else if (!sys->saveSnapshot(state)) *why = "the game is busy loading. Try again in a moment";
@@ -431,6 +436,7 @@ static BOOL StateError(NSError **error, const std::string &why) {
         if (ps2::readStateFile(file, &info, &state, why) && sys->fitsGame(info, why)) sys->loadSnapshot(state, why);
     });
     if (!trouble.empty()) return StateError(error, trouble);
+    if (ps2::Achievements *trophies = [self achievements]) trophies->setProgress(sys->alongside);
     _pictureVblank = sys->vblankCount();
     [self deliverFrame];
     return YES;
@@ -520,6 +526,8 @@ static BOOL StateError(NSError **error, const std::string &why) {
 - (void)runLoop {
     ps2::promoteThread(ps2::kEeThread);
     using Clock = std::chrono::steady_clock;
+    TrophyClient *trophyClient = self.trophies;        // (kept as long as this thread runs)
+    ps2::Achievements *const trophies = static_cast<ps2::Achievements *>(trophyClient.core);
     const auto frameTime = std::chrono::microseconds(16667); // 60 Hz
     auto nextFrame = Clock::now();
     auto statTime = Clock::now();
@@ -718,6 +726,7 @@ static BOOL StateError(NSError **error, const std::string &why) {
             bool frameDone = r == ps2::StopReason::Present ||
                              (r == ps2::StopReason::VBlank && !_sys->usesHostPresent());
             if (frameDone) {
+                if (trophies) trophies->frame(*_sys);
                 // Work comes in lumps (a game frame spans two vblanks, and some are heavier), so
                 // being late now and then is made up for by the next light one. Only a delay of
                 // more than a few vblanks is written off.

@@ -426,6 +426,7 @@ struct SpineShelf: View {
                 Menu {
                     if waiting { Button { play(game, shown, yaw) } label: { Label("Start over", systemImage: "arrow.counterclockwise") } }
                     Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
+                    Button { model.showingTrophies = game } label: { Label("Achievements", systemImage: "trophy") }
                     Button { model.showingMods = game } label: { Label("Mods", systemImage: "puzzlepiece.extension") }
                     Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
                     if CoverFinder.problem(with: CoverFinder.address) == nil {
@@ -439,6 +440,8 @@ struct SpineShelf: View {
                 .accessibilityLabel("More")
             }
             .padding(.top, m.wide ? 16 : 24)
+            TrophyLine(trophies: model.trophies, game: game, height: m.wide ? 42 : 50) { model.showingTrophies = game }
+                .padding(.top, 10)
         }
         .foregroundStyle(.white)
     }

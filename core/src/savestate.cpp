@@ -186,6 +186,7 @@ void System::snapshotFields(Snap& s) {
     s.io(timers_, alarms_, alarmIrqs_, alarmRoutine_, exec_, execLow_, execHigh_, bootArgs_, stackBase_);
     s.io(cyclesInFrame_, vblanks_, vblankStartFired_, hostPresented_, lineBuf_);
     s.section("kernel");
+    s.io(alongside);
 }
 
 bool System::saveSnapshot(std::vector<uint8_t>& out) {

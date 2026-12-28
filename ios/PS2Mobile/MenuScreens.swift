@@ -9,7 +9,7 @@ struct MenuView: View {
     @Binding var showImporter: Bool
     @Binding var showCards: Bool
 
-    enum Tab { case games, settings, profile }
+    enum Tab { case games, trophies, settings, profile }
     @State private var tab = Tab.games
     /// The camera is down at the shelf (all games) instead of at the TV (the last game).
     @State private var shelf = false
@@ -65,6 +65,8 @@ struct MenuView: View {
 
     @ViewBuilder private func content(wide: Bool, topInset: CGFloat) -> some View {
         switch tab {
+        case .trophies:
+            TrophiesScreen(model: model, trophies: model.trophies)
         case .settings:
             SettingsScreen(model: model, showCards: $showCards)
         case .profile:
@@ -193,6 +195,7 @@ private struct MenuTabBar: View {
         HStack {
             HStack(spacing: 0) {
                 item(.games, "Games", "gamecontroller")
+                item(.trophies, "Trophies", "trophy")
                 item(.settings, "Settings", "gearshape")
                 item(.profile, "Profile", "person")
             }
@@ -226,13 +229,13 @@ private struct MenuTabBar: View {
                         Image(systemName: on ? symbol + ".fill" : symbol).font(.system(size: 16, weight: .medium))
                         Text(title).font(.system(size: 13, weight: on ? .semibold : .medium))
                     }
-                    .frame(width: 104, height: 42)
+                    .frame(width: 98, height: 42)
                 } else {
                     VStack(spacing: 3) {
                         Image(systemName: on ? symbol + ".fill" : symbol).font(.system(size: 19, weight: .medium))
                         Text(title).font(.system(size: 10.5, weight: on ? .semibold : .medium))
                     }
-                    .frame(width: 84, height: 54)
+                    .frame(width: 63, height: 54)
                 }
             }
             .foregroundStyle(.primary)
@@ -721,6 +724,7 @@ private struct SettingsScreen: View {
                         Text("Do it while the game is paused or stuck. The report is one ZIP file with the logs and the console's memory. Send it only to whoever fixes the app: it contains parts of the game.")
                     }
                     recordings
+                    Section { NavigationLink("Licenses") { LicensesScreen() } }
                 }
             }
             .scrollContentBackground(.hidden)
@@ -794,6 +798,29 @@ private struct SettingsScreen: View {
         } header: { Text("Box covers") } footer: {
             Text(verbatim: "Empty: nothing is looked up. To use a cover site, paste its address with ${serial} where the game's ID goes, for example https://example.com/covers/${serial}.jpg. New games are then looked up when you add them. Covers you chose yourself are kept.")
         }
+    }
+}
+
+/// What the libraries in the app ask to be shown.
+private struct LicensesScreen: View {
+    private let rcheevos = """
+        MIT License
+
+        Copyright (c) 2018 RetroAchievements.org
+
+        Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+        The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+        """
+    var body: some View {
+        Form { Section("rcheevos (achievements)") { Text(rcheevos).font(.footnote).foregroundStyle(.secondary) } }
+            .scrollContentBackground(.hidden)
+            .background(surface.ignoresSafeArea())
+            .navigationTitle("Licenses")
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 76) }
     }
 }
 

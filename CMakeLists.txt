@@ -1,10 +1,16 @@
 cmake_minimum_required(VERSION 3.16)
-project(ps2ios_core CXX)
+project(ps2ios_core C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
+
+# RetroAchievements' library (see third_party/rcheevos/README.md)
+file(GLOB_RECURSE RCHEEVOS third_party/rcheevos/src/*.c)
+add_library(rcheevos STATIC ${RCHEEVOS})
+target_include_directories(rcheevos PUBLIC third_party/rcheevos/include)
+target_compile_definitions(rcheevos PUBLIC RC_HASH_NO_ROM RC_HASH_NO_ENCRYPTED RC_HASH_NO_ZIP)
 
 add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp core/src/disc.cpp core/src/packed.cpp core/src/mods.cpp core/src/ee_mmi.cpp core/src/ee_fast.cpp core/src/kernel.cpp core/src/boot.cpp core/src/timers.cpp core/src/vu0.cpp core/src/threads.cpp core/src/gs.cpp core/src/dmac.cpp
   core/src/vuthread.cpp core/src/gs_gpu_null.cpp core/src/gfxrec.cpp core/src/vu.cpp core/src/vu_fast.cpp core/src/ipu.cpp core/src/iop.cpp
@@ -12,7 +18,9 @@ add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp 
     core/src/iop_libs.cpp
     core/src/spu2.cpp
     core/src/iop_libsd.cpp
-    core/src/memcard.cpp core/src/sio2.cpp core/src/savestate.cpp)
+    core/src/memcard.cpp core/src/sio2.cpp core/src/savestate.cpp core/src/achievements.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(ps2core PUBLIC rcheevos Threads::Threads)
 target_include_directories(ps2core PUBLIC core/include)
 target_compile_options(ps2core PRIVATE -Wall -Wextra)
 # As in the app: no fused multiply-add, whose last digit differs from the PS2 maths done in steps.
@@ -49,3 +57,5 @@ add_executable(mods_unit tests/mods_unit.cpp)
 target_link_libraries(mods_unit ps2core)
 add_executable(state_unit tests/state_unit.cpp)
 target_link_libraries(state_unit ps2core)
+add_executable(achievements_unit tests/achievements_unit.cpp)
+target_link_libraries(achievements_unit ps2core)

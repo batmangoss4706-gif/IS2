@@ -439,3 +439,14 @@ took 0.1-0.6 W elsewhere: iOS sees a burst of work, not that there is time for i
 picture is due. Apple documents this for sound only, and only real-time threads may take part, so the four threads
 of the frame's main line become that while it is on. Not measured yet: the status line shows "deadline hint on, 4
 threads, N frames" and any error, next to the watts, the clock speed and the heat; compare the same scene both ways.
+
+## Achievements (27 Dec)
+
+`achievements.cpp` wraps rcheevos' rc_client: signing in, the running game's set (looked at once a frame, only on the
+emulator's thread), unlocks, and lists of games that aren't running (`achievementsets` and `unlocks`, so that looking
+doesn't count as playing). The app does the networking (`TrophyClient.mm`) and the screens (`TrophyStore.swift`,
+`TrophyScreens.swift`). Unlocks the site doesn't have yet are in a file until it does. How far counting achievements are
+is part of a save state (`System::alongside`). `achievements_unit` has a stand-in for the site.
+
+Casual mode only: hardcore would mean no save states and no codes, and RetroAchievements approves an emulator for it
+only after six months in public. Their server sees "IS2/VERSION (iOS X.Y) rcheevos/12.5"; the version may only go up.

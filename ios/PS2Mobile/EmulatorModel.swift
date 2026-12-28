@@ -23,6 +23,8 @@ final class EmulatorModel: ObservableObject {
     @Published var alertMessage: String?
 
     private let emulator = PS2Emulator()
+    /// Achievements: the account, the lists, and what pops up.
+    let trophies = TrophyStore()
     func setVuThread(_ on: Bool) { emulator.multithreadedVU = on }
     func setEeCycleRate(_ rate: Double) { emulator.eeCycleRate = rate }
     func setAutoSkip(_ on: Bool) { emulator.autoSkip = on }
@@ -47,6 +49,7 @@ final class EmulatorModel: ObservableObject {
     private var controllerAnalog: UInt32 = 0x80808080 { didSet { pushAnalog() } }
 
     init() {
+        emulator.trophies = trophies.client
         emulator.firstPictureHandler = { [weak self] in self?.hasPicture = true }
         emulator.logHandler = { [weak self] text in self?.appendLog(text) }
         emulator.stoppedHandler = { [weak self] reason in
@@ -69,7 +72,8 @@ final class EmulatorModel: ObservableObject {
         GCController.controllers().forEach(attach)
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, self.emulator.isRunning else { return }
+            guard let self else { return }
+            guard self.emulator.isRunning else { self.trophies.client.idle(); return }
             self.fps = self.emulator.fps
             self.speedPercent = self.emulator.speedPercent
             self.mips = self.emulator.mips
@@ -473,7 +477,9 @@ final class EmulatorModel: ObservableObject {
     /// One is being written or read.
     @Published private(set) var stateBusy = false
     @Published var stateNote: String?
-    private var haltedForStates = false
+    private var haltedForSheet = false
+    /// The game whose achievements are being looked at.
+    @Published var showingTrophies: Game?
 
     /// In the Files app under On My iPhone › IS2 › States, a folder for each game. (A mod often has the number
     /// of the game it was made from, so the file's name is part of it.)
@@ -496,20 +502,33 @@ final class EmulatorModel: ObservableObject {
     func isCurrent(_ game: Game) -> Bool { playing == game.id && (inGame || paused == game.id) }
     var canSaveStates: Bool { inGame && playing != nil }
 
+    /// Where a game's file is now.
+    static func file(of game: Game) -> URL? {
+        var stale = false
+        return try? URL(resolvingBookmarkData: game.bookmark, bookmarkDataIsStale: &stale)
+    }
+
     /// From the game: it waits while the list is open.
-    func openStates() {
-        guard inGame, let game = library.first(where: { $0.id == playing }) else { return }
-        guard emulator.isRunning else { showingStates = game; return }
-        emulator.stop()
-        haltedForStates = true
-        showingStates = game
+    func openStates() { if let game = haltForSheet() { showingStates = game } }
+    func openTrophies() { if let game = haltForSheet() { showingTrophies = game } }
+
+    private func haltForSheet() -> Game? {
+        guard inGame, let game = library.first(where: { $0.id == playing }) else { return nil }
+        if emulator.isRunning {
+            emulator.stop()
+            haltedForSheet = true
+        }
+        return game
     }
 
     /// The list was closed.
     func closeStates() {
         states = []
-        guard haltedForStates else { return }
-        haltedForStates = false
+        goOnAfterSheet()
+    }
+    func goOnAfterSheet() {
+        guard haltedForSheet else { return }
+        haltedForSheet = false
         guard inGame, !emulator.halted else { return }
         emulator.start()
         marksRunning(true)
@@ -788,7 +807,10 @@ final class EmulatorModel: ObservableObject {
         let codes = library.first { $0.id == game.id }?.codes ?? [:]
         emulator.codes = Dictionary(uniqueKeysWithValues: codes.map { (folder.appendingPathComponent($0.key).path(percentEncoded: false), $0.value) })
         bootDisc(url: url, state: state)
-        if inGame { playing = game.id; playingSince = Date(); marksRunning(true) }
+        if inGame {
+            playing = game.id; playingSince = Date(); marksRunning(true)
+            trophies.begin(game, disc: url.path(percentEncoded: false))
+        }
     }
 
     /// The home button: back to the games, with this one kept as it is until it is continued,
@@ -889,6 +911,7 @@ final class EmulatorModel: ObservableObject {
 
     private func releaseDisc() {
         emulator.stop()
+        trophies.end()
         paused = nil
         discURL?.stopAccessingSecurityScopedResource()
         discURL = nil

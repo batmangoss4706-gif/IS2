@@ -125,6 +125,7 @@ public:
     // it fails after it has begun, the machine is halted.
     // Raise kSnapshotVersion whenever what is kept changes its meaning.
     static constexpr uint32_t kSnapshotVersion = 1;
+    std::string alongside;                                     // whatever the app wants kept with a state (achievements' progress)
     bool snapshotReady() const { return loaded_ && !halted_ && iopk_->quiet() && gfxRecPath_.empty(); }
     bool saveSnapshot(std::vector<uint8_t>& out);
     bool loadSnapshot(const std::vector<uint8_t>& in, std::string* error);
@@ -178,6 +179,7 @@ public:
     void traceGsFrame(uint64_t frame, std::function<void(const std::string&)> out) { gsTraceFrame_ = frame; gs_.traceOut = std::move(out); }
 
     Bus& bus() { return bus_; }
+    const Bus& bus() const { return bus_; }
     EE& cpu() { return cpu_; }
 
 private:

@@ -20,6 +20,9 @@ so it needs no StikDebug, no debugger tricks, and works on iOS 26.
   `.pnach` files change a game while it runs: hold a game on the shelf and choose Mods.
 - **Save states:** the clock button in the bar at the top keeps a game exactly as it is at that moment, as often
   as wanted; from there, or by holding the game on the shelf, it goes back to any of them.
+- **Achievements:** from [RetroAchievements](https://retroachievements.org), with an account there (casual mode). They
+  pop up while playing; the Trophies tab has every game's list, and so has each game on the shelf. Uses their library
+  rcheevos (MIT, `third_party/rcheevos`).
 - **The full set of R5900 128-bit multimedia (MMI) instructions.**
 - **Kernel calls done in C++** for program start-up (SetupThread, SetupHeap, FlushCache, Exit).
 - **iPhone app:** picture display, on-screen D-pad/buttons, Bluetooth controllers

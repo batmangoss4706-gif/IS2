@@ -42,6 +42,7 @@ struct ContentView: View {
         .sheet(item: $model.report) { ShareSheet(file: $0.file).presentationDetents([.medium, .large]) }
         .sheet(item: $model.showingMods) { ModsView(model: model, game: $0).preferredColorScheme(.dark) }
         .sheet(item: $model.showingStates, onDismiss: { model.closeStates() }) { StatesView(model: model, game: $0).preferredColorScheme(.dark) }
+        .sheet(item: $model.showingTrophies, onDismiss: { model.goOnAfterSheet() }) { TrophySheet(trophies: model.trophies, game: $0).preferredColorScheme(.dark) }
         .sheet(isPresented: $showCards) { MemoryCardsView(model: model).preferredColorScheme(.dark) }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.wentToBackground() }
@@ -134,6 +135,7 @@ struct ContentView: View {
                     Spacer(minLength: 0)
                     if showLog { logView.background(.black.opacity(0.75)).padding(.horizontal, 8) }
                 }
+                TrophyBanners(trophies: model.trophies).padding(.top, showBar ? 52 : 10)
             }
         }
         .background(Color.black.ignoresSafeArea())
@@ -156,6 +158,7 @@ struct ContentView: View {
             Button { model.goHome() } label: { Label("Menu", systemImage: "house") }
             if model.canSaveStates {
                 Button { model.openStates() } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
+                Button { model.openTrophies() } label: { Label("Achievements", systemImage: "trophy") }
             }
             Button { showLog.toggle() } label: { Label("Log", systemImage: "text.alignleft") }
             Button { UIPasteboard.general.string = model.reportText } label: {

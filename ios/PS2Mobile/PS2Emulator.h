@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import "GameDisplay.h"
+#import "TrophyClient.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -22,6 +23,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// While the phone is hot, a game that draws 60 pictures a second only draws every other one: the
 /// graphics chip then does about half the work, and the game keeps its speed.
 @property (atomic) BOOL coolWhenHot;
+/// Looks at the game's memory once a frame. Set before a game starts.
+@property (atomic, strong, nullable) TrophyClient *trophies;
 /// Tell iOS when each picture is due (see FrameDeadline.h): the chip may then run slower and cooler.
 @property (atomic) BOOL frameDeadline;
 /// EE block engine: game code decoded once per block (applied between frames).
