@@ -18,8 +18,10 @@ jobs:
           ./probe
       - name: Build the GPU-vs-CPU scene test
         run: |
-          clang++ -fobjc-arc -std=c++17 -DPS2_HAS_METAL -O2 -ffp-contract=off -fno-math-errno -Icore/include \
-            core/src/*.cpp core/src/gs_metal.mm tools/gpu_scene_test.cpp \
+          defs="-DRC_HASH_NO_ROM -DRC_HASH_NO_ENCRYPTED -DRC_HASH_NO_ZIP -Ithird_party/rcheevos/include"
+          mkdir rc && (cd rc && clang -O2 -c ${defs/-Ithird/-I../third} $(find ../third_party/rcheevos/src -name "*.c"))
+          clang++ -fobjc-arc -std=c++17 -DPS2_HAS_METAL -O2 -ffp-contract=off -fno-math-errno $defs -Icore/include \
+            core/src/*.cpp rc/*.o core/src/gs_metal.mm tools/gpu_scene_test.cpp \
             -framework Metal -framework Foundation -o gpu_scene_test
       - name: Synthetic scenes drawn on the GPU match the CPU renderer
         run: |

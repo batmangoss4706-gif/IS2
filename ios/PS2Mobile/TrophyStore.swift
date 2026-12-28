@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Security
 import UIKit
@@ -381,7 +382,7 @@ enum TrophyPictures {
             data = got
             try? got.write(to: file, options: .atomic)
         }
-        guard let data, let image = UIImage(data: data) else { return nil }
+        guard let found = data, let image = UIImage(data: found) else { return nil }
         memory.setObject(image, forKey: address as NSString)
         return image
     }
