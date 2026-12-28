@@ -1,6 +1,5 @@
 #import "PS2Emulator.h"
 #import "CrashLog.h"
-#import "FrameDeadline.h"
 #include "ps2core/achievements.h"
 #include "ps2core/disc.h"
 #include "ps2core/packed.h"
@@ -546,6 +545,7 @@ static BOOL StateError(NSError **error, const std::string &why) {
     // own, as it does on the console, instead of everything running slow with stretched sound.
     double relief = 0; int slowFor = 0, easyFor = 0;
     bool cool = false; int coolBad = 0;                // every other picture, while the phone is hot
+    int coolGood = 0, coolNeed = 4;                    // seconds at 60 in a row, and how many it takes (more each time it didn't last)
     // The GPU's share of the time, twice a second: skipping frames only helps if that is the limit.
     double gpuShare = 0, gsShare = 0, gsBusy0 = _sys->hostTimes().gs, gpuBusy0 = _sys->gpuBusySeconds(), filter0 = _display.gpuSeconds; auto gpuTime = Clock::now();
     uint64_t energy0 = 0; double filterStat = filter0, all0 = 0, fast0 = 0;
@@ -563,11 +563,11 @@ static BOOL StateError(NSError **error, const std::string &why) {
             {
                 // Record each settings change in the session log.
                 char cfg[400];
-                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | pad driver %s | picture %s%s | filter %d | deadline hint %s\n",
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | pad driver %s | picture %s%s | filter %d\n",
                          self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.autoSkip ? "auto" : "off",
                          self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.gpuRaster ? " (3D hardware)" : "", self.vuLag ? "on" : "off",
                          self.originalDiscSpeed ? "as on the console" : "quick", self.ownPadDriver ? "from the disc" : "built in",
-                         _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "", _display.filter, self.frameDeadline ? "on" : "off");
+                         _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "", _display.filter);
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
@@ -596,8 +596,6 @@ static BOOL StateError(NSError **error, const std::string &why) {
             _sys->padState = _held.load() | tapBits;
             if (tapLeft > 0 && --tapLeft == 0) tapBits = 0;
             _sys->padAnalog = self.analog;
-            FrameDeadlineSet(self.frameDeadline);
-            FrameDeadlineStart(std::chrono::duration<double>(nextFrame + frameTime - Clock::now()).count());      // (nextFrame: the end of the last one)
             _shownVblank.store(_sys->vblankCount(), std::memory_order_relaxed);
             const auto runStart = Clock::now();
             ps2::StopReason r = _sys->runFrame();
@@ -615,7 +613,6 @@ static BOOL StateError(NSError **error, const std::string &why) {
             }
 
             if (_sys->halted()) {
-                FrameDeadlineFinish();
                 [self keepMemory];
                 NSString *reason = r == ps2::StopReason::Exit ? @"Program exited."
                                                               : ToNSString(_sys->lastError());
@@ -683,9 +680,13 @@ static BOOL StateError(NSError **error, const std::string &why) {
                 {
                     const double own = cool ? 2 * _fps : _fps.load();
                     const bool want = self.coolWhenHot && heat >= 2 && !(behind && !cool);
-                    if (!want) { cool = false; coolBad = 0; }
-                    else if (!cool) { if (own > 50) { cool = true; coolBad = 0; CrashLogAppend("[app] hot: every other picture\n"); } }
-                    else if (own < 50) { if (++coolBad >= 2) { cool = false; CrashLogAppend("[app] every picture again\n"); } }
+                    if (!want) { cool = false; coolBad = coolGood = 0; }
+                    else if (!cool) {
+                        // (A game that is at 60 for a moment and at 40 the next shouldn't be switched back and forth.)
+                        coolGood = own > 55 ? coolGood + 1 : 0;
+                        if (coolGood >= coolNeed) { cool = true; coolBad = coolGood = 0; CrashLogAppend("[app] hot: every other picture\n"); }
+                    }
+                    else if (own < 50) { if (++coolBad >= 2) { cool = false; coolNeed = std::min(coolNeed * 2, 64); CrashLogAppend("[app] every picture again\n"); } }
                     else coolBad = 0;
                 }
                 if (light >= _display.economy) { coolFor = 0; _display.economy = light; }
@@ -710,7 +711,7 @@ static BOOL StateError(NSError **error, const std::string &why) {
                                                even, total, longest, _display.frameTime * 1000, CurrentPriority());
                 filterStat = filter; mhzLow = mhzHigh = 0;
                 std::string full = std::string(status) + "\nstate: " + dbg + mem;
-                full += " | threads" + ThreadLoads(secs) + " | deadline hint " + FrameDeadlineState();
+                full += " | threads" + ThreadLoads(secs);
                 CrashLogSetStatus(full.c_str());
                 std::string line = "[status] " + std::string(status) + "\n[status] state: " + full.substr(full.find("\nstate: ") + 8) + "\n";
                 CrashLogAppend(line.c_str());
@@ -750,13 +751,11 @@ static BOOL StateError(NSError **error, const std::string &why) {
                 if (!behind) behind = self.autoSkip && late > 0.012 && drawWait > 0.001 && (gpuShare > 0.92 || gsShare > 0.88);
                 else if ((gpuShare < 0.55 && gsShare < 0.45) || !self.autoSkip) behind = false;
                 _sys->setBehind(behind || cool);
-                FrameDeadlineFinish();
                 if (late < 0) std::this_thread::sleep_until(nextFrame);
                 else if (late > 0.066) nextFrame = now - std::chrono::milliseconds(66);
             }
         }
     }
-    FrameDeadlineFinish();
     // Given up on a game that had stopped: the log gets to see where.
     if (const std::string stuck = _sys->stuckReport(_newPictures, true); !stuck.empty()) CrashLogAppend(stuck.c_str());
     CrashLogWriteSession();

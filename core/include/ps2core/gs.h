@@ -98,6 +98,7 @@ public:
     struct Stats {
         uint64_t packets = 0, prims = 0, pixels = 0, uploads = 0, uploadQwords = 0;
         uint64_t primsByType[8] = {};
+        uint64_t mipPrims = 0;                    // drawn with a smaller version of their texture
         uint64_t texHits = 0, texBuilds = 0, texelsDecoded = 0, texReuses = 0, texPatches = 0, texVram = 0;
         // Times the emulator thread had to wait for drawing, by reason, and seconds waited.
         uint64_t syncs[8] = {};
@@ -109,6 +110,7 @@ public:
     // Draw trace: when enabled, consecutive primitives with the same state are
     // summarised as one line (count, bounding box, frame/texture/blend settings).
     bool tracing = false;
+    bool mipmaps = true;                          // off: always the full size (to compare)
     std::function<void(const std::string&)> traceOut;
     void flushTrace();
     uint64_t dispKey_ = 0;                        // what the last picture read out was made of
@@ -142,6 +144,8 @@ public:
     // Complete drawing state, for graphics recordings (ps2run --record-gfx / --replay).
     void saveState(std::string& out) const;
     bool loadState(const char*& p, const char* end);
+    uint64_t (&mipTables())[2][2] { return mip_; }
+    float& packedQ() { return qPacked_; }
     void snapshot(Snap& s);                       // the same for save states; only while nothing feeds the GS
 
 private:
@@ -157,6 +161,12 @@ private:
         uint64_t tex0 = 0, tex1 = 0, clamp = 0, xyoffset = 0, scissor = 0, alpha = 0;
         uint64_t test = 0, fba = 0, frame = 0, zbuf = 0;
     };
+    uint64_t mip_[2][2] = {};                     // MIPTBP1/2 of each context: where the smaller versions of a texture are
+    void mipAuto(int ctx);
+    int mipShift_ = 0;                            // the level of the current primitive's texture
+    bool mipSmaller_ = false, setupKept_ = false;
+    bool sameSetup(uint32_t type);
+    int mipLevel(uint32_t type, const Vertex* v, int n, bool& smaller) const;
 
     // GIF packet state
     uint64_t tag_[2] = {};
@@ -166,7 +176,7 @@ private:
 
     // Registers
     uint64_t prim_ = 0, prmodecont_ = 1, prmode_ = 0, rgbaq_ = 0, st_ = 0, uv_ = 0, fog_ = 0;
-    float q_ = 1.0f;
+    float q_ = 1.0f, qPacked_ = 1.0f;
     Ctx ctx_[2];
     uint64_t texclut_ = 0, texa_ = 0, fogcol_ = 0, dimx_ = 0, dthe_ = 0, colclamp_ = 1, pabe_ = 0;
     uint64_t bitbltbuf_ = 0, trxpos_ = 0, trxreg_ = 0, trxdir_ = 3;

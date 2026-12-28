@@ -83,6 +83,11 @@ static void program(const std::string& path) {
         check(a->said == b->said, "both print the same from there on");
         check(a->sys.bus().ram == b->sys.bus().ram && a->sys.bus().iopRam == b->sys.bus().iopRam, "and have the same in their memory");
         check(a->sys.gsVram() == b->sys.gsVram() && a->sys.instructionCount() == b->sys.instructionCount() && a->sys.halted() == b->sys.halted(), "and draw the same");
+        // Version 1 ended before the places of the smaller textures and what follows (56 bytes): it still loads.
+        std::vector<uint8_t> first(state.begin(), state.end() - 56);
+        auto d = std::make_unique<Machine>(elf);
+        StateInfo old = a->sys.stateInfo(); old.version = 1;
+        check(d->sys.fitsGame(old, &why) && d->sys.loadSnapshot(first, &why), "a state of the first version can still be loaded");
         // What doesn't fit is refused, not half used without a word.
         std::vector<uint8_t> cut(state.begin(), state.end() - 100);
         auto c = std::make_unique<Machine>(elf);

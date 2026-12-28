@@ -1577,9 +1577,10 @@ void IopKernel::libSio2man(int fn) {
         const uint32_t inDma = word(31), inBytes = std::min<uint32_t>(word(32) * word(33) * 4, 4096);
         const uint32_t outDma = word(34), outBytes = std::min<uint32_t>(word(35) * word(36) * 4, 4096);
         for (uint32_t i = 0; i < sent; ++i) sio2.push(cpu.read8(from + i));
+        if (inDma) sio2.blocksIn(word(32) * 4);
         if (inDma) for (uint32_t i = 0; i < inBytes; ++i) sio2.push(cpu.read8(inDma + i));
         sio2.transfer();
-        if (outDma) for (uint32_t i = 0; i < outBytes; ++i) cpu.write8(outDma + i, sio2.pop());
+        if (outDma && word(35)) for (uint32_t i = 0; i < outBytes; ++i) cpu.write8(outDma + i, sio2.inBlocks(i, word(35) * 4));
         cpu.write32(p, sio2.recv1); cpu.write32(p + 36, sio2.recv2); cpu.write32(p + 104, sio2.recv3);
         for (uint32_t i = 0; i < wanted; ++i) cpu.write8(to + i, sio2.pop());
         if (log && sio2.transfers == 1) log("[pad] the game talks to the controller with its own driver\n");
@@ -1802,6 +1803,7 @@ void IopKernel::hwWrite32(uint32_t addr, uint32_t value, int size) {
         r = (r & ~mask) | ((value << shift) & mask);
         if (ch == 0 && ((addr >> 2) & 3) == 2 && (r & 0x01000000u)) {
             const uint32_t n = std::min<uint32_t>((sio2Dma_[0][1] & 0xFFFF) * (sio2Dma_[0][1] >> 16) * 4, 4096);
+            sio2.blocksIn((sio2Dma_[0][1] & 0xFFFF) * 4);
             for (uint32_t i = 0; i < n; ++i) sio2.push(cpu.read8((sio2Dma_[0][0] & 0x1FFFFF) + i));
             r &= ~0x01000000u;
             raiseIrq(32 + 11);
@@ -1823,7 +1825,7 @@ void IopKernel::sio2OutDma() {
     uint32_t* d = sio2Dma_[1];
     if (!(d[2] & 0x01000000u)) return;
     const uint32_t n = std::min<uint32_t>((d[1] & 0xFFFF) * (d[1] >> 16) * 4, 4096);
-    for (uint32_t i = 0; i < n; ++i) cpu.write8((d[0] & 0x1FFFFF) + i, sio2.pop());
+    for (uint32_t i = 0; i < n; ++i) cpu.write8((d[0] & 0x1FFFFF) + i, sio2.inBlocks(i, (d[1] & 0xFFFF) * 4));
     d[2] &= ~0x01000000u;
     raiseIrq(32 + 12);
 }

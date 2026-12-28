@@ -30,6 +30,9 @@ public:
         infoSeen_[slot] = false;
         curDir_[slot] = "/";
     }
+    // The same card for games with a card driver of their own (rawcard.h): one file in its folder.
+    std::string rawFile(int slot) const;
+    bool changedSince[2] = {false, false};  // set by loading a state: not the card it was made with any more
     // EE memory access, supplied by System.
     std::function<uint8_t*(uint32_t addr, uint32_t size)> eeMemory;
     std::function<void(const std::string&)> log;

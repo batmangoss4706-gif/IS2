@@ -25,8 +25,6 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic) BOOL coolWhenHot;
 /// Looks at the game's memory once a frame. Set before a game starts.
 @property (atomic, strong, nullable) TrophyClient *trophies;
-/// Tell iOS when each picture is due (see FrameDeadline.h): the chip may then run slower and cooler.
-@property (atomic) BOOL frameDeadline;
 /// EE block engine: game code decoded once per block (applied between frames).
 @property (atomic) BOOL eeBlocks;
 // The disc drive at the console's own speed (long loading times) instead of a quick one.

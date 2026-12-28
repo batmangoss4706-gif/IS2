@@ -780,6 +780,8 @@ bool IopKernel::syscall(uint32_t code) {
     const int lib = static_cast<int>((code >> 8) & 0xFFF) - 1;
     const int fn = static_cast<int>(code & 0xFF);
     if (lib >= 0x3FF && lib - 0x3FF < static_cast<int>(missingLibs_.size())) {   // stubbed import
+        // The card is who it says it is (SecrAuthCard; asked by drivers for memory cards, see rawcard.h).
+        if (fn == 6 && missingLibs_[static_cast<size_t>(lib - 0x3FF)] == "secrman") { ret(1); return true; }
         const uint64_t key = (1ull << 40) | static_cast<uint64_t>(lib) << 8 | static_cast<uint64_t>(fn);
         if (std::find(reportedCalls_.begin(), reportedCalls_.end(), key) == reportedCalls_.end()) {
             reportedCalls_.push_back(key);

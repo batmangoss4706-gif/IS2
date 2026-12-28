@@ -1082,6 +1082,7 @@ void System::setupIopKernel() {
         sticks = padAnalog.load(std::memory_order_relaxed);
         return port == 0;
     };
+    iopk_->sio2.cardFile = [this](int slot) { return memcards.rawFile(slot); };
     // Games may load their drivers under any file name, or from memory: go by the name inside.
     iopk_->hostProvides = [this](const std::string& name, uint32_t version) {
         static const char* const kBuiltIn[] = {

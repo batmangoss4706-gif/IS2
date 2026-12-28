@@ -108,6 +108,10 @@ std::string MemoryCards::hostPath(int port, const std::string& psPath) const {
     return (fs::path(root) / (folder.empty() ? (port ? "slot2" : "slot1") : folder)).string() + psPath;
 }
 
+std::string MemoryCards::rawFile(int slot) const {
+    return root.empty() || !slotPresent[slot & 1] || cardFolder[slot & 1].empty() ? std::string() : hostPath(slot & 1, "/.card.ps2");
+}
+
 uint32_t MemoryCards::commandNumber(uint32_t fn) {
     if (fn < 0x70 || fn > 0x80) return fn;
     static constexpr uint8_t newer[17] = {0xFE, 0x02, 0x03, 0x05, 0x06, 0x04, 0x0D, 0x10, 0x01, 0x0F, 0x0A, 0x0C, 0x0E, 0x34, 0x35, 0x36, 0x11};
@@ -241,7 +245,8 @@ bool MemoryCards::call(uint32_t fn, const std::vector<uint8_t>& in, std::vector<
         if (!fs::is_directory(hostDir, ec)) { result(kNoEntry); return true; }
         std::vector<std::pair<std::string, bool>> names;        // name, is directory
         if (dir != "/") { names.push_back({".", true}); names.push_back({"..", true}); }
-        for (const auto& e : fs::directory_iterator(hostDir, ec)) names.push_back({e.path().filename().string(), e.is_directory()});
+        for (const auto& e : fs::directory_iterator(hostDir, ec))
+            if (std::string name = e.path().filename().string(); name[0] != '.') names.push_back({std::move(name), e.is_directory()});   // (rawFile, .DS_Store)
         // Mode 1 goes on where the last call stopped (for lists longer than the game's table).
         if (!(rd32(in, 8) & 1)) dirAt_ = 0;
         int count = 0;

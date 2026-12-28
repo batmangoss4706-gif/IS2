@@ -128,6 +128,7 @@ GS::~GS() {
 }
 
 void GS::reset() {
+    if (const char* e = std::getenv("PS2_MIPMAPS")) mipmaps = e[0] != '0';
     // The render thread and its helpers may still be drawing queued batches with
     // cached textures: let them finish before anything is wiped or freed.
     waitIdle(kSyncOther);
@@ -135,8 +136,9 @@ void GS::reset() {
     inPacket_ = false;
     nloop_ = nreg_ = regIndex_ = flg_ = 0;
     prim_ = prmode_ = rgbaq_ = st_ = uv_ = fog_ = 0;
-    prmodecont_ = 1; q_ = 1.0f;
+    prmodecont_ = 1; q_ = qPacked_ = 1.0f;
     for (Ctx& c : ctx_) c = Ctx{};
+    std::memset(mip_, 0, sizeof mip_); setupKept_ = false;
     texclut_ = texa_ = fogcol_ = dimx_ = dthe_ = pabe_ = 0; colclamp_ = 1;
     bitbltbuf_ = trxpos_ = trxreg_ = 0; trxdir_ = 3; trxActive_ = false; rd_ = Trx{};
     trxPending_ = 0; trxPendingBits_ = 0;
@@ -241,8 +243,10 @@ void GS::gifData(const uint64_t* q, size_t count, int path) {
             nreg_ = bits(lo, 60, 4); if (!nreg_) nreg_ = 16;
             regIndex_ = 0;
             ++stats.packets;
-            if ((lo >> 46) & 1) writeReg(0x00, bits(lo, 47, 11));   // PRE: PRIM from the tag
-            inPacket_ = nloop_ != 0;
+            inPacket_ = nloop_ != 0;                               // (otherwise the rest of the tag means nothing)
+            if (!inPacket_) continue;
+            qPacked_ = 1.0f;
+            if (((lo >> 46) & 1) && flg_ == 0) writeReg(0x00, bits(lo, 47, 11));   // PRE: PRIM from the tag
             continue;
         }
         if (flg_ == 0) {                                            // PACKED
@@ -274,13 +278,16 @@ void GS::packedWrite(uint8_t reg, uint64_t lo, uint64_t hi) {
     case 0x0: writeReg(0x00, lo & 0x7FF); break;
     case 0x1: {                                                     // RGBAQ (Q from the last ST)
         const uint64_t r = lo & 0xFF, g = (lo >> 32) & 0xFF, b = hi & 0xFF, a = (hi >> 32) & 0xFF;
+        q_ = qPacked_;
         uint32_t qbits; std::memcpy(&qbits, &q_, 4);
         rgbaq_ = r | (g << 8) | (b << 16) | (a << 24) | (static_cast<uint64_t>(qbits) << 32);
         break; }
-    case 0x2: {                                                     // ST (+Q)
+    // ST (+Q). The Q waits for the next colour: vertices have the one that was written along with their colour. (Jak
+    // and Daxter's shadows send the colour first and garbage as the first corner's Q, which nothing looks at.)
+    case 0x2: {
         st_ = lo;
         uint32_t qb = static_cast<uint32_t>(hi);
-        std::memcpy(&q_, &qb, 4);
+        std::memcpy(&qPacked_, &qb, 4);
         break; }
     case 0x3: uv_ = (lo & 0x3FFF) | (((lo >> 32) & 0x3FFF) << 16); break;
     case 0x4: {                                                     // XYZF2 / XYZF3
@@ -306,6 +313,7 @@ void GS::packedWrite(uint8_t reg, uint64_t lo, uint64_t hi) {
 }
 
 void GS::writeReg(uint8_t reg, uint64_t v) {
+    if (reg >= 0x06 && reg < 0x50 && reg != 0x0A && reg != 0x0C && reg != 0x0D) setupKept_ = false;
     switch (reg) {
     case 0x00: prim_ = v & 0x7FF; vcount_ = 0; break;
     case 0x01: rgbaq_ = v; { uint32_t qb = static_cast<uint32_t>(v >> 32); std::memcpy(&q_, &qb, 4); } break;
@@ -319,11 +327,12 @@ void GS::writeReg(uint8_t reg, uint64_t v) {
         Ctx& c = ctx_[reg - 0x06];
         if (bits(v, 51, 4) == PSMCT24) v &= ~(1ull << 51);              // a palette in PSMCT24 is read like PSMCT32 (Kingdom Hearts' title)
         c.tex0 = v;
+        if ((c.tex1 >> 9) & 1) mipAuto(reg - 0x06);
         if (isIndexed(bits(v, 20, 6))) loadClut(v);
         break; }
     case 0x08: case 0x09: ctx_[reg - 0x08].clamp = v; break;
     case 0x0A: fog_ = v; break;
-    case 0x14: case 0x15: ctx_[reg - 0x14].tex1 = v; break;
+    case 0x14: case 0x15: ctx_[reg - 0x14].tex1 = v; if ((v >> 9) & 1) mipAuto(reg - 0x14); break;
     case 0x16: case 0x17: {                                         // TEX2: PSM + CLUT fields only
         Ctx& c = ctx_[reg - 0x16];
         const uint64_t mask = (0x3Full << 20) | (0x7FFFFFFFull << 37);
@@ -335,6 +344,8 @@ void GS::writeReg(uint8_t reg, uint64_t v) {
     case 0x1A: prmodecont_ = v; break;
     case 0x1B: prmode_ = v; break;
     case 0x1C: texclut_ = v; break;
+    case 0x34: case 0x35: mip_[reg - 0x34][0] = v; break;
+    case 0x36: case 0x37: mip_[reg - 0x36][1] = v; break;
     case 0x3B: texa_ = v; break;
     case 0x3D: fogcol_ = v; break;
     case 0x40: case 0x41: ctx_[reg - 0x40].scissor = v; break;
@@ -738,13 +749,21 @@ void GS::vertexKick(uint64_t xyz, bool fogPresent, bool drawing) {
     if (vcount_ < needed) return;
 
     if (drawing) {
-        curPrim_ = attr;
-        cur_ = &c;
-        setupPixel();
+        if (!setupKept_ || curPrim_ != attr || cur_ != &c || !sameSetup(type)) {
+            curPrim_ = attr;
+            cur_ = &c;
+            setupPixel();
+        }
+        Vertex scaled[3];
+        const Vertex* vs = vq_;
+        if (ps_.tme && ps_.fst && mipShift_) {                     // texel positions are given for the full size
+            for (int k = 0; k < needed; ++k) { scaled[k] = vq_[k]; scaled[k].u >>= mipShift_; scaled[k].v >>= mipShift_; }
+            vs = scaled;
+        }
         ++stats.prims; ++stats.primsByType[type];
         drewSinceRead = true;
-        if (tracing) traceDraw(type, vq_, needed);
-        enqueuePrim(type, vq_);
+        if (tracing) traceDraw(type, vs, needed);
+        enqueuePrim(type, vs);
     }
     switch (type) {
     case 0: case 1: case 3: case 6: vcount_ = 0; break;
@@ -1734,7 +1753,6 @@ void GS::renderLoop() {
         if (quit_) return;
         if (sent < submitted_) {
             lk.unlock();
-            tickThread();
             const int slot = static_cast<int>(sent % kFly);
             flyPixelsSlot_[slot] = renderBatch(fly_[slot]);
             seqs[slot] = gpuQueued_ ? gpu_->lastSeq() : 0;
@@ -2383,6 +2401,80 @@ void GS::decodeTexture(TexEntry& e, const PixSetup& p, uint64_t texa, const uint
     decodeRect(e, p, texa, 0, 0, p.tw, p.th, from ? from : vram.data());
 }
 
+// TEX1.MTBA: the GS works out itself where levels 1 to 3 are, one right behind the other.
+void GS::mipAuto(int ctx) {
+    const uint64_t t0 = ctx_[ctx].tex0;
+    uint32_t bpp;
+    switch (bits(t0, 20, 6)) {
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: bpp = 16; break;
+    case PSMT8: bpp = 8; break;
+    case PSMT4: bpp = 4; break;
+    default: bpp = 32; break;
+    }
+    uint32_t bp = bits(t0, 0, 14), bw = bits(t0, 14, 6), w = 1u << std::min<uint32_t>(bits(t0, 26, 4), 10);
+    uint64_t m = 0;
+    for (int k = 0; k < 3; ++k) {                          // (taken for square, as wide as they are; a block at least)
+        bp += (w * w * bpp / 8 + 255) / 256;
+        bw = std::max(1u, bw >> 1); w = std::max(1u, w >> 1);
+        m |= (static_cast<uint64_t>(bp & 0x3FFF) | static_cast<uint64_t>(bw) << 14) << (k * 20);
+    }
+    mip_[ctx][0] = m;
+}
+
+// Which of a texture's sizes a primitive is drawn with. The console decides for each pixel, by its distance
+// (Q); here the nearest point that is in the picture decides for all of it. Games send only the sizes they are
+// going to need: Ratchet, Hulk and Jak leave out the full size of whatever is far away, and its place in
+// memory holds something else by then. `smaller`: the texture is shrunk, so MMIN says how it is filtered.
+int GS::mipLevel(uint32_t type, const Vertex* v, int n, bool& smaller) const {
+    const uint64_t t1 = cur_->tex1;
+    const uint32_t mmin = bits(t1, 6, 3);
+    const int mxl = std::min<int>(static_cast<int>(bits(t1, 2, 3)), 6);
+    const float k = static_cast<float>(static_cast<int32_t>(bits(t1, 32, 12) << 20) >> 20) / 16.0f;
+    float lod = k;
+    if (!(t1 & 1)) {
+        if (ps_.fst) return 0;                               // no Q to go by
+        float q = 0;
+        if (type == 6) q = std::fabs(v[1].q);
+        else for (int i = 0; i < n; ++i) q = std::max(q, std::fabs(v[i].q));
+        if (type >= 3 && type <= 5) {
+            // A corner outside of the picture can be much nearer than anything that is seen.
+            const float ax = v[0].x / 16.0f, ay = v[0].y / 16.0f, bx = v[1].x / 16.0f - ax, by = v[1].y / 16.0f - ay, cx = v[2].x / 16.0f - ax, cy = v[2].y / 16.0f - ay;
+            const float area = bx * cy - cx * by;
+            const float x0 = static_cast<float>(ps_.scx0), x1 = static_cast<float>(ps_.scx1), y0 = static_cast<float>(ps_.scy0), y1 = static_cast<float>(ps_.scy1);
+            const float mnx = ax + std::min({0.0f, bx, cx}), mxx = ax + std::max({0.0f, bx, cx}), mny = ay + std::min({0.0f, by, cy}), mxy = ay + std::max({0.0f, by, cy});
+            if (std::fabs(area) > 1e-3f && (mnx < x0 || mxx > x1 || mny < y0 || mxy > y1)) {
+                const float d1 = v[1].q - v[0].q, d2 = v[2].q - v[0].q;
+                const float dx = (d1 * cy - d2 * by) / area, dy = (d2 * bx - d1 * cx) / area;
+                float seen = 0;
+                for (float x : {std::max(mnx, x0), std::min(mxx, x1)})
+                    for (float y : {std::max(mny, y0), std::min(mxy, y1)}) seen = std::max(seen, std::fabs(v[0].q + dx * (x - ax) + dy * (y - ay)));
+                if (seen > 0) q = std::min(q, seen);
+            }
+        }
+        if (!(q > 1e-30f)) return 0;
+        lod += -std::log2(q) * static_cast<float>(1u << bits(t1, 19, 2));
+    }
+    smaller = lod > 0;
+    if (!smaller || mmin < 2 || mmin > 5 || !mxl) return 0;
+    return std::clamp(static_cast<int>(mmin & 1 ? lod : lod + 0.5f), 0, mxl);
+}
+
+// Is everything as it was for the last primitive (nothing written but vertices)? Most of them are: a model is
+// thousands of triangles after one set of registers.
+bool GS::sameSetup(uint32_t type) {
+    boundBatch(false);
+    if (!ps_.tme) return true;
+    if (mipmaps) {
+        bool smaller = false;
+        const int lv = mipLevel(type, vq_, type == 0 ? 1 : type >= 3 && type <= 5 ? 3 : 2, smaller);
+        if (lv != mipShift_ || smaller != mipSmaller_) return false;
+        if (lv) ++stats.mipPrims;
+    }
+    for (size_t k = 0; k < tex_->pages.size(); ++k) if (pageGen_[tex_->pages[k]] != tex_->gens[k]) return false;
+    ++stats.texHits;
+    return true;
+}
+
 void GS::setupPixel() {
     const Ctx& c = *cur_;
     PixSetup& p = ps_;
@@ -2396,10 +2488,29 @@ void GS::setupPixel() {
     p.scaleU = static_cast<float>(p.tw); p.scaleV = static_cast<float>(p.th);
     p.tcc = (t0 >> 34) & 1; p.tfx = bits(t0, 35, 2); p.cpsm = bits(t0, 51, 4); p.csa = bits(t0, 56, 5);
     p.linear = (c.tex1 >> 5) & 1;
+    mipShift_ = 0; mipSmaller_ = false;
     p.wmS = bits(c.clamp, 0, 2); p.wmT = bits(c.clamp, 2, 2);
     p.minU = static_cast<int>(bits(c.clamp, 4, 10)); p.maxU = static_cast<int>(bits(c.clamp, 14, 10));
     p.minV = static_cast<int>(bits(c.clamp, 24, 10)); p.maxV = static_cast<int>(bits(c.clamp, 34, 10));
     p.aem = (texa_ >> 15) & 1; p.ta0 = bits(texa_, 0, 8);
+    if (p.tme && mipmaps) {
+        const uint32_t mmin = bits(c.tex1, 6, 3);
+        bool smaller = false;
+        const uint32_t type = prim_ & 7;
+        int lv = mipLevel(type, vq_, type == 0 ? 1 : type >= 3 && type <= 5 ? 3 : 2, smaller);
+        mipSmaller_ = smaller;
+        if (smaller) p.linear = mmin == 1 || mmin >= 4;
+        if (lv > 0) {
+            ++stats.mipPrims;
+            const uint64_t m = mip_[&c - ctx_][lv > 3];
+            const int at = ((lv - 1) % 3) * 20;
+            p.tbp = bits(m, at, 14); p.tbw = bits(m, at + 14, 6);
+            p.tw = std::max(1, p.tw >> lv); p.th = std::max(1, p.th >> lv);
+            p.scaleU = static_cast<float>(p.tw); p.scaleV = static_cast<float>(p.th);
+            p.minU >>= lv; p.maxU >>= lv; p.minV >>= lv; p.maxV >>= lv;
+            mipShift_ = lv;
+        }
+    }
     const uint64_t test = c.test;
     p.ate = test & 1; p.atst = bits(test, 1, 3); p.aref = static_cast<int>(bits(test, 4, 8)); p.afail = bits(test, 12, 2);
     p.date = (test >> 14) & 1; p.datm = (test >> 15) & 1; p.zte = (test >> 16) & 1; p.ztst = bits(test, 17, 2);
@@ -2421,6 +2532,7 @@ void GS::setupPixel() {
             if (!palStale_) for (int k = 0; k < 256; ++k) pal_[k] = p.cpsm == 0 ? clut_[k] : expand16(clut_[k], texa_, true);
         }
     }
+    setupKept_ = !p.tme || tex_;
 }
 
 PS2_INLINE uint32_t GS::texelFast(const DrawState& st, int u, int v) const {
@@ -2897,6 +3009,7 @@ void GS::saveState(std::string& o) const {
 
 bool GS::loadState(const char*& p, const char* end) {
     waitIdle(kSyncOther);                                // nothing may be drawing while state is replaced
+    setupKept_ = false;
     const size_t vb = vram.size() * 4;
     if (static_cast<size_t>(end - p) < vb) return false;
     std::memcpy(vram.data(), p, vb); p += vb;

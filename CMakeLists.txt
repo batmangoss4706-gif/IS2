@@ -18,7 +18,7 @@ add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp 
     core/src/iop_libs.cpp
     core/src/spu2.cpp
     core/src/iop_libsd.cpp
-    core/src/memcard.cpp core/src/sio2.cpp core/src/savestate.cpp core/src/achievements.cpp)
+    core/src/memcard.cpp core/src/rawcard.cpp core/src/sio2.cpp core/src/savestate.cpp core/src/achievements.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(ps2core PUBLIC rcheevos Threads::Threads)
 target_include_directories(ps2core PUBLIC core/include)
@@ -55,6 +55,8 @@ add_executable(packed_unit tests/packed_unit.cpp)
 target_link_libraries(packed_unit ps2core)
 add_executable(mods_unit tests/mods_unit.cpp)
 target_link_libraries(mods_unit ps2core)
+add_executable(mip_unit tests/mip_unit.cpp)
+target_link_libraries(mip_unit ps2core)
 add_executable(state_unit tests/state_unit.cpp)
 target_link_libraries(state_unit ps2core)
 add_executable(achievements_unit tests/achievements_unit.cpp)

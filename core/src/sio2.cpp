@@ -75,25 +75,30 @@ void Sio2::reset() {
 
 void Sio2::transfer() {
     ++transfers;
-    out_.clear(); outPos_ = 0;
+    out_.clear(); outPos_ = 0; ends_.clear();
     size_t at = 0;
     uint32_t failed = 0;
     for (int i = 0; i < 16 && send3[i]; ++i) {
         const uint32_t port = send3[i] & 3, send = send3[i] >> 8 & 0x1FF, receive = send3[i] >> 18 & 0x1FF;
         std::vector<uint8_t> cmd(send, 0), reply(receive, 0xFF);
+        if (inBlock_) at = static_cast<size_t>(i) * inBlock_;
         for (uint32_t k = 0; k < send && at < in_.size(); ++k) cmd[k] = in_[at++];
         uint32_t buttons = 0, sticks = 0x80808080u;
-        // Only controllers: memory cards are served without going through the wire, and there
-        // is no multitap or remote control. What isn't there leaves the line high.
+        // There is no multitap or remote control. What isn't there leaves the line high.
         const bool there = send && cmd[0] == 0x01 && port < 2 && readPad && readPad(static_cast<int>(port), buttons, sticks);
         if (there) pads_[port].packet(cmd.data(), cmd.size(), reply.data(), reply.size(), buttons, sticks);
-        else {
+        else if (send && cmd[0] == 0x81 && port >= 2 && cardFile) {
+            RawCard& card = cards[port - 2];
+            card.insert(cardFile(static_cast<int>(port) - 2));
+            if (!card.packet(cmd.data(), cmd.size(), reply.data(), reply.size())) failed |= 0x10000u << i;
+        } else {
             failed |= 0x10000u << i;
             if (send && cmd[0] == 0x01 && port < 2) pads_[port].reset();      // unplugged: starts afresh
         }
         out_.insert(out_.end(), reply.begin(), reply.end());
+        ends_.push_back(static_cast<uint32_t>(out_.size()));
     }
-    in_.clear();
+    in_.clear(); inBlock_ = 0;
     // Done, plus a flag for each command that nothing answered.
     recv1 = 0x1100u | failed | (failed ? 0xC000u : 0);
     recv2 = 0xF; recv3 = 0;

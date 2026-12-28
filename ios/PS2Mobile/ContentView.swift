@@ -19,7 +19,6 @@ struct ContentView: View {
     @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
     @AppStorage("ownPadDriver") private var ownPadDriver = false
     @AppStorage("vuLag") private var vuLag = true
-    @AppStorage("frameDeadline") private var frameDeadline = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
@@ -74,7 +73,7 @@ struct ContentView: View {
         } message: { _ in
             Text("This game is paused. Continue where you left off, or start it over? Starting over loses anything you haven't saved in the game.")
         }
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setCoolWhenHot(coolWhenHot); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setFrameDeadline(frameDeadline); model.setOriginalDiscSpeed(originalDiscSpeed); model.setOwnPadDriver(ownPadDriver); model.setRetroFilter(retroLook, amount: retroAmount) }
+        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setCoolWhenHot(coolWhenHot); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setOriginalDiscSpeed(originalDiscSpeed); model.setOwnPadDriver(ownPadDriver); model.setRetroFilter(retroLook, amount: retroAmount) }
         .onChange(of: retroLook) { _, look in model.setRetroFilter(look, amount: retroAmount) }
         .onChange(of: retroAmount) { _, amount in model.setRetroFilter(retroLook, amount: amount) }
     }
@@ -216,13 +215,6 @@ struct ContentView: View {
             } label: {
                 // CPU and VU1/GS threads overlapping across frames (off = in lockstep at every vblank).
                 Text(vuLag ? "Overlap" : "Lockstep").font(.caption.bold())
-            }
-            Button {
-                frameDeadline.toggle()
-                model.setFrameDeadline(frameDeadline)
-            } label: {
-                // iOS is told when each picture is due (a test: does the phone stay cooler?).
-                Text(frameDeadline ? "Hint on" : "Hint off").font(.caption.bold())
             }
             Button {
                 gpuRenderer.toggle()

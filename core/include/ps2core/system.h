@@ -123,8 +123,9 @@ public:
     // player's settings aren't part of it. saveSnapshot is false while something is under way that can't be kept
     // (snapshotReady; it passes within a few frames). loadSnapshot goes into a running game of the same disc; if
     // it fails after it has begun, the machine is halted.
-    // Raise kSnapshotVersion whenever what is kept changes its meaning.
-    static constexpr uint32_t kSnapshotVersion = 1;
+    // Raise kSnapshotVersion whenever something is added (at the end, so that older states can still be read:
+    // 2 brought where the smaller versions of textures are).
+    static constexpr uint32_t kSnapshotVersion = 2;
     std::string alongside;                                     // whatever the app wants kept with a state (achievements' progress)
     bool snapshotReady() const { return loaded_ && !halted_ && iopk_->quiet() && gfxRecPath_.empty(); }
     bool saveSnapshot(std::vector<uint8_t>& out);

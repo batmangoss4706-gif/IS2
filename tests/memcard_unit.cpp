@@ -7,7 +7,10 @@
 #include <thread>
 #include <vector>
 #include "ps2core/memcard.h"
+#include "ps2core/sio2.h"
 
+static int fails = 0;
+static void check(bool ok, const char* what) { if (!ok) { std::printf("FAILED: %s\n", what); ++fails; } }
 static std::vector<uint8_t> ee(1 << 20);
 static void p32(std::vector<uint8_t>& v, size_t o, uint32_t x) { if (v.size() < o + 4) v.resize(o + 4); std::memcpy(&v[o], &x, 4); }
 static std::vector<uint8_t> nameParam(int port, uint32_t flags, uint32_t maxent, uint32_t table, const char* name) {
@@ -26,14 +29,74 @@ static int32_t call(ps2::MemoryCards& mc, uint32_t fn, const std::vector<uint8_t
     if (!mc.call(fn, in, out)) return -9999;
     int32_t r; std::memcpy(&r, out.data(), 4); return r;
 }
+// The same card on the wire, for games with a card driver of their own.
+static void raw(const std::string& file) {
+    using ps2::RawCard;
+    uint8_t sum[3];
+    std::vector<uint8_t> all(128, 0);
+    RawCard::ecc(all.data(), sum);
+    check(sum[0] == 0x77 && sum[1] == 0x7F && sum[2] == 0x7F, "check bytes of an empty piece");
+    for (int i = 0; i < 128; ++i) all[i] = static_cast<uint8_t>((0xB4 + i) * 7 + 2);
+    RawCard::ecc(all.data(), sum);
+    check(sum[0] == 0x07 && sum[1] == 0x27 && sum[2] == 0x58, "and as a game's own driver works them out");
+    ps2::Sio2 port;
+    std::string card = file;
+    port.cardFile = [&](int slot) { return slot == 0 ? card : std::string(); };
+    // Commands in blocks of 0x90 bytes, as drivers send them by DMA; answers the same way.
+    std::vector<std::vector<uint8_t>> list;
+    auto run = [&](uint32_t where = 2) {
+        std::vector<uint8_t> in(list.size() * 0x90);
+        std::memset(port.send3, 0, sizeof port.send3);
+        for (size_t i = 0; i < list.size(); ++i) {
+            const uint32_t n = static_cast<uint32_t>(list[i].size());
+            port.send3[i] = where | 0x40 | n << 8 | n << 18;
+            std::memcpy(&in[i * 0x90], list[i].data(), n);
+        }
+        port.clearFifos(); port.blocksIn(0x90);
+        for (uint8_t b : in) port.push(b);
+        port.transfer();
+        std::vector<uint8_t> out(in.size());
+        for (uint32_t i = 0; i < out.size(); ++i) out[i] = port.inBlocks(i, 0x90);
+        list.clear();
+        return out;
+    };
+    auto address = [&](uint8_t cmd, uint32_t page) {
+        const uint8_t a = static_cast<uint8_t>(page), b = static_cast<uint8_t>(page >> 8);
+        list.push_back({0x81, cmd, a, b, 0, 0, static_cast<uint8_t>(a ^ b), 0, 0});
+    };
+    auto read = [&](uint8_t n) { list.emplace_back(n + 6u); list.back()[0] = 0x81; list.back()[1] = 0x43; list.back()[2] = n; };
+    list.push_back({0x81, 0x11, 0, 0});
+    check(run(3)[3] == 0xFF && (port.recv1 & 0xF0000), "nothing in the second slot");
+    list.push_back({0x81, 0x27, 0x5A, 0, 0}); list.push_back({0x81, 0x28, 0, 0, 0});
+    std::vector<uint8_t> r = run();
+    check(r[3] == 0x2B && r[4] == 0x55 && r[0x90 + 3] == 0x5A && !(port.recv1 & 0xF0000), "a card, and how it ends its answers");
+    address(0x23, 0); read(128);
+    r = run();
+    check(std::memcmp(&r[0x90 + 4], "Sony PS2 Memory Card Format 1.2.0.0", 35) == 0 && r[0x90 + 133] == 0x5A, "it is formatted");
+    std::vector<uint8_t> write(134);
+    write[0] = 0x81; write[1] = 0x42; write[2] = 128;
+    for (int i = 0; i < 128; ++i) write[3 + i] = all[i];
+    address(0x21, 0x1005); list.push_back({0x81, 0x82, 0, 0});
+    address(0x22, 0x1005); list.push_back(write); list.push_back(write); list.push_back({0x81, 0x81, 0, 0});
+    run();
+    ps2::Sio2 again;
+    again.cardFile = port.cardFile;
+    std::swap(port, again);                                  // another run of the app
+    address(0x23, 0x1005); read(128); read(128); read(128);
+    r = run();
+    check(std::memcmp(&r[0x90 + 4], all.data(), 128) == 0 && std::memcmp(&r[0x120 + 4], all.data(), 128) == 0 && r[0x1B0 + 4] == 0xFF, "what was written is still there");
+    address(0x21, 0x1000); list.push_back({0x81, 0x82, 0, 0});
+    address(0x23, 0x1005); read(128);
+    r = run();
+    check(r[0x1B0 + 4] == 0xFF && r[0x1B0 + 100] == 0xFF, "a block is erased as a whole");
+}
+
 int main() {
     const std::string root = (std::filesystem::temp_directory_path() / "ps2mc_test").string();
     std::filesystem::remove_all(root);
     ps2::MemoryCards mc;
     mc.root = root;
     mc.eeMemory = [](uint32_t a, uint32_t n) -> uint8_t* { return a + n <= ee.size() ? &ee[a] : nullptr; };
-    int fails = 0;
-    auto check = [&](bool ok, const char* what) { if (!ok) { std::printf("FAILED: %s\n", what); ++fails; } };
     check(call(mc, 0x01, desc(0, 0, 1, 1, 1, 0, 0x1000)) == -1, "first get info says new card");
     check(call(mc, 0x01, desc(0, 0, 1, 1, 1, 0, 0x1000)) == 0, "second get info ok");
     check(call(mc, 0x01, desc(0, 1, 1, 1, 1, 0, 0x1000)) == -10, "slot 2 empty");
@@ -89,6 +152,8 @@ int main() {
     check(call(mc, 0x0F, nameParam(0, 0, 0, 0, "/BASLUS-21355")) == -6, "can't delete a non-empty folder");
     check(call(mc, 0x0F, nameParam(0, 0, 0, 0, "/BASLUS-21355/SAVE.DAT")) == 0, "delete file");
     check(call(mc, 0x02, nameParam(0, 1, 0, 0, "/BASLUS-21355/SAVE.DAT")) == -4, "deleted file is gone");
+    raw(mc.rawFile(0));
+    check(std::filesystem::exists(root + "/slot1/.card.ps2") && call(mc, 0x0D, nameParam(0, 0, 8, 0x5000, "/*")) == 1, "that file isn't one of the saves");
     std::filesystem::remove_all(root);
     std::printf(fails ? "memcard test FAILED\n" : "memcard test passed\n");
     return fails ? 1 : 0;

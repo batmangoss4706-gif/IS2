@@ -651,7 +651,6 @@ private struct SettingsScreen: View {
     @AppStorage("ownPadDriver") private var ownPadDriver = false
     @AppStorage("recordDiscs") private var recordDiscs = false
     @AppStorage("vuLag") private var vuLag = true
-    @AppStorage("frameDeadline") private var frameDeadline = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
@@ -689,14 +688,13 @@ private struct SettingsScreen: View {
                 Section {
                     Toggle("Skip frames when needed", isOn: $autoSkip)
                     Toggle("Cool down when hot", isOn: $coolWhenHot)
-                    Toggle("Deadline hint", isOn: $frameDeadline)
                     Picker("Game speed or accuracy", selection: $eeCycleRate) {
                         Text("Fastest").tag(2.0)
                         Text("Balanced").tag(1.5)
                         Text("Most accurate").tag(1.0)
                     }
                 } header: { Text("Speed") } footer: {
-                    Text("Frames are only skipped when the iPhone can't keep up. When it is hot, games that run at 60 pictures a second are shown at 30 until it has cooled down.\n\nThe deadline hint tells iOS when each picture is due, so that it can run the chip slower. If a game runs worse with it, turn it off.")
+                    Text("Frames are only skipped when the iPhone can't keep up. When it is hot, games that run at 60 pictures a second are shown at 30 until it has cooled down.")
                 }
                 Section {
                     Toggle("Original disc speed", isOn: $originalDiscSpeed)
@@ -748,7 +746,6 @@ private struct SettingsScreen: View {
         .onChange(of: ownPadDriver) { _, on in model.setOwnPadDriver(on) }
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }
-        .onChange(of: frameDeadline) { _, on in model.setFrameDeadline(on) }
     }
 
     /// For a game that doesn't run: the parts of the disc it read, to try it out away from the phone.

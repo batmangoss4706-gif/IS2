@@ -78,6 +78,7 @@ void MemoryCards::snapshot(Snap& s) {
         const uint64_t now = fingerprint(slot);
         uint64_t then = now;
         s.io(then);
+        changedSince[slot] = then != now;
         if (s.loading() && then != now) infoSeen_[slot] = false;   // the game reads the card anew, as if it had just been put in
     }
 }
@@ -187,6 +188,12 @@ void System::snapshotFields(Snap& s) {
     s.io(cyclesInFrame_, vblanks_, vblankStartFired_, hostPresented_, lineBuf_);
     s.section("kernel");
     s.io(alongside);
+    if (s.loading() && s.atEnd()) { for (RawCard& c : iopk_->sio2.cards) c.swapped(); return; }      // (version 1 ended here)
+    s.io(gs_.mipTables(), gs_.packedQ());
+    for (int i = 0; i < 2; ++i) {
+        iopk_->sio2.cards[i].snapshot(s);
+        if (s.loading() && memcards.changedSince[i]) iopk_->sio2.cards[i].swapped();
+    }
 }
 
 bool System::saveSnapshot(std::vector<uint8_t>& out) {
@@ -239,7 +246,7 @@ StateInfo System::stateInfo() const {
 
 bool System::fitsGame(const StateInfo& i, std::string* why) const {
     auto no = [&](const char* w) { if (why) *why = w; return false; };
-    if (i.version != kSnapshotVersion) return no("this save state was made by another version of the app");
+    if (i.version < 1 || i.version > kSnapshotVersion) return no("this save state was made by another version of the app");
     if (i.game != bootInfo_.gameId || i.programCrc != programCrc_) return no("this save state belongs to another game, or to another version of this one");
     return true;
 }

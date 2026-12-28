@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <vector>
+#include "ps2core/rawcard.h"
 
 namespace ps2 {
 
@@ -35,10 +36,21 @@ public:
     // Buttons (1 = pressed) and sticks of the controller in a port; false: nothing plugged in.
     std::function<bool(int port, uint32_t& buttons, uint32_t& sticks)> readPad;
 
+    // Memory cards, for games whose driver talks to them itself: the file of the one in a slot (empty: none).
+    std::function<std::string(int slot)> cardFile;
+    RawCard cards[2];
+
     uint32_t send3[16] = {}, ctrl1[4] = {}, ctrl2[4] = {};
     uint32_t control = 0x3BC, recv1 = 0, recv2 = 0xF, recv3 = 0, unk78 = 0, unk7c = 0, stat = 0;
 
-    void clearFifos() { in_.clear(); out_.clear(); outPos_ = 0; }
+    void clearFifos() { in_.clear(); out_.clear(); outPos_ = 0; inBlock_ = 0; }
+    // The bytes come by DMA: each command then has a block of its own, whatever it doesn't fill is left out.
+    void blocksIn(uint32_t bytes) { inBlock_ = in_.empty() ? bytes : 0; }
+    // The same for the answers: byte `i` of blocks this long.
+    uint8_t inBlocks(uint32_t i, uint32_t bytes) const {
+        const size_t at = ends_.size() > i / bytes ? (i / bytes ? ends_[i / bytes - 1] : 0) + i % bytes : 0;
+        return i / bytes < ends_.size() && at < ends_[i / bytes] ? out_[at] : 0;
+    }
     void push(uint8_t v) { if (in_.size() < 4096) in_.push_back(v); }
     uint8_t pop() { return outPos_ < out_.size() ? out_[outPos_++] : 0; }
     // Runs the commands listed in send3 on the bytes pushed.
@@ -52,6 +64,8 @@ private:
     DualShock2 pads_[2];
     std::vector<uint8_t> in_, out_;
     size_t outPos_ = 0;
+    std::vector<uint32_t> ends_;                // where each command's answer ends in out_
+    uint32_t inBlock_ = 0;
 };
 
 } // namespace ps2
