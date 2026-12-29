@@ -331,7 +331,8 @@ private:
         float s[4], t[4], q[4], u[4], v[4];
     };
     template <uint32_t K> uint32_t drawQuadT(const DrawState& st, const Quad& qd);
-    struct PrimJob { uint8_t type; uint32_t state; int y0, y1; uint64_t area; Vertex v[3]; };
+    // own: textured with the very pixels it draws over, each with itself (ownPixels)
+    struct PrimJob { uint8_t type; bool own = false; uint32_t state; int y0, y1; uint64_t area; Vertex v[3]; };
     std::vector<DrawState> states_;
     std::vector<PrimJob> batch_;
     std::vector<std::unique_ptr<uint32_t[]>> batchPals_;
@@ -339,6 +340,7 @@ private:
     uint64_t batchArea_ = 0;
     uint64_t batchDirty_[8] = {};                 // pages drawn by queued primitives
     bool pagesDirtyInBatch(const std::vector<uint16_t>& pages) const;
+    static bool ownPixels(const PixSetup& p, uint32_t type, const Vertex* v, int x0, int y0, int x1, int y1);
     void enqueuePrim(uint32_t type, const Vertex* v);
     uint64_t drawJob(const std::vector<DrawState>& states, const PrimJob& j, int ya, int yb);
     // A submitted batch is drawn on a render thread while emulation carries on

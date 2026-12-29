@@ -55,8 +55,14 @@ final class Rumble {
             engine?.playsHapticsOnly = true                   // the game's sound isn't touched
             engine?.isAutoShutdownEnabled = true
             // After either of these the player is gone; the next shake makes a new one.
-            engine?.stoppedHandler = { [weak self] _ in queue.async { self?.player = nil; self?.running = false } }
-            engine?.resetHandler = { [weak self] in queue.async { self?.player = nil; self?.running = false } }
+            engine?.stoppedHandler = { [weak self] _ in queue.async { self?.gone() } }
+            engine?.resetHandler = { [weak self] in queue.async { self?.gone() } }
+        }
+
+        /// (Should a shake have begun just then, it ends here: nobody could stop it any more.)
+        private func gone() {
+            player = nil
+            if running { running = false; engine?.stop() }
         }
 
         func set(big: Float, small: Bool, strength: Float = 1) {

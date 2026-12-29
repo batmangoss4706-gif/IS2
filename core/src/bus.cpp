@@ -138,7 +138,7 @@ uint8_t* Bus::hostPointer(uint32_t addr, uint32_t len) {
 }
 
 void Bus::codeWritten(uint32_t page) {
-    codePage[page] = 0;
+    forgetCode(page);
     if (onCodeWrite) onCodeWrite(page);
 }
 

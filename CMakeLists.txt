@@ -12,7 +12,7 @@ add_library(rcheevos STATIC ${RCHEEVOS})
 target_include_directories(rcheevos PUBLIC third_party/rcheevos/include)
 target_compile_definitions(rcheevos PUBLIC RC_HASH_NO_ROM RC_HASH_NO_ENCRYPTED RC_HASH_NO_ZIP)
 
-add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp core/src/disc.cpp core/src/packed.cpp core/src/mods.cpp core/src/ee_mmi.cpp core/src/ee_fast.cpp core/src/kernel.cpp core/src/boot.cpp core/src/timers.cpp core/src/vu0.cpp core/src/threads.cpp core/src/gs.cpp core/src/dmac.cpp
+add_library(ps2core STATIC core/src/bus.cpp core/src/ee.cpp core/src/system.cpp core/src/disc.cpp core/src/packed.cpp core/src/mods.cpp core/src/ee_mmi.cpp core/src/ee_fast.cpp core/src/kernel.cpp core/src/boot.cpp core/src/timers.cpp core/src/vu0.cpp core/src/threads.cpp core/src/pollskip.cpp core/src/gs.cpp core/src/dmac.cpp
   core/src/vuthread.cpp core/src/gs_gpu_null.cpp core/src/gfxrec.cpp core/src/vu.cpp core/src/vu_fast.cpp core/src/vu0_fast.cpp core/src/ipu.cpp core/src/iop.cpp
     core/src/iop_kernel.cpp
     core/src/iop_libs.cpp
@@ -61,6 +61,10 @@ add_executable(cardfiles_unit tests/cardfiles_unit.cpp)
 target_link_libraries(cardfiles_unit ps2core)
 add_executable(disc_unit tests/disc_unit.cpp)
 target_link_libraries(disc_unit ps2core)
+add_executable(poll_unit tests/poll_unit.cpp)
+target_link_libraries(poll_unit ps2core)
+add_executable(own_unit tests/own_unit.cpp)
+target_link_libraries(own_unit ps2core)
 add_executable(pad_unit tests/pad_unit.cpp)
 target_link_libraries(pad_unit ps2core)
 add_executable(state_unit tests/state_unit.cpp)

@@ -1042,6 +1042,29 @@ bool GS::autoSkipped() {
     return p.fbp == mainFbp_ || p.fbp == shownFbp_ || made(p.fbp);
 }
 
+// Is the texture the frame buffer itself, and every pixel textured with just the one it is drawn to? Games count
+// with the alpha of the picture that way: each side of a shadow's volume takes what is there and makes it a little
+// more or less (Jak and Daxter, Ratchet & Clank: 400 to 2,000 triangles over each other). They can all be drawn in one
+// go then. Taken for a texture like any other, each of them would have to wait for the one before.
+bool GS::ownPixels(const PixSetup& p, uint32_t type, const Vertex* v, int x0, int y0, int x1, int y1) {
+    if (p.linear || type < 3 || p.tbp != p.fbp || p.tbw != p.fbw || p.tpsm != p.fpsm || p.fpsm > 1) return false;
+    const int n = type == 6 ? 2 : 3;
+    for (int k = 0; k < n; ++k) {
+        float u, w;
+        if (p.fst) { u = v[k].u / 16.0f; w = v[k].v / 16.0f; }
+        else {
+            const float q = v[type == 6 ? 1 : 0].q;
+            if (!(q > 1e-20f) || (type != 6 && v[k].q != q)) return false;
+            u = v[k].s / q * p.scaleU; w = v[k].t / q * p.scaleV;
+        }
+        // (Between the corners it is as far from the pixel as at them.)
+        u -= v[k].x / 16.0f; w -= v[k].y / 16.0f;
+        if (!(u > 0.05f && u < 0.95f && w > 0.05f && w < 0.95f)) return false;
+    }
+    auto whole = [](int a, int b, uint32_t mode, int size, int mn, int mx) { return mode < 2 ? a >= 0 && b <= size : mode == 2 && a >= mn && b <= mx + 1; };
+    return whole(x0, x1, p.wmS, p.tw, p.minU, p.maxU) && whole(y0, y1, p.wmT, p.th, p.minV, p.maxV);
+}
+
 void GS::enqueuePrim(uint32_t type, const Vertex* v) {
     ++primAttempts;
     if (skipDraw || autoSkipped()) return;        // frame skip: VRAM keeps the last drawn frame
@@ -1093,6 +1116,7 @@ void GS::enqueuePrim(uint32_t type, const Vertex* v) {
     j.y0 = y0; j.y1 = y1;
     j.area = static_cast<uint64_t>(x1 - x0) * static_cast<uint64_t>(y1 - y0);
     for (int k = 0; k < 3; ++k) j.v[k] = v[std::min(k, n - 1)];
+    j.own = p.tme && !tex_ && ownPixels(p, type, v, x0, y0, x1, y1);
     batch_.push_back(j);
     batchArea_ += j.area;
     // (Texels read straight from VRAM need no flush: the state holds everything they
@@ -1484,11 +1508,32 @@ uint64_t GS::renderBatch(const Batch& b) {
 size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to, std::vector<uint16_t>* snap) const {
     if (snap) snap->clear();
     bool any = false;
-    for (size_t k = from; k < to && !any; ++k) { const DrawState& st = b.states[b.jobs[k].state]; any = st.ps.tme && !st.tex; }
+    for (size_t k = from; k < to && !any; ++k) { const DrawState& st = b.states[b.jobs[k].state]; any = st.ps.tme && !st.tex && !b.jobs[k].own; }
     if (!any) return to;
-    uint64_t drawn[8] = {}, read[8] = {};
+    // For each of the four bytes of a word by itself. (Hulk: Ultimate Destruction makes the red and blue of its picture
+    // into the green of the same one, in 500 strips a picture: what is read isn't what is written.)
+    using Marks = uint64_t[4][8];
+    Marks drawn = {}, read = {};
     bool over = false;
-    auto pages = [&](uint64_t* m, bool test, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
+    auto writes = [](uint32_t psm, uint32_t mask) -> uint32_t {
+        if (psm != PSMCT32 && psm != PSMCT24) return 15;
+        uint32_t l = 0;
+        for (int i = 0; i < 4; ++i) if (~(mask >> (8 * i)) & 255) l |= 1u << i;
+        return psm == PSMCT24 ? l & 7 : l;
+    };
+    auto reads = [](const PixSetup& ps, int u0, int v0, int u1, int v1) -> uint32_t {
+        switch (ps.tpsm) {
+        case PSMCT24: case PSMZ24: return 7;
+        case PSMT8H: case PSMT4HL: case PSMT4HH: return 8;
+        case PSMT8: {
+            static const std::array<uint8_t, 256> at = [] { std::array<uint8_t, 256> t{}; for (uint32_t i = 0; i < 256; ++i) t[i] = static_cast<uint8_t>(1u << (addr8(0, 2, i & 15, i >> 4) & 3)); return t; }();
+            uint32_t l = 0;
+            for (int v = v0; v < v1 && v < v0 + 16 && l != 15; ++v) for (int u = u0; u < u1 && u < u0 + 16; ++u) l |= at[static_cast<size_t>((v & 15) * 16 + (u & 15))];
+            return l; }
+        default: return 15;
+        }
+    };
+    auto pages = [&](Marks& m, bool test, uint32_t bytes, uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) {
         x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(2048, x1); y1 = std::min(2048, y1);
         if (x1 <= x0 || y1 <= y0) return false;
         int pw, ph, perBw; pageGeom(psm, pw, ph, perBw);
@@ -1497,39 +1542,43 @@ size_t GS::vramTexHazard(const Batch& b, size_t from, size_t to, std::vector<uin
         for (int py = y0 / ph; py <= (y1 - 1) / ph; ++py)
             for (int px = x0 / pw; px <= (x1 - 1) / pw + extra; ++px) {
                 const int pg = (base + py * bwPages + px) & 511;
-                if (test) { if ((m[pg >> 6] >> (pg & 63)) & 1) return true; }
-                else m[pg >> 6] |= 1ull << (pg & 63);
+                for (int l = 0; l < 4; ++l) {
+                    if (!(bytes >> l & 1)) continue;
+                    if (test) { if ((m[l][pg >> 6] >> (pg & 63)) & 1) return true; }
+                    else m[l][pg >> 6] |= 1ull << (pg & 63);
+                }
             }
         return false;
     };
     auto done = [&](size_t k) {
         if (snap && over)
-            for (int pg = 0; pg < 512; ++pg) if ((read[pg >> 6] >> (pg & 63)) & 1) snap->push_back(static_cast<uint16_t>(pg));
+            for (int pg = 0; pg < 512; ++pg) if (((read[0][pg >> 6] | read[1][pg >> 6] | read[2][pg >> 6] | read[3][pg >> 6]) >> (pg & 63)) & 1) snap->push_back(static_cast<uint16_t>(pg));
         return k;
     };
     for (size_t k = from; k < to; ++k) {
         const PrimJob& j = b.jobs[k];
         const PixSetup& ps = b.states[j.state].ps;
-        const bool vt = ps.tme && !b.states[j.state].tex;
+        const bool vt = ps.tme && !b.states[j.state].tex && !j.own;
         int u0 = 0, v0 = 0, u1 = 0, v1 = 0;
         if (vt) texRegion(ps, j.type, j.v, u0, v0, u1, v1);
-        if (k > from && vt && pages(drawn, true, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1)) return done(k);
+        const uint32_t looks = vt ? reads(ps, u0, v0, u1, v1) : 0, puts = writes(ps.fpsm, ps.fbmsk);
+        if (k > from && vt && pages(drawn, true, looks, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1)) return done(k);
         const int nv = j.type <= 0 ? 1 : (j.type <= 2 || j.type == 6) ? 2 : 3;
         int x0 = 4096, x1 = -1;
         if (j.type == 6) { x0 = (std::min(j.v[0].x, j.v[1].x) + 15) >> 4; x1 = (std::max(j.v[0].x, j.v[1].x) + 15) >> 4; }
         else for (int i = 0; i < nv; ++i) { x0 = std::min(x0, (j.v[i].x >> 4) - 1); x1 = std::max(x1, (j.v[i].x >> 4) + 2); }
         x0 = std::max(x0, ps.scx0); x1 = std::min(x1, ps.scx1 + 1);
         const bool wz = ps.zte && !ps.zmsk;
-        if (!over && vt && snap) pages(read, false, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);   // GPU: its own pixels count as well
+        if (!over && vt && snap) pages(read, false, looks, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);   // GPU: its own pixels count as well
         // ... or that draws over pages an earlier one still samples.
-        if ((k > from || snap) && !over && (pages(read, true, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) ||
-                         (wz && pages(read, true, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1)))) {
+        if ((k > from || snap) && !over && (pages(read, true, puts, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1) ||
+                         (wz && pages(read, true, 15, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1)))) {
             if (!snap) return k;
             over = true;
         }
-        pages(drawn, false, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1);
-        if (wz) pages(drawn, false, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1);
-        if (vt) pages(read, false, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);
+        pages(drawn, false, puts, ps.fpsm, ps.fbp, ps.fbw, x0, j.y0, x1, j.y1);
+        if (wz) pages(drawn, false, 15, ps.zpsm, ps.zbp, ps.fbw, x0, j.y0, x1, j.y1);
+        if (vt) pages(read, false, looks, ps.tpsm, ps.tbp, ps.tbw, u0, v0, u1, v1);
     }
     return done(to);
 }
@@ -3088,7 +3137,7 @@ bool GS::setGpu(bool on, std::string* why) {
 bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
     const auto gpuT0 = std::chrono::steady_clock::now();
     gpuStates_.clear(); gpuPrims_.clear(); gpuPals_.clear();
-    std::vector<int> stateMap(b.states.size(), -1);
+    std::vector<int> stateMap(b.states.size() * 2, -1);      // (two of each: see PrimJob::own)
     std::vector<const uint32_t*> palPtrs;
     std::vector<const TexEntry*> texPtrs; std::vector<uint32_t> texOffs;
     gpuTexels_.clear();
@@ -3108,16 +3157,18 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
         auto fmtOk = [](uint32_t f) { return f == PSMCT32 || f == PSMCT24 || f == PSMCT16 || f == PSMCT16S ||
                                               f == PSMZ32 || f == PSMZ24 || f == PSMZ16 || f == PSMZ16S; };
         if (!fmtOk(ps.fpsm) || (ps.zte && !fmtOk(ps.zpsm))) return false;
-        const bool vramTex = ps.tme && !st.tex;               // texels straight from VRAM
+        const bool own = j.own && ps.tme && !st.tex;
+        const bool vramTex = ps.tme && !st.tex && !own;       // texels straight from VRAM
         if (vramTex && isIndexed(ps.tpsm) && !st.pal) return false;
-        int si = stateMap[j.state];
+        int& known = stateMap[j.state * 2 + (own ? 1 : 0)];
+        int si = known;
         if (si < 0) {
             GpuState g{};
             g.flags = (ps.tme ? uint32_t(kGsTme) : 0u) | (ps.fst ? uint32_t(kGsFst) : 0u) | (ps.fge ? uint32_t(kGsFge) : 0u) | (ps.abe ? uint32_t(kGsAbe) : 0u) |
                       (ps.linear ? uint32_t(kGsLinear) : 0u) | (ps.tcc ? uint32_t(kGsTcc) : 0u) | (ps.aem ? uint32_t(kGsAem) : 0u) | (ps.pabe ? uint32_t(kGsPabe) : 0u) |
                       (ps.fba ? uint32_t(kGsFba) : 0u) | (ps.colclamp ? uint32_t(kGsColclamp) : 0u) | (ps.ate ? uint32_t(kGsAte) : 0u) | (ps.date ? uint32_t(kGsDate) : 0u) |
                       (ps.datm ? uint32_t(kGsDatm) : 0u) | (ps.zte ? uint32_t(kGsZte) : 0u) | (ps.zmsk ? uint32_t(kGsZmsk) : 0u) | (ps.fb16 ? uint32_t(kGsFb16) : 0u) |
-                      (st.gouraud ? uint32_t(kGsGouraud) : 0u) | (vramTex ? uint32_t(kGsTexVram) | (gpuSnap_.empty() ? 0u : uint32_t(kGsTexSnap)) : 0u);
+                      (st.gouraud ? uint32_t(kGsGouraud) : 0u) | (own ? uint32_t(kGsTexSelf) : 0u) | (vramTex ? uint32_t(kGsTexVram) | (gpuSnap_.empty() ? 0u : uint32_t(kGsTexSnap)) : 0u);
             g.mode = ps.atst | (ps.afail << 3) | (ps.ztst << 5) | (ps.tfx << 7) | (ps.A << 9) | (ps.B << 11) | (ps.C << 13) | (ps.D << 15) |
                      (ps.wmS << 17) | (ps.wmT << 19);
             g.fbp = ps.fbp; g.fbw = ps.fbw; g.zbp = ps.zbp; g.fbmsk = ps.fbmsk;
@@ -3160,7 +3211,7 @@ bool GS::drawOnGpu(const Batch& b, size_t from, size_t to) {
                 g.pal = static_cast<uint32_t>(it - palPtrs.begin());
                 if (it == palPtrs.end()) palPtrs.push_back(st.pal);
             }
-            si = stateMap[j.state] = static_cast<int>(gpuStates_.size());
+            si = known = static_cast<int>(gpuStates_.size());
             gpuStates_.push_back(g);
         }
         GpuPrim g{};

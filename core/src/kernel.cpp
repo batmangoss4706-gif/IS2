@@ -27,6 +27,7 @@ void System::reportOnce(int32_t key, const std::string& message) {
 }
 
 void System::resetKernel(bool keepIop) {
+    poll_ = {};
     semas_.clear();
     for (auto& v : intcHandlers_) v.clear();
     for (auto& v : dmacHandlers_) v.clear();
@@ -468,6 +469,10 @@ std::string System::debugState() const {
     for (int c = 9; c <= 12; ++c) {                         // timers: raised/delivered/handlers
         std::snprintf(buf, sizeof buf, " tim%d_intc=%llu/%llu/h%zu", c - 9, static_cast<unsigned long long>(intcRaised_[c]),
                       static_cast<unsigned long long>(intcDelivered_[c]), intcHandlers_[c].size());
+        out += buf;
+    }
+    if (pollSkips && now()) {                               // time a thread spent asking again and again, which passed at once
+        std::snprintf(buf, sizeof buf, " asking=%.1f%%(pc %08X)", 100.0 * static_cast<double>(pollSkipped) / static_cast<double>(now()), poll_.pc);
         out += buf;
     }
     if (iopActive_) out += " | " + iopk_->describe();

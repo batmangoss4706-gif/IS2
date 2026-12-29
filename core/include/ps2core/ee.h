@@ -35,8 +35,13 @@ public:
     // Runs until `maxInstructions` have executed or something stops the CPU.
     StopReason run(uint64_t maxInstructions);
 
+    // Where the time of the last look at INTC_STAT is kept (System): a loop that waits for a bit in it is taken to look
+    // on while its rounds are left out.
+    uint64_t* statLook = nullptr;
+
     // Requested by syscall handlers to end the current run() early.
     void requestStop(StopReason r) { stop_ = r; }
+    bool stopAsked() const { return stop_ != StopReason::None; }
     // Come back after this instruction to take an interrupt (unless there is another reason to stop already).
     void interruptSoon() { if (stop_ == StopReason::None) stop_ = StopReason::Budget; }
 
@@ -174,7 +179,9 @@ private:
     void invalidatePage(uint32_t page);
     void account(uint64_t n);
     void syncCount();
+public:
     bool diagnosticsOn() const { return traceCalls || callCounts || !watchedCalls.empty() || watchRetCount_ || bus.watchHi; }
+private:
     std::shared_ptr<EeFast> fast_;
     void stepSlow();
     int64_t native_ = 0;              // instructions native library routines counted themselves

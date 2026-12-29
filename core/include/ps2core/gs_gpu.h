@@ -41,6 +41,7 @@ enum : uint32_t {
     kGsTexSnap = 1u << 18,                        // ... from the copy of the run's snapPages made before it
     kGsTexIndexed = 1u << 19,                     // decoded texels are palette indices
     kGsAlias = 1u << 20,                          // frame and depth buffer are the same memory
+    kGsTexSelf = 1u << 21,                        // the texel is the pixel drawn to, as it is by then (GS::ownPixels)
 };
 
 // One primitive (triangle or sprite), set up on the CPU.

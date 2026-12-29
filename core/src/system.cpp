@@ -15,6 +15,7 @@ uint64_t sext(uint32_t v) { return static_cast<uint64_t>(static_cast<int64_t>(st
 
 System::System() : cpu_(bus_) {
     setupIopKernel();
+    cpu_.statLook = &statPoll_[0].at;
     cpu_.onSyscall = [this](EE& ee) { handleSyscall(ee); };
     cpu_.onNote = [this](const std::string& s) { emit(s); };
     cpu_.onInterruptEnable = [this]() { deliverPendingIntc(); };
@@ -233,7 +234,7 @@ StopReason System::runFrame() {
             r = StopReason::Budget;
         } else {
             const auto te = std::chrono::steady_clock::now();
-            r = cpu_.run(slice);
+            r = pollSkip(slice) ? StopReason::Budget : cpu_.run(slice);
             addTime(hostEe_, std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count());
         }
         cyclesInFrame_ += cpu_.instructionCount - before;
@@ -388,6 +389,7 @@ StopReason System::runFrame() {
 }
 
 void System::handleSyscall(EE& ee) {
+    ++syscalls_;
     if (ee.currentPc() == kTrampoline) { userFunctionReturned(); return; }
     const uint32_t pcNow = ee.currentPc();
     if (pcNow >= kStubBase && pcNow < kStubBase + 256 * 16) {   // an original handler, called directly

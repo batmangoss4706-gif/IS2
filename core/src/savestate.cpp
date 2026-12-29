@@ -223,7 +223,9 @@ bool System::loadSnapshot(const std::vector<uint8_t>& in, std::string* error) {
     snapshotFields(s);
     // What was translated from the memory before.
     cpu_.flushBlocks();
+    poll_ = {};
     std::memset(bus_.codePage, 0, sizeof bus_.codePage);
+    std::fill(bus_.codeWords.begin(), bus_.codeWords.end(), 0ull);
     ipu_.pullInput = [this](uint8_t* q) { return ipuPull(q); };
     if (vu0Micro_) { cpu_.vu0LiveVf = vu0Micro_->vf; cpu_.vu0LiveVi = vu0Micro_->vi; }
     else cpu_.vu0Live = false;

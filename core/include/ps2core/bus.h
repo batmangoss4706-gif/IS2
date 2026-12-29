@@ -7,6 +7,7 @@
 //   0x1FC00000-0x1FFFFFFF  4 MB BIOS ROM (optional, user supplied)
 //   0x10000000-0x13FFFFFF  hardware registers (stubbed for now)
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -45,12 +46,32 @@ public:
     // Direct pointer into RAM/scratchpad, or nullptr if the range is not plain memory.
     // Callers may write through it: RAM pages holding translated code are reported as changed.
     uint8_t* hostPointer(uint32_t addr, uint32_t len);
+    // Where that much of RAM or the scratchpad is, only to look at it (nothing is taken to have been written).
+    const uint8_t* lookAt(uint32_t addr, uint32_t len) const {
+        const uint32_t off = ramOffset(addr, len);
+        if (off != ~0u) return ram.data() + off;
+        return (addr & 0xFFFFC000u) == 0x70000000u && (addr & 0x3FFF) + len <= scratch.size() ? scratch.data() + (addr & 0x3FFF) : nullptr;
+    }
 
     // Translated code (EE block engine): RAM pages (4 KB) that blocks were made from.
     // Any write to such a page reports it once to onCodeWrite (which clears the mark).
     static constexpr uint32_t kCodePageShift = 12;
     static constexpr uint32_t kCodePages = kRamSize >> kCodePageShift;
     uint8_t codePage[kCodePages] = {};
+    // Which words of such a page were translated (a bit each). Many games keep data right beside code: only a write to
+    // one of these counts. (Jak and Daxter's engine did 2,500 translations a picture without this.)
+    std::vector<uint64_t> codeWords = std::vector<uint64_t>(kRamSize / 4 / 64);
+    void markCode(uint32_t off) { codePage[off >> kCodePageShift] = 1; codeWords[off >> 8] |= 1ull << (off >> 2 & 63); }
+    void forgetCode(uint32_t page) { codePage[page] = 0; std::fill_n(codeWords.begin() + page * 16, 16, 0ull); }
+    // Whether [off, off+len), in one page, has a translated word.
+    bool codeAt(uint32_t off, uint32_t len) const {
+        for (uint32_t w = off >> 2, end = (off + len + 3) >> 2; w < end; ) {
+            const uint32_t n = std::min(64 - (w & 63), end - w);
+            if (codeWords[w >> 6] & ((n == 64 ? ~0ull : (1ull << n) - 1) << (w & 63))) return true;
+            w += n;
+        }
+        return false;
+    }
     std::function<void(uint32_t page)> onCodeWrite;
     uint64_t codeWritesHost = 0, codeWritesCpu = 0;   // stats: who rewrote code pages
     // True for plain RAM or scratchpad (reading it has no side effects).
@@ -59,8 +80,11 @@ public:
     }
     void noteRamWrite(uint32_t off, uint32_t len) {
         if (!len) return;
-        for (uint32_t pg = off >> kCodePageShift; pg <= (off + len - 1) >> kCodePageShift && pg < kCodePages; ++pg)
-            if (codePage[pg]) { ++codeWritesHost; codeWritten(pg); }
+        for (uint32_t pg = off >> kCodePageShift; pg <= (off + len - 1) >> kCodePageShift && pg < kCodePages; ++pg) {
+            if (!codePage[pg]) continue;
+            const uint32_t from = std::max(off, pg << kCodePageShift), to = std::min(off + len, (pg + 1) << kCodePageShift);
+            if (codeAt(from, to - from)) { ++codeWritesHost; codeWritten(pg); }
+        }
     }
 
     // Called once per unknown hardware register touched (for diagnostics).

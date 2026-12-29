@@ -93,6 +93,7 @@ struct EeFast {
     struct CacheEntry { uint32_t pc = ~0u; const Op* op = nullptr; } cache[kCache];
     std::vector<Block*>* table[3][Bus::kCodePages] = {};   // [segment][RAM page] -> 1024 entries
     std::vector<Block*> pageBlocks[Bus::kCodePages];
+    std::vector<Loop*> loops;                                  // hLoop's record says which
     std::vector<std::unique_ptr<Block>> all;                   // dropped ones too: links may still point at them
     size_t dropped = 0;
     Op exitOp{};
@@ -270,9 +271,16 @@ template <bool Slow, class T> EE_INLINE bool load(EE* e, uint8_t* ram, uint32_t 
     if constexpr (Slow) { v = slowRead<T>(e, a); return true; }
     return false;
 }
+// May n bytes at a be written just so? Not where a translated word is.
+EE_INLINE bool writable(EE* e, const uint8_t* pages, uint32_t a, uint32_t n) {
+    const uint32_t off = a & (Bus::kRamSize - 1);
+    if (__builtin_expect(!inRam(a, n), 0)) return false;
+    if (__builtin_expect(!(pages[off >> 12] | pages[(off + n - 1) >> 12]), 1)) return true;
+    return !(off & (n - 1)) && !(e->bus.codeWords[off >> 8] >> (off >> 2 & 63) & (n <= 4 ? 1u : n == 8 ? 3u : 15u));
+}
 template <bool Slow, class T> EE_INLINE bool store(EE* e, uint8_t* ram, uint8_t* pages, uint32_t a, T v) {
     const uint32_t off = a & (Bus::kRamSize - 1);
-    if (__builtin_expect(inRam(a, sizeof(T)) && !(pages[off >> 12] | pages[(off + sizeof(T) - 1) >> 12]), 1)) { std::memcpy(ram + off, &v, sizeof v); return true; }
+    if (__builtin_expect(writable(e, pages, a, sizeof(T)), 1)) { std::memcpy(ram + off, &v, sizeof v); return true; }
     if ((a & 0xFFFFC000u) == 0x70000000u && (a & 0x3FFF) <= 0x4000 - sizeof(T)) { std::memcpy(e->bus.scratch.data() + (a & 0x3FFF), &v, sizeof v); return true; }
     if constexpr (Slow) { slowWrite<T>(e, a, v); return true; }
     return false;
@@ -302,7 +310,7 @@ struct Ldr { MEMORY { const uint32_t a = addrOf(op, e), s = a & 7; uint64_t m; i
 template <class T> struct Store { MEMORY { return store<Slow>(e, ram, pages, addrOf(op, e), rd<T>(e, op->t)); } };
 struct Sq { MEMORY {      // also SQC2
     const uint32_t a = addrOf(op, e) & ~15u, off = a & (Bus::kRamSize - 1);
-    if (__builtin_expect(inRam(a, 16) && !pages[off >> 12], 1)) { const Quad q = rd<Quad>(e, op->t); std::memcpy(ram + off, &q, 16); return true; }
+    if (__builtin_expect(writable(e, pages, a, 16), 1)) { const Quad q = rd<Quad>(e, op->t); std::memcpy(ram + off, &q, 16); return true; }
     if ((a & 0xFFFFC000u) == 0x70000000u) { const Quad q = rd<Quad>(e, op->t); std::memcpy(e->bus.scratch.data() + (a & 0x3FFF), &q, 16); return true; }
     if constexpr (Slow) { store<true>(e, ram, pages, a, T64); store<true>(e, ram, pages, a + 8, rd<uint64_t>(e, op->t + 8u)); return true; }
     return false; } };
@@ -490,7 +498,7 @@ struct VuFromInt { MEMORY { if (!vu0Ready<Slow>(e)) return false; wr<uint64_t>(e
 struct VuLoad { MEMORY { if (!vu0Ready<Slow>(e)) return false; Quad q; if (!loadQuad<Slow>(e, ram, addrOf(op, e) & ~15u, q)) return false; std::memcpy(e->vu0Vf(op->d), &q, 16); return true; } };
 struct VuStore { MEMORY { if (!vu0Ready<Slow>(e)) return false; Quad q; std::memcpy(&q, e->vu0Vf(op->t), 16);
     const uint32_t a = addrOf(op, e) & ~15u, off = a & (Bus::kRamSize - 1);
-    if (__builtin_expect(inRam(a, 16) && !pages[off >> 12], 1)) { std::memcpy(ram + off, &q, 16); return true; }
+    if (__builtin_expect(writable(e, pages, a, 16), 1)) { std::memcpy(ram + off, &q, 16); return true; }
     if ((a & 0xFFFFC000u) == 0x70000000u) { std::memcpy(e->bus.scratch.data() + (a & 0x3FFF), &q, 16); return true; }
     if constexpr (Slow) { uint64_t w[2]; std::memcpy(w, &q, 16); store<true>(e, ram, pages, a, w[0]); store<true>(e, ram, pages, a + 8, w[1]); return true; }
     return false; } };
@@ -644,7 +652,14 @@ HANDLER(hDropped) {
     GO(dispatch(e))
 }
 void loopEntry(EE* e, EeFast::Loop& l);
-HANDLER(hLoop) { uint32_t pc; loopEntry(e, *X::fast(e).blockOf(op, &pc)->loop); GO(op + 1) }
+HANDLER(hNoLoop) { GO(op + 1) }
+HANDLER(hLoop) {
+    EeFast::Loop& l = *X::fast(e).loops[static_cast<uint32_t>(op->imm)];
+    loopEntry(e, l);
+    // It never turned out to be waiting: not looked at any more.
+    if (__builtin_expect(!l.linear && l.fails >= 8, 0)) const_cast<Op*>(op)->fn = distance(hNoLoop);
+    GO(op + 1)
+}
 
 // ---- loops ----
 inline uint32_t ctz32(uint32_t v) { return v ? static_cast<uint32_t>(__builtin_ctz(v)) : 32; }
@@ -709,9 +724,15 @@ void waitingLoop(EE* e, EeFast::Loop& l, uint64_t budget) {
             same = same && Bus::plainMemory(a, ld.size);
         }
         if (same) {
-            // The last look before the slice ends has to be a recent one (System::keepForPoll).
-            const uint64_t keep = stat ? 640 : 0, k = budget > keep ? (budget - keep) / l.len : 0;
-            if (k) { X::left(e) -= static_cast<int64_t>(k * l.len); ++e->blockStats.loopsSkipped; e->blockStats.itersSkipped += k; }
+            const uint64_t k = budget / l.len;
+            if (k) {
+                // The last look before the slice ends has to be a recent one (System::keepForPoll).
+                if (stat && e->statLook) {
+                    X::sync(e);
+                    *e->statLook = std::max(e->instructionCount, e->instructionCount + budget * e->cycleRate8 / 8 - std::min<uint64_t>(budget * e->cycleRate8 / 8, 512));
+                }
+                X::left(e) -= static_cast<int64_t>(k * l.len); ++e->blockStats.loopsSkipped; e->blockStats.itersSkipped += k;
+            }
             l.fails = 0; l.saved = false;
             return;
         }
@@ -1087,6 +1108,36 @@ uint32_t writes(uint32_t w) {
     if ((p >= 0x08 && p <= 0x0F) || (p >= 0x18 && p <= 0x1B) || p == 0x1E || (p >= 0x20 && p <= 0x27) || p == 0x37) return rt;
     return 0;
 }
+// The loads of a loop (its instructions in the order they run), as they can be checked from outside: the register the
+// address is in at the start of a round, or the address itself where the loop makes it with LUI. False: one can't be told.
+uint32_t loadSize(uint32_t w);
+bool loadsOf(const std::vector<uint32_t>& round, std::vector<EeFast::Loop::Load>& out) {
+    uint32_t written = 0, known = 0, value[32] = {};
+    for (size_t k = 0; k < round.size(); ++k) {
+        const uint32_t o = round[k], p = o >> 26, rs = (o >> 21) & 31, rt = (o >> 16) & 31;
+        if (const uint32_t size = loadSize(o)) {
+            size_t next = k + 1; while (next < round.size() && !round[next]) ++next;
+            const uint32_t then = next < round.size() ? round[next] : 0;
+            // INTC_STAT, looked at for the vblank and timer bits only?
+            const bool stat = size == 4 && (then >> 26) == 0x0C && ((then >> 21) & 31) == rt && ((then >> 16) & 31) == rt && !(then & 0xFFFF & ~0x1E0Cu);
+            if (!rs || !((written >> rs) & 1)) out.push_back({static_cast<uint8_t>(rs), static_cast<uint8_t>(size), simm(o), stat});
+            else if ((known >> rs) & 1) out.push_back({0, static_cast<uint8_t>(size), static_cast<int32_t>(value[rs] + static_cast<uint32_t>(simm(o))), stat});
+            else return false;
+        }
+        const uint32_t to = writes(o);
+        const bool from = rs && ((known >> rs) & 1);
+        uint32_t v = 0; bool sure = true;
+        if (p == 0x0F) v = o << 16;
+        else if (p == 0x0D && from) v = value[rs] | (o & 0xFFFF);
+        else if (p == 0x09 && from) v = value[rs] + static_cast<uint32_t>(simm(o));
+        else sure = false;
+        if (!to) continue;
+        written |= 1u << to;
+        known = sure ? known | 1u << to : known & ~(1u << to);
+        value[to] = v;
+    }
+    return true;
+}
 bool changesFcr31(uint32_t w) { return (w >> 26) == 0x11; }
 template <template <int> class T> Fn condFn(int c) {
     static const Fn t[] = {h1<T<0>>, h1<T<1>>, h1<T<2>>, h1<T<3>>, h1<T<4>>, h1<T<5>>, h1<T<6>>, h1<T<7>>};
@@ -1134,7 +1185,13 @@ EeFast::Block* EeFast::compile(EE& e, uint32_t pc) {
     b->pc = pc;
     std::vector<Draft> ops;
     ops.reserve(48);
-    auto readOp = [&](uint32_t a) { uint32_t v; std::memcpy(&v, e.bus.ram.data() + (a & (Bus::kRamSize - 1)), 4); return v; };
+    std::vector<uint32_t> looked;                              // every word that was looked at: the block is made from these
+    looked.reserve(96);
+    auto readOp = [&](uint32_t a) {
+        const uint32_t off = a & (Bus::kRamSize - 1) & ~3u;
+        looked.push_back(off);
+        uint32_t v; std::memcpy(&v, e.bus.ram.data() + off, 4); return v;
+    };
     auto add = [&](Fn fn, uint16_t d, uint16_t s, uint16_t t, int32_t imm, uint32_t at_) { Draft o; o.fn = fn; o.d = d; o.s = s; o.t = t; o.imm = imm; o.pc = at_; ops.push_back(o); };
     auto goTo = [&](Fn fn, uint32_t to, uint32_t count) { Draft o; o.fn = fn; o.pc = to; o.imm = static_cast<int32_t>(count); o.isGo = true; ops.push_back(o); };
     std::vector<uint32_t> words;                               // straight-line instructions, then the delay slot
@@ -1296,32 +1353,21 @@ EeFast::Block* EeFast::compile(EE& e, uint32_t pc) {
                 for (auto& c : l->counters) { x |= c.reg == rs; y |= c.reg == rt; }
                 l->linear = x && rs != 0 && ((cond != kEq && cond != kNe) || !y);
             }
-            l->pure = pure;
-            for (uint32_t o : words) if (const uint32_t size = loadSize(o)) l->loads.push_back({static_cast<uint8_t>((o >> 21) & 31), static_cast<uint8_t>(size), simm(o)});
+            l->pure = pure && loadsOf(words, l->loads);
+            for (auto& ld : l->loads) ld.stat = false;             // (looked at below)
             if (l->linear || l->pure) b->loop = std::move(l);
         }
         // Or one with other ways out on the way round (a time limit), or one that waits for a vblank?
         if ((!b->loop || !b->loop->linear) && cond >= 0 && !likely) {
             std::vector<uint32_t> round;
             const uint32_t len = lookingLoop(pc, readOp, round);
-            uint32_t written = 0;
-            for (uint32_t o : round) written |= 1u << writes(o);
-            bool loads = false, steady = len != 0;
             auto l = std::make_unique<Loop>();
-            for (size_t k = 0; k < round.size(); ++k) {
-                const uint32_t o = round[k], size = loadSize(o), rs1 = (o >> 21) & 31, rt1 = (o >> 16) & 31;
-                if (!size) continue;
-                loads = true;
-                if (rs1 && ((written >> rs1) & 1)) steady = false;         // the address isn't the same all the way round
-                size_t next1 = k + 1; while (next1 < round.size() && !round[next1]) ++next1;
-                const uint32_t then = next1 < round.size() ? round[next1] : 0;
-                const bool stat = size == 4 && (then >> 26) == 0x0C && ((then >> 21) & 31) == rt1 && ((then >> 16) & 31) == rt1 && !(then & 0xFFFF & ~0x1E0Cu);
-                l->loads.push_back({static_cast<uint8_t>(rs1), static_cast<uint8_t>(size), simm(o), stat});
-            }
+            const bool steady = len != 0 && loadsOf(round, l->loads), loads = !l->loads.empty();
             if (steady && loads) { l->pc = pc; l->len = len; l->pure = true; b->loop = std::move(l); }
         }
         if (b->loop) {
-            Draft head; head.fn = hLoop;
+            Draft head; head.fn = hLoop; head.imm = static_cast<int32_t>(loops.size());
+            loops.push_back(b->loop.get());
             ops.insert(ops.begin(), head);
         }
         break;
@@ -1355,10 +1401,12 @@ EeFast::Block* EeFast::compile(EE& e, uint32_t pc) {
     auto*& t = table[segmentOf(pc)][page];
     if (!t) t = new std::vector<Block*>(1024, nullptr);
     (*t)[(pc & 0xFFF) >> 2] = b;
-    for (uint32_t k = 0; k < partCount; ++k) {
-        const uint32_t pg = (parts[k] & (Bus::kRamSize - 1)) >> Bus::kCodePageShift;
-        if (pageBlocks[pg].empty() || pageBlocks[pg].back() != b) pageBlocks[pg].push_back(b);
-        e.bus.codePage[pg] = 1;
+    uint32_t before = ~0u;
+    for (uint32_t off : looked) {
+        const uint32_t pg = off >> Bus::kCodePageShift;
+        if (pg != before && (pageBlocks[pg].empty() || pageBlocks[pg].back() != b)) pageBlocks[pg].push_back(b);
+        before = pg;
+        e.bus.markCode(off);
     }
     ++e.blockStats.compiled;
     return b;
@@ -1383,12 +1431,12 @@ void EeFast::invalidate(EE& e, uint32_t page) {
 
 void EeFast::clear(EE& e) {
     for (uint32_t pg = 0; pg < Bus::kCodePages; ++pg) {
-        if (!pageBlocks[pg].empty()) e.bus.codePage[pg] = 0;
+        if (!pageBlocks[pg].empty()) e.bus.forgetCode(pg);
         pageBlocks[pg].clear();
         for (auto& s : table) if (s[pg]) std::fill(s[pg]->begin(), s[pg]->end(), nullptr);
     }
     for (CacheEntry& c : cache) c = CacheEntry{};
-    all.clear(); chunks.clear(); dropped = 0;
+    all.clear(); loops.clear(); chunks.clear(); dropped = 0;
 }
 
 // ---- the parts that belong to EE ----
@@ -1404,7 +1452,7 @@ void EE::forgetBlocks() {
 
 void EE::invalidatePage(uint32_t page) {
     if (page >= Bus::kCodePages) return;
-    bus.codePage[page] = 0;
+    bus.forgetCode(page);
     if (fast_) fast_->invalidate(*this, page);
 }
 

@@ -31,11 +31,11 @@ struct RunInfo { int left, top; uint tilesX, tilesY; };
 constant uint kTme = 1u, kFst = 2u, kFge = 4u, kAbe = 8u, kLinear = 16u, kTcc = 32u, kAem = 64u, kPabe = 128u,
               kFba = 256u, kColclamp = 512u, kAte = 1024u, kDate = 2048u, kDatm = 4096u, kZte = 8192u,
               kZmsk = 16384u, kFb16 = 32768u, kGouraud = 65536u, kTexVram = 131072u,
-              kTexSnap = 262144u, kTexIndexed = 524288u, kAlias = 1048576u;
+              kTexSnap = 262144u, kTexIndexed = 524288u, kAlias = 1048576u, kTexSelf = 2097152u;
 // FEATURES (gpuFeatures in gs_gpu.h): what this version of the kernel can meet. The rest is
 // left out by the compiler.
 constant uint kFeatures [[function_constant(0)]];
-constant uint kFlagBits = 0x1FFFFFu;
+constant uint kFlagBits = 0x3FFFFFu;
 #define ONLY_TRI ((kFeatures & (1u << 25)) == 0u)
 #define ONLY_SPRITE ((kFeatures & (1u << 24)) == 0u)
 #define ONLY_WIDE ((kFeatures & (1u << 26)) == 0u)
@@ -242,6 +242,13 @@ inline uint sampleTex(device const uint* vram, device const uint* snap, device c
     return (c.x & 255u) | ((c.y & 255u) << 8) | ((c.z & 255u) << 16) | ((c.w & 255u) << 24);
 }
 
+// The texture is the frame buffer and the texel this very pixel (32/24-bit): what it holds by now.
+inline uint texelOwn(uint c, device const GpuState& p) {
+    if (((p.fmt >> 16) & 1u) == 0u) return c;
+    c &= 0xFFFFFFu;
+    return c | ((((p.flags & kAem) != 0u) && c == 0u) ? 0u : (((p.misc >> 16) & 255u) << 24));
+}
+
 // What one pixel holds while the primitives over it are drawn: its frame and depth buffer
 // values stay here and go back to VRAM at the end, or when another buffer is drawn to.
 struct Pix {
@@ -353,7 +360,7 @@ inline void drawPrim(thread Pix& q, device uint* vram, device atomic_uint* va, d
             s = s * iq * p.scaleU;
             t = t * iq * p.scaleV;
         }
-        const uint tx = sampleTex(vram, snap, texels, p, pals + p.pal * 256, s, t);
+        const uint tx = (flags & kTexSelf) ? texelOwn(q.c, p) : sampleTex(vram, snap, texels, p, pals + p.pal * 256, s, t);
         const int tr = int(tx & 255u), tg = int((tx >> 8) & 255u), tb = int((tx >> 16) & 255u), ta = int(tx >> 24);
         const bool tcc = (flags & kTcc) != 0;
         const uint tfx = (mode >> 7) & 3u;

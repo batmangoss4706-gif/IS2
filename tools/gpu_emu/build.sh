@@ -10,3 +10,5 @@ g++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -pthread $defs -I"$rc/includ
     "$here"/core/src/*.cpp "$out"/rc/*.o "$here/tools/gpu_emu/gpu_emu.cpp" "$here/tools/ps2run.cpp" -o "$out/ps2run_gpuemu"
 g++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -pthread -w $defs -I"$rc/include" -I"$here/core/include" -I"$out" \
     "$here"/core/src/*.cpp "$out"/rc/*.o "$here/tools/gpu_emu/gpu_emu.cpp" "$here/tools/gpu_emu/scene.cpp" -o "$out/scene"
+g++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -pthread -w $defs -I"$rc/include" -I"$here/core/include" -I"$out" \
+    "$here"/core/src/*.cpp "$out"/rc/*.o "$here/tools/gpu_emu/gpu_emu.cpp" "$here/tests/own_unit.cpp" -o "$out/own_unit"   # run: own_unit gpu

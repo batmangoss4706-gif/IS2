@@ -481,6 +481,53 @@ stayed there after the hint was switched off. No log from before it has a single
 - **Where the player is**: the rich presence of an achievement set, for the TV and the history.
 - **Pause screen** (`PauseView`): `pausing` keeps the game halted while sheets come and go over it.
 
+## Threads that ask again and again (29 Dec)
+
+`pollskip.cpp`. While Colossus waits, one of its threads goes round a loop of 82 instructions (lock, look, unlock, count
+down) some 11,000 times a picture, a third of the EE's time. A round that is proven to change nothing but counters isn't
+run any more: the time up to the next event passes at once, and the counters get what they would have. The proof is one or
+two rounds in the interpreter with every word it touches written down; before each slice left out, all of that is compared
+again. Counters may only be moved, added to and compared, all by the same step; the comparisons give the number of rounds
+that are certain to be the same. Every 64th slice runs, so that interrupts don't always find the loop in the same place.
+
+200 pictures of Colossus: kernel calls 6.5 million before, 1.3 million now; EE thread 2.06 s before, 1.34 s now; graphics
+memory the same to the bit. Nothing in Crash (it has no such loop), and nothing lost either. `poll_unit` runs loops put
+together at random with and without it and wants the same registers and memory at the end. "asking=" in a report says how
+much of the time it was.
+
+`Bus::hostPointer` counts as a write to what it points at (translated code there is thrown away). To look only, `lookAt`.
+
+## Pictures drawn from themselves (29 Dec)
+
+A shape textured with what the shapes before it have drawn has to wait for them: the run ends, pages are copied, a new
+one begins. Three games did that for every shape of their shadows or colours, at about a millisecond of an iPhone's GPU each:
+
+| Scene (15 fields) | runs before | now |
+|---|---|---|
+| Ratchet: Up Your Arsenal (SCUS-97353) | about 17,500 | 284 |
+| Hulk: Ultimate Destruction (SLUS-20941) | 8,318 | 286 |
+| Jak and Daxter (SCUS-97124) | about 5,800 | 722 |
+
+- **Every pixel its own texel** (`GS::ownPixels`, `kGsTexSelf`): shadows are counted in the alpha of the picture, each side
+  of a shadow's volume multiplying what is there. The kernel holds that value already; no memory is read at all.
+- **Other bytes of the same words** (`vramTexHazard`): Hulk makes green from red and blue through an 8-bit texture. Reads
+  and writes are now told apart byte by byte.
+
+Graphics memory comes out the same to the bit, on the CPU and with the kernel run in `gpu_emu` (both ways of drawing).
+`own_unit` compares hundreds of such shapes at once with one after the other; `own_unit gpu` (from `gpu_emu/build.sh`) counts runs.
+
+**Save states run without their disc** as long as the game doesn't read from it: boot any other disc and load the state
+(`System::loadSnapshot` itself doesn't ask which game it is). That is how these three were looked at.
+
+## Code beside data (29 Dec)
+
+A write to a page with translated code threw away everything translated from that page. Jak's engine keeps data beside
+code: 2,500 translations and 960 dropped blocks a picture. `Bus::codeWords` has a bit for every translated word; only a write
+to one of those counts. Nothing is dropped there now, and the EE thread has a sixth less to do.
+
+Loops that wait for the vblank and make INTC_STAT's address anew in every round (`lui; lw`, Jak) are recognised too, and
+the last 640 cycles of a slice aren't looped through any more: 65,656 reads of the register a picture before, 110 now.
+
 ## Shared faults from the user's game reports (28 Dec)
 
 - **Mipmaps** (`GS::mipLevel`): the smaller copies of a texture were never used, so games that stream textures in small

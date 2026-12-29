@@ -556,6 +556,8 @@ public:
     double gpuBusySeconds() const { return gs_.gpuBusySeconds(); }
     void setBehind(bool on) { gs_.behind.store(on, std::memory_order_relaxed); }
     // EE block engine (decoded blocks instead of instruction-by-instruction); same results.
+    bool pollSkipping = true;                       // leave out the time a thread spends asking again and again
+    uint64_t pollSkips = 0, pollSkipped = 0;        // slices and cycles left out so
     void setEeBlocks(bool on) { cpu_.blockEngine = on; if (!on) cpu_.flushBlocks(); }
     bool eeBlocks() const { return cpu_.blockEngine; }
     bool frameSkip() const { return frameSkip_; }
@@ -682,6 +684,32 @@ private:
     struct Sema { bool used = false; int32_t count = 0, max = 0, init = 0; uint32_t attr = 0, option = 0; };
     struct Handler { uint32_t id, fn, arg, gp; bool enabled = true; };
     std::vector<Sema> semas_;
+    // A thread that goes round and round until something from outside changes (pollskip.cpp).
+    struct PollLoop {
+        struct Place { const uint8_t* at; uint32_t addr; uint8_t was[16]; };
+        bool proven = false;                        // one round was gone through: it leaves everything as it was, but for the counters
+        uint32_t pc = 0, thread = 0, fcr31 = 0, status = 0, fails = 0, wait = 0, quiet = 0, run = 0;
+        uint64_t calls = 0, cycles = 0, sa = 0;
+        u128 gpr[32], hi, lo;
+        float fpr[32], acc = 0;
+        std::vector<Place> places;                  // the memory it touched
+        std::vector<std::pair<uint32_t, int32_t>> semas;   // the semaphores, and their counts
+        // Counters ("give up after so many times"): what each of them grows by in a round, and the rounds until one of
+        // the tests they are put to could come out differently.
+        int32_t step = 0;
+        uint32_t regs = 0;                          // registers that hold one (a bit each)
+        std::vector<std::pair<uint32_t, const uint8_t*>> words;     // words in memory: the address, and where that is here
+        uint64_t length = 0, rest = 0;              // cycles of a round, and those that have passed of the next
+        int64_t limit = 0;
+    };
+    PollLoop poll_;
+    uint64_t syscalls_ = 0;
+    bool pollSame() const;
+    bool pollHolds() const;
+    bool pollCounters();
+    bool pollTry();
+    bool pollLeap(uint64_t slice);
+    bool pollSkip(uint64_t& slice);
     std::vector<Handler> intcHandlers_[16];
     std::vector<Handler> dmacHandlers_[16];
     uint32_t nextHandlerId_ = 1;
