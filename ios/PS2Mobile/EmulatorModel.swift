@@ -458,6 +458,48 @@ final class EmulatorModel: ObservableObject {
     @Published private(set) var artVersion = 0
     func artChanged() { artVersion += 1 }
 
+    /// A game's case that is looked at up close: where it was on the screen (empty: nowhere) and how it was turned there.
+    struct Looking: Equatable { let game: Game, from: CGRect, yaw: CGFloat }
+    @Published var looking: Looking?
+    func look(at game: Game, from: CGRect = .zero, yaw: CGFloat = 0) {
+        guard looking == nil else { return }
+        looking = Looking(game: game, from: from, yaw: yaw)
+    }
+
+    /// A picture for a cover or a disc that is being chosen, and the one that is being lined up.
+    struct PictureWish: Equatable { let game: Game, disc: Bool, files: Bool }
+    @Published var pictureWish: PictureWish?
+    struct Fitting { let id = UUID(), game: Game, draft: ArtDraft }
+    @Published var fitting: Fitting?
+    @Published private(set) var readingPicture = false
+
+    func choosePicture(for game: Game, disc: Bool, files: Bool) { pictureWish = PictureWish(game: game, disc: disc, files: files) }
+
+    /// Finds the disc or the paper in a picture and shows how it would lie.
+    func fit(_ data: Data?, for game: Game, disc: Bool) {
+        readingPicture = true
+        Task { @MainActor [weak self] in
+            let draft = await Task.detached(priority: .userInitiated) { data.flatMap { ArtDraft(data: $0, disc: disc) } }.value
+            guard let self else { return }
+            self.readingPicture = false
+            guard let draft else { self.alertMessage = "Couldn't read that picture."; return }
+            guard !self.inGame, self.library.contains(where: { $0.id == game.id }) else { return }
+            self.fitting = Fitting(game: game, draft: draft)
+        }
+    }
+
+    /// Lines up again what is on the box or the disc already.
+    func adjustPicture(of game: Game, disc: Bool) {
+        let id = game.id
+        readingPicture = true
+        Task { @MainActor [weak self] in
+            let draft = await Task.detached(priority: .userInitiated) { GameArt.draft(id, disc: disc) }.value
+            guard let self else { return }
+            self.readingPicture = false
+            if let draft { self.fitting = Fitting(game: game, draft: draft) } else { self.alertMessage = "Couldn't read that picture. Choose it again." }
+        }
+    }
+
     private var playing: UUID?          // the library game that is running
     private var playingSince: Date?
 
@@ -639,7 +681,7 @@ final class EmulatorModel: ObservableObject {
     private func finishAdding(_ failed: [String]) {
         library.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         saveLibrary()
-        if CoverFinder.problem(with: CoverFinder.address) == nil { findCovers(for: library.filter { arrived.contains($0.id) }, tell: false) }
+        findPictures(for: library.filter { arrived.contains($0.id) }, tell: false)
         guard !failed.isEmpty else { return }
         // The file picker is still closing: iOS drops an alert that comes up under it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
@@ -845,6 +887,7 @@ final class EmulatorModel: ObservableObject {
             goHome()
         }
         showingStates = nil; showingMods = nil; showingTrophies = nil; showingSettings = nil; showingHistory = nil; askingToContinue = nil
+        looking = nil; fitting = nil; pictureWish = nil
         CrashLogAppend("[library] asked for from outside: \(game.name)\n")
         resume(game)
     }
@@ -1176,41 +1219,47 @@ final class EmulatorModel: ObservableObject {
         return nil
     }
 
-    /// Covers being looked up: how many are done, out of how many.
+    /// Pictures being looked up: how many are done, out of how many.
     struct CoverSearch: Equatable { var done: Int, total: Int }
     @Published private(set) var coverSearch: CoverSearch?
     /// How the last search from Settings went.
     @Published private(set) var coverResult: String?
     private var coverTask: Task<Void, Never>?
 
-    /// Looks up covers for games that have none, at the address from Settings. `tell` is for a
-    /// search the player asked for: it says how it went.
-    func findCovers(for games: [Game], replace: Bool = false, tell: Bool) {
-        let address = CoverFinder.address
-        if let problem = CoverFinder.problem(with: address) {
-            if tell { coverResult = problem }
+    /// Looks up covers and disc labels for games that have none, at the addresses from Settings; `disc` for only one of
+    /// the two. `tell` is for a search the player asked for: it says how it went.
+    func findPictures(for games: [Game], disc only: Bool? = nil, replace: Bool = false, tell: Bool) {
+        func has(_ game: Game, _ disc: Bool) -> Bool { GameArt.has(disc ? GameArt.discName(game.id) : GameArt.coverName(game.id)) }
+        var jobs: [(game: Game, disc: Bool, address: String)] = [], problem: String?, asked = false
+        for disc in [false, true] where only == nil || only == disc {
+            let address = CoverFinder.address(disc: disc)
+            // One of the two may be left empty.
+            if address.isEmpty { continue }
+            asked = true
+            if let wrong = CoverFinder.problem(with: address) { problem = wrong; continue }
+            jobs += games.filter { replace || !has($0, disc) }.map { (game: $0, disc: disc, address: address) }
+        }
+        guard !jobs.isEmpty else {
+            if tell { coverResult = problem ?? (asked ? "Every game has its pictures already." : "Paste an address first.") }
             return
         }
-        let wanted = games.filter { replace || GameArt.cover($0.id) == nil }
-        guard !wanted.isEmpty else {
-            if tell { coverResult = "Every game has a cover already." }
-            return
-        }
-        let before = coverTask
+        let before = coverTask, wanted = jobs
         if tell { coverResult = nil }
         coverTask = Task { @MainActor [weak self] in
             _ = await before?.value                                 // one search at a time
-            var found = 0, missing = 0, trouble: String?
-            for (i, game) in wanted.enumerated() {
+            var covers = 0, labels = 0, missing = 0, trouble: String?
+            for (i, job) in wanted.enumerated() {
                 guard let self, !Task.isCancelled else { break }
                 self.coverSearch = CoverSearch(done: i, total: wanted.count)
-                switch await CoverFinder.find(address, serial: game.gameID, title: game.name) {
-                case .cover(let cover):
-                    // (The game may have been removed, or been given a cover by hand, meanwhile.)
-                    guard self.library.contains(where: { $0.id == game.id }), replace || GameArt.cover(game.id) == nil else { continue }
-                    GameArt.saveCover(cover, for: game.id)
+                switch await CoverFinder.find(job.address, serial: job.game.gameID, title: job.game.name) {
+                case .picture(let data):
+                    // (The game may have been removed, or been given a picture by hand, meanwhile.)
+                    guard self.library.contains(where: { $0.id == job.game.id }), replace || !has(job.game, job.disc) else { continue }
+                    let id = job.game.id, disc = job.disc
+                    let saved = await Task.detached(priority: .utility) { ArtDraft(data: data, disc: disc).map { GameArt.save($0, for: id) } ?? false }.value
+                    guard saved else { trouble = "the site didn't send a picture"; break }
                     self.artChanged()
-                    found += 1
+                    if disc { labels += 1 } else { covers += 1 }
                 case .missing: missing += 1
                 case .failed(let why): trouble = why
                 }
@@ -1219,10 +1268,13 @@ final class EmulatorModel: ObservableObject {
             guard let self else { return }
             let stopped = Task.isCancelled
             self.coverSearch = nil
-            CrashLogAppend("[covers] \(found) found, \(missing) not there\(trouble.map { ", stopped: " + $0 } ?? "")\n")
+            CrashLogAppend("[covers] \(covers) covers and \(labels) labels found, \(missing) not there\(trouble.map { ", stopped: " + $0 } ?? "")\n")
             guard tell else { return }
-            var text = found == 1 ? "Found 1 cover." : "Found \(found) covers."
-            if missing > 0 { text += missing == 1 ? " 1 game wasn't there." : " \(missing) games weren't there." }
+            var found: [String] = []
+            if covers > 0 || labels == 0 { found.append(covers == 1 ? "1 cover" : "\(covers) covers") }
+            if labels > 0 { found.append(labels == 1 ? "1 disc label" : "\(labels) disc labels") }
+            var text = "Found " + found.joined(separator: " and ") + "."
+            if missing > 0 { text += missing == 1 ? " 1 picture wasn't there." : " \(missing) pictures weren't there." }
             if stopped { text += " Stopped." } else if let trouble { text += " Stopped: \(trouble)." }
             self.coverResult = text
         }

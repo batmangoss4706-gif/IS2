@@ -1,14 +1,14 @@
 import Foundation
 import UIKit
 
-/// Gets box covers from an address the player typed into Settings. The app comes without one: with
-/// the box empty, nothing is ever looked up. The address has ${serial} (or ${title}) where the
+/// Gets box covers and disc labels from addresses the player typed into Settings. The app comes without any: with
+/// the boxes empty, nothing is ever looked up. The address has ${serial} (or ${title}) where the
 /// game's ID (or name) belongs, the way other emulators do it.
 enum CoverFinder {
-    static let key = "coverAddress"
+    static let key = "coverAddress", discKey = "discAddress"
     static let biggest = 12_000_000
 
-    enum Found { case cover(GameArt.Cover), missing, failed(String) }
+    enum Found { case picture(Data), missing, failed(String) }
 
     private static let session: URLSession = {
         let settings = URLSessionConfiguration.ephemeral
@@ -18,8 +18,8 @@ enum CoverFinder {
         return URLSession(configuration: settings)
     }()
 
-    static var address: String {
-        (UserDefaults.standard.string(forKey: key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    static func address(disc: Bool) -> String {
+        (UserDefaults.standard.string(forKey: disc ? discKey : key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// What's wrong with an address, or nil if it can be used.
@@ -47,7 +47,7 @@ enum CoverFinder {
         return url
     }
 
-    /// Asks for one game's cover. Only the game's ID or name leaves the phone.
+    /// Asks for one game's picture. Only the game's ID or name leaves the phone.
     static func find(_ address: String, serial: String, title: String) async -> Found {
         guard let url = link(address, serial: serial, title: title) else { return .missing }
         do {
@@ -55,8 +55,8 @@ enum CoverFinder {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             if code == 404 || code == 410 { return .missing }
             guard code == 200 else { return .failed("the site answered with error \(code)") }
-            guard data.count <= biggest, let small = GameArt.coverParts(from: data) else { return .failed("the site didn't send a picture") }
-            return .cover(small)
+            guard data.count <= biggest else { return .failed("the picture is too large") }
+            return .picture(data)
         } catch {
             return .failed(error.localizedDescription)
         }

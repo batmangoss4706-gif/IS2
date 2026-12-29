@@ -2,5 +2,6 @@
 #import "PS2Emulator.h"
 #import "CrashLog.h"
 #import "ThemePainter.h"
+#import "DiscPainter.h"
 #import "TrophyClient.h"
 #import "CardReader.h"

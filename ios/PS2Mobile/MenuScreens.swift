@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Everything outside a game: the room with the TV (last game) and the shelf (all games), the first-start screen,
 /// settings and profile, with the tab bar over them.
@@ -14,9 +15,6 @@ struct MenuView: View {
     /// The camera is down at the shelf (all games) instead of at the TV (the last game).
     @State private var shelf = false
     @State private var searching = false
-    @State private var coverGame: EmulatorModel.Game?
-    @State private var pickingCover = false
-    @State private var pickedPhoto: PhotosPickerItem?
     @State private var opening: Opening?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var theme = ThemeStore.shared
@@ -45,6 +43,7 @@ struct MenuView: View {
                     }
                     .ignoresSafeArea()
                 }
+                closeUp(geo.safeAreaInsets)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -53,11 +52,7 @@ struct MenuView: View {
         .environment(\.artVersion, model.artVersion)
         .environment(\.themeVersion, theme.version)
         .modifier(ShelfDialogs(model: model))
-        .photosPicker(isPresented: $pickingCover, selection: $pickedPhoto, matching: .images)
-        .onChange(of: pickedPhoto) { _, item in
-            guard let item, let game = coverGame else { return }
-            Task { await useCover(item, for: game) }
-        }
+        .modifier(PictureChooser(model: model))
         .onChange(of: model.arrived) { _, new in if !new.isEmpty { showArrivals() } }
         .onChange(of: tab) { _, _ in MenuSounds.play(.tab) }
         .onChange(of: shelf) { _, down in MenuSounds.play(down ? .down : .up) }
@@ -85,7 +80,7 @@ struct MenuView: View {
             if let game = model.featured {
                 HomeScreen(model: model, featured: game, wide: wide, topInset: topInset, out: opening?.game.id,
                            shelf: $shelf, searching: $searching, showCards: $showCards,
-                           back: goToTV, chooseCover: chooseCover, open: { open($0, from: $1) },
+                           back: goToTV, open: { open($0, from: $1) },
                            start: { open($0, from: $1, yaw: $2, fresh: true) })
             } else {
                 StudioScreen(model: model, wide: wide, showImporter: $showImporter, showCards: $showCards)
@@ -138,20 +133,66 @@ struct MenuView: View {
         opening = Opening(game: game, from: from, yaw: yaw, short: motion == .short || motion == .first && game.lastPlayed != nil)
     }
 
-    private func chooseCover(_ game: EmulatorModel.Game) {
-        coverGame = game
-        pickedPhoto = nil
-        pickingCover = true
+    /// A case that is looked at, over everything else; and over that a picture that is being lined up.
+    @ViewBuilder private func closeUp(_ safe: EdgeInsets) -> some View {
+        if model.looking != nil || model.fitting != nil || model.readingPicture {
+            GeometryReader { full in
+                ZStack {
+                    if let looking = model.looking {
+                        CaseView(model: model, looking: looking, size: full.size, insets: safe).id(looking.game.id)
+                    }
+                    if let fitting = model.fitting {
+                        ArtFitter(model: model, fitting: fitting, size: full.size, insets: safe).id(fitting.id).transition(.opacity)
+                    }
+                    if model.readingPicture {
+                        ZStack { Color.black.opacity(0.45); ProgressView().controlSize(.large).tint(.white) }
+                    }
+                }
+            }
+            .ignoresSafeArea()
+        }
+    }
+}
+
+/// Asks for a picture, from Photos or from Files, when the model wants one.
+private struct PictureChooser: ViewModifier {
+    @ObservedObject var model: EmulatorModel
+    @State private var wish: EmulatorModel.PictureWish?
+    @State private var pickingPhoto = false
+    @State private var pickingFile = false
+    @State private var photo: PhotosPickerItem?
+
+    func body(content: Content) -> some View {
+        content
+            .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .images)
+            .background { Color.clear.fileImporter(isPresented: $pickingFile, allowedContentTypes: [.image]) { use($0) } }
+            .onChange(of: photo) { _, item in
+                guard let item, let wish else { return }
+                Task { await use(item, for: wish) }
+            }
+            .onChange(of: model.pictureWish) { _, new in
+                guard let new else { return }
+                wish = new
+                photo = nil
+                // (The menu it was chosen from is still closing.)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    model.pictureWish = nil
+                    if new.files { pickingFile = true } else { pickingPhoto = true }
+                }
+            }
     }
 
-    @MainActor private func useCover(_ item: PhotosPickerItem, for game: EmulatorModel.Game) async {
-        if let data = try? await item.loadTransferable(type: Data.self), let cover = GameArt.coverParts(from: data) {
-            GameArt.saveCover(cover, for: game.id)
-            model.artChanged()
-        } else {
-            model.alertMessage = "Couldn't use that photo as a cover."
-        }
-        pickedPhoto = nil
+    @MainActor private func use(_ item: PhotosPickerItem, for wish: EmulatorModel.PictureWish) async {
+        let data = try? await item.loadTransferable(type: Data.self)
+        photo = nil
+        model.fit(data, for: wish.game, disc: wish.disc)
+    }
+
+    private func use(_ result: Result<URL, Error>) {
+        guard let wish, case .success(let url) = result else { return }
+        let open = url.startAccessingSecurityScopedResource()
+        defer { if open { url.stopAccessingSecurityScopedResource() } }
+        model.fit(try? Data(contentsOf: url), for: wish.game, disc: wish.disc)
     }
 }
 
@@ -448,7 +489,6 @@ private struct HomeScreen: View {
     @Binding var searching: Bool
     @Binding var showCards: Bool
     let back: () -> Void
-    let chooseCover: (EmulatorModel.Game) -> Void
     let open: (EmulatorModel.Game, CGRect) -> Void
     let start: (EmulatorModel.Game, CGRect, CGFloat) -> Void
 
@@ -488,11 +528,11 @@ private struct HomeScreen: View {
                 if style == "spines" {
                     SpineShelf(model: model, games: games, featured: tuned, channel: model.recent.count > 1 ? channel : nil, row: row, goingDown: goingDown, goOn: { changeRow(down: $0) },
                                shelf: shelf, playing: out, size: full.size, topInset: topInset,
-                               selected: $selected, picked: $picked, play: start, chooseCover: chooseCover, remove: { removing = $0 })
+                               selected: $selected, picked: $picked, play: start, remove: { removing = $0 })
                 } else {
                     RoomView(model: model, games: games, featured: tuned, shelf: shelf, out: out, size: full.size, topInset: topInset, chosen: padded && shelf && !searching ? selected : nil,
                              channel: model.recent.count > 1 ? channel : nil,
-                             open: open, chooseCover: chooseCover, remove: { removing = $0 })
+                             open: open, remove: { removing = $0 })
                 }
             }
             .ignoresSafeArea()
@@ -974,6 +1014,7 @@ private struct SettingsScreen: View {
     @AppStorage(DiscMotion.key) private var discMotion = 0
     @AppStorage(EmulatorModel.autoSaveKey) private var autoSave = true
     @AppStorage(CoverFinder.key) private var coverAddress = ""
+    @AppStorage(CoverFinder.discKey) private var discAddress = ""
     @FocusState private var typingAddress: Bool
     @ObservedObject var theme = ThemeStore.shared
 
@@ -1146,13 +1187,8 @@ private struct SettingsScreen: View {
 
     private var covers: some View {
         Section {
-            TextField("https://", text: $coverAddress)
-                .focused($typingAddress)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.done)
-                .accessibilityLabel("Web address for covers")
+            address("Covers", $coverAddress)
+            address("Disc labels", $discAddress)
             if let search = model.coverSearch {
                 HStack {
                     ProgressView(value: Double(search.done), total: Double(max(1, search.total)))
@@ -1162,13 +1198,26 @@ private struct SettingsScreen: View {
             } else {
                 Button {
                     typingAddress = false
-                    model.findCovers(for: model.library, tell: true)
-                } label: { Label("Get missing covers", systemImage: "arrow.down.circle") }
-                .disabled(coverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.library.isEmpty)
+                    model.findPictures(for: model.library, tell: true)
+                } label: { Label("Get missing pictures", systemImage: "arrow.down.circle") }
+                .disabled((coverAddress + discAddress).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.library.isEmpty)
             }
             if let result = model.coverResult, model.coverSearch == nil { Text(result).font(.footnote).foregroundStyle(.secondary) }
-        } header: { Text("Box covers") } footer: {
-            Text(verbatim: "Empty: nothing is looked up. To use a cover site, paste its address with ${serial} where the game's ID goes, for example https://example.com/covers/${serial}.jpg. New games are then looked up when you add them. Covers you chose yourself are kept.")
+        } header: { Text("Covers and disc labels") } footer: {
+            Text(verbatim: "Empty: nothing is looked up. To use a cover site, paste its address with ${serial} where the game's ID goes, for example https://example.com/covers/${serial}.jpg. New games are then looked up when you add them. Pictures you chose yourself are kept. To add one by hand, hold a game on the shelf or open its menu.")
+        }
+    }
+
+    private func address(_ name: String, _ text: Binding<String>) -> some View {
+        LabeledContent(name) {
+            TextField("https://", text: text)
+                .focused($typingAddress)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .multilineTextAlignment(.trailing)
+                .accessibilityLabel("Web address for \(name.lowercased())")
         }
     }
 }

@@ -30,6 +30,8 @@ final class MenuPad: ObservableObject {
     let sheet = PassthroughSubject<Press, Never>()
     /// The same for the pause screen over a game.
     let pause = PassthroughSubject<Press, Never>()
+    /// The same for a case that is looked at up close, and for lining up its pictures.
+    let closeUp = PassthroughSubject<Press, Never>()
     /// The right stick, sideways: degrees to turn a box by, sixty times a second while it is pushed.
     let spin = PassthroughSubject<CGFloat, Never>()
 

@@ -113,6 +113,10 @@ struct ContentView: View {
                 model.showingMods = nil; model.showingStates = nil; model.showingTrophies = nil; model.showingSettings = nil; model.showingHistory = nil
             default: break
             }
+        } else if model.pictureWish != nil || model.readingPicture {
+            return
+        } else if !model.pausing, model.looking != nil || model.fitting != nil {
+            MenuPad.shared.closeUp.send(press)
         } else {
             if model.pausing { MenuPad.shared.pause.send(press) } else { MenuPad.shared.menu.send(press) }
         }

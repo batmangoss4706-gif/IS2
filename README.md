@@ -22,6 +22,11 @@ so it needs no StikDebug, no debugger tricks, and works on iOS 26.
   as wanted; from there, or by holding the game on the shelf, it goes back to any of them.
 - **Covers all the way round:** a picture of a whole sleeve (back, spine and front in one) is cut into its three sides.
   The box pulled off the shelf can be spun all the way round; a tap turns it over.
+- **The case up close:** the magnifying glass beside the box (or a pinch) brings it closer: zoom in to read it, open it,
+  take the disc out and spin it. Its underside is worked out from the light in the room (`DiscOptics.h`): silver for a DVD,
+  blue for a CD.
+- **Disc labels:** a photo or scan of a disc can be put on a game's disc. The app finds the disc's edge in it, and the paper's
+  edge and folds in a cover; what it found can be moved, sized and turned by hand before it is used and again later.
 - **Achievements:** from [RetroAchievements](https://retroachievements.org), with an account there (casual mode). They
   pop up while playing; the Trophies tab has every game's list, and so has each game on the shelf. Uses their library
   rcheevos (MIT, `third_party/rcheevos`).

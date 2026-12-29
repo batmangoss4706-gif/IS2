@@ -65,9 +65,10 @@ struct GameSpine: View {
 
     @Environment(\.themeVersion) private var themeVersion
     @Environment(\.artVersion) private var artVersion
+    @Environment(\.closeUp) private var closeUp
     var body: some View {
         let _ = (themeVersion, artVersion)
-        let sleeve = GameArt.spine(game.id)
+        let sleeve = GameArt.print(GameArt.spineName(game.id), closeUp: closeUp)
         let w = width / Self.outline.width, h = height / Self.outline.height
         let pw = Self.paper.width * w + 1, ph = Self.paper.height * h + 1
         ZStack(alignment: .topLeading) {
@@ -297,7 +298,6 @@ struct SpineShelf: View {
     @Binding var selected: Int
     @Binding var picked: EmulatorModel.Game?
     let play: (EmulatorModel.Game, CGRect, CGFloat) -> Void
-    let chooseCover: (EmulatorModel.Game) -> Void
     let remove: (EmulatorModel.Game) -> Void
 
     @State private var drag: CGFloat = 0
@@ -324,7 +324,7 @@ struct SpineShelf: View {
         ZStack(alignment: .topLeading) {
             // From the TV down to the shelf and up to it.
             RoomView(model: model, games: [], featured: featured, shelf: false, out: nil, size: size, topInset: topInset, still: true, channel: channel,
-                     open: { _, _ in }, chooseCover: { _ in }, remove: { _ in })
+                     open: { _, _ in }, remove: { _ in })
                 .scaleEffect(shelf ? m.zoom : 1, anchor: UnitPoint(x: 0.5, y: m.homeBase / max(size.height, 1)))
                 .offset(y: shelf ? m.base - m.homeBase : 0)
                 .allowsHitTesting(false)
@@ -358,7 +358,7 @@ struct SpineShelf: View {
         .onChange(of: shelf) { _, on in if !on { picked = nil; pulled = false } }
         .onChange(of: Int(at.rounded())) { _, _ in if shelf && picked == nil { MenuSounds.play(.move) } }
         .onReceive(MenuPad.shared.menu) { pressed($0) }
-        .onReceive(MenuPad.shared.spin) { if picked != nil && pulled { turn += $0 } }
+        .onReceive(MenuPad.shared.spin) { if picked != nil && pulled && model.looking == nil { turn += $0 } }
         .onChange(of: games.count) { _, n in if selected >= n { selected = max(0, n - 1) } }
     }
 
@@ -484,10 +484,25 @@ struct SpineShelf: View {
         withAnimation(.spring(response: 0.75, dampingFraction: 0.82)) { turn += way }
     }
 
+    /// The case up close: from where it is now.
+    private func lookCloser(_ game: EmulatorModel.Game) {
+        guard pulled, model.looking == nil else { return }
+        turn = yaw - 24 - 360 * (yaw / 360).rounded(); turning = 0
+        model.look(at: game, from: shown, yaw: facing)
+    }
+
+    private func closer(_ game: EmulatorModel.Game, on: Bool) -> some View {
+        Button { lookCloser(game) } label: { RoundIcon(symbol: "plus.magnifyingglass") }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Look at the case")
+            .opacity(on ? 1 : 0)
+            .allowsHitTesting(on)
+    }
+
     private func info(_ game: EmulatorModel.Game) -> some View {
         let to = shown, near = m.width * 1.055
         // While its disc is on the way, only the dark room is left here.
-        let here = playing != game.id
+        let here = playing != game.id, closeUp = model.looking != nil
         return ZStack(alignment: .topLeading) {
             Color.black.opacity(pulled ? 0.82 : 0).contentShape(Rectangle()).onTapGesture { putBack() }
             RadialGradient(colors: [glow.opacity(0.5), .clear], center: .center, startRadius: 10, endRadius: to.height * 0.85)
@@ -496,7 +511,7 @@ struct SpineShelf: View {
                 .opacity(pulled ? 1 : 0).allowsHitTesting(false)
             BoxInSpace(game: game, width: pulled ? to.width : near, yaw: pulled ? yaw : home,
                        x: pulled ? to.midX : pulledFrom, y: pulled ? to.midY : m.base - near * ShelfInfo.boxShape / 2 + 2)
-                .opacity(here ? 1 : 0)
+                .opacity(here && !closeUp ? 1 : 0)
                 .allowsHitTesting(false)
             // Turning it with a finger, all the way round; a tap turns it over.
             Color.clear.contentShape(Rectangle())
@@ -509,12 +524,14 @@ struct SpineShelf: View {
                         if abs(on) > 45 { MenuSounds.play(.turn) }
                         withAnimation(.spring(response: 0.8, dampingFraction: 0.95)) { turn += turning + on; turning = 0 }
                     })
+                .simultaneousGesture(MagnifyGesture(minimumScaleDelta: 0.06).onChanged { if $0.magnification > 1 { lookCloser(game) } })
                 .accessibilityElement()
                 .accessibilityLabel("Game box")
                 .accessibilityHint("Turns it over")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { turnOver() }
                 .position(x: to.midX, y: to.midY)
+            closer(game, on: pulled && here && !closeUp).position(x: min(to.maxX + 40, size.width - 40), y: to.maxY - 22)
             facts(game)
                 .frame(width: m.wide ? min(size.width * 0.38, 330) : size.width - 42)
                 .frame(maxHeight: .infinity, alignment: m.wide ? .center : .top)
@@ -567,13 +584,8 @@ struct SpineShelf: View {
                     Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
                     Button { model.showingTrophies = game } label: { Label("Achievements", systemImage: "trophy") }
                     Button { model.showingMods = game } label: { Label("Mods", systemImage: "puzzlepiece.extension") }
-                    Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
-                    if CoverFinder.problem(with: CoverFinder.address) == nil {
-                        Button { model.findCovers(for: [game], replace: true, tell: false) } label: { Label("Look up cover", systemImage: "arrow.down.circle") }
-                    }
-                    if GameArt.cover(game.id) != nil {
-                        Button { GameArt.removeCover(game.id); model.artChanged() } label: { Label("Remove cover", systemImage: "xmark.circle") }
-                    }
+                    Button { lookCloser(game) } label: { Label("Look at the case", systemImage: "plus.magnifyingglass") }
+                    ArtButtons(model: model, game: game)
                     Button(role: .destructive) { putBack(); remove(game) } label: { Label("Remove game", systemImage: "trash") }
                 } label: { RoundIcon(symbol: "ellipsis") }
                 .accessibilityLabel("More")

@@ -40,6 +40,11 @@ enum ShelfInfo {
     /// A box's height for its width, and a disc's width for its box's.
     static let boxShape: CGFloat = 1.3968
     static let disc: CGFloat = 0.889
+    /// In GameDisc.png there is a little room round the disc: how wide the disc itself is, and where its middle is.
+    static let discEdge: CGFloat = 0.975
+    static let discMiddle = CGPoint(x: 0.5008, y: 0.5)
+    /// Its hole and its clear middle, as parts of its width.
+    static let discHole: CGFloat = 0.128, discHub: CGFloat = 0.379
 }
 
 /// Goes up when a cover changes, so that every box shows the new one.
@@ -51,6 +56,15 @@ extension EnvironmentValues {
     }
 }
 
+/// On while a box is looked at from close by: its print has to be as sharp as it can be.
+private struct CloseUpKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var closeUp: Bool {
+        get { self[CloseUpKey.self] }
+        set { self[CloseUpKey.self] = newValue }
+    }
+}
+
 /// What's printed on a game's box and disc: its cover, or a stand-in with its name.
 struct GamePrint: View {
     let game: EmulatorModel.Game
@@ -58,11 +72,14 @@ struct GamePrint: View {
     var showTitle = true
     /// For a box that is held up close.
     var sharp = false
+    /// Which part stays when it isn't the paper's shape. On a box the bottom: the top is under the strip with the mark.
+    var alignment = Alignment.center
     @Environment(\.artVersion) private var artVersion
+    @Environment(\.closeUp) private var closeUp
     var body: some View {
         let _ = artVersion
-        if let cover = sharp ? GameArt.cover(game.id) : GameArt.small(GameArt.coverName(game.id)) {
-            Color.black.overlay { Image(uiImage: cover).resizable().scaledToFill() }.clipped()
+        if let cover = sharp ? GameArt.print(GameArt.coverName(game.id), closeUp: closeUp) : GameArt.small(GameArt.coverName(game.id)) {
+            Color.black.overlay(alignment: alignment) { Image(uiImage: cover).resizable().scaledToFill() }.clipped()
         } else {
             NameArt(title: game.name, shot: GameArt.small(GameArt.shotName(game.id)), showTitle: showTitle, fontSize: fontSize)
         }
@@ -98,12 +115,13 @@ struct GameBox: View {
     let width: CGFloat
     var sharp = false
     @Environment(\.artVersion) private var artVersion
+    @Environment(\.closeUp) private var closeUp
     var body: some View {
         let _ = artVersion
-        if GameArt.spine(game.id) != nil, let front = sharp ? GameArt.cover(game.id) : GameArt.small(GameArt.coverName(game.id)) {
+        if GameArt.has(GameArt.spineName(game.id)), let front = sharp ? GameArt.print(GameArt.coverName(game.id), closeUp: closeUp) : GameArt.small(GameArt.coverName(game.id)) {
             SleeveSide(picture: front, width: width)
         } else {
-            BoxPart(name: "GameBox.png", width: width) { GamePrint(game: game, fontSize: width * 0.145, sharp: sharp) }
+            BoxPart(name: "GameBox.png", width: width) { GamePrint(game: game, fontSize: width * 0.145, sharp: sharp, alignment: .bottom) }
         }
     }
 }
@@ -144,9 +162,10 @@ struct GameBack: View {
     let game: EmulatorModel.Game
     let width: CGFloat
     @Environment(\.artVersion) private var artVersion
+    @Environment(\.closeUp) private var closeUp
     var body: some View {
         let _ = artVersion
-        if let back = GameArt.back(game.id) {
+        if let back = GameArt.print(GameArt.backName(game.id), closeUp: closeUp) {
             SleeveSide(picture: back, width: width)
         } else {
             BoxPart(name: "GameBox.png", width: width) { plain }
@@ -191,18 +210,71 @@ struct GameEdge: View {
     }
 }
 
-/// A game's disc.
+/// A game's disc: with its own label, or made from its cover.
 struct GameDisc: View {
     let game: EmulatorModel.Game
     let size: CGFloat
+    @Environment(\.artVersion) private var artVersion
+    @Environment(\.themeVersion) private var themeVersion
+    @Environment(\.closeUp) private var closeUp
     var body: some View {
+        let _ = (artVersion, themeVersion)
         ZStack {
-            GamePrint(game: game, showTitle: false)
-                .frame(width: size * 0.985, height: size * 0.985)
-                .mask { Circle().strokeBorder(Color.black, lineWidth: size * 0.39) }
-            if let image = GameArt.bundled("GameDisc.png") { Image(uiImage: image).resizable() }
+            if let label = GameArt.print(GameArt.discName(game.id), closeUp: closeUp) {
+                own(label)
+            } else {
+                GamePrint(game: game, showTitle: false, sharp: closeUp)
+                    .frame(width: size * 0.985, height: size * 0.985)
+                    .mask { Circle().strokeBorder(Color.black, lineWidth: size * 0.39) }
+                if let image = GameArt.bundled("GameDisc.png") { Image(uiImage: image).resizable() }
+            }
         }
         .frame(width: size, height: size)
+    }
+
+    /// The label is a square round the disc: its edge comes to lie on the disc's, its middle on the hole.
+    private func own(_ label: UIImage) -> some View {
+        let d = size * ShelfInfo.discEdge, hole = d * ShelfInfo.discHole
+        return Image(uiImage: label).resizable()
+            .overlay {
+                LinearGradient(stops: [.init(color: .white.opacity(0.12), location: 0), .init(color: .white.opacity(0.02), location: 0.45), .init(color: .black.opacity(0.10), location: 1)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+            .mask { Circle().strokeBorder(Color.black, lineWidth: (d - hole) / 2) }
+            .overlay { Circle().strokeBorder(Color.white.opacity(0.30), lineWidth: max(0.5, d * 0.004)) }
+            .overlay { Circle().stroke(Color.black.opacity(0.35), lineWidth: max(0.5, d * 0.004)).frame(width: hole, height: hole) }
+            .frame(width: d, height: d)
+            .position(x: size * ShelfInfo.discMiddle.x, y: size * ShelfInfo.discMiddle.y)
+    }
+}
+
+/// A box lying open like a book (0: closed ... 1), `width` being its closed one's: the tray, and its front turned over to the left.
+struct OpenBox: View {
+    let game: EmulatorModel.Game
+    let width: CGFloat
+    let opened: CGFloat
+    let discInside: Bool
+    var body: some View {
+        let height = width * ShelfInfo.boxShape
+        let angle = 176 * Double(opened)
+        ZStack(alignment: .topLeading) {
+            if opened > 0 {
+                BoxPart(name: "BoxTray.png", width: width) { Color.clear }
+                if discInside {
+                    GameDisc(game: game, size: width * ShelfInfo.disc)
+                        .offset(x: width * (1 - ShelfInfo.disc) / 2, y: (height - width * ShelfInfo.disc) / 2)
+                }
+            }
+            Group {
+                if angle < 90 {
+                    GameBox(game: game, width: width, sharp: true)
+                } else {
+                    BoxPart(name: "BoxInside.png", width: width) { Color.clear }.scaleEffect(x: -1)
+                }
+            }
+            .rotation3DEffect(.degrees(-angle), axis: (x: 0, y: 1, z: 0), anchor: .leading, perspective: 0.45)
+        }
+        .frame(width: width, height: height, alignment: .topLeading)
     }
 }
 
@@ -325,7 +397,6 @@ struct RoomView: View {
     /// The TV's channel, if there are others to switch to.
     var channel: Int?
     let open: (EmulatorModel.Game, CGRect) -> Void
-    let chooseCover: (EmulatorModel.Game) -> Void
     let remove: (EmulatorModel.Game) -> Void
     @State private var slides: [UIImage] = []
 
@@ -449,13 +520,8 @@ struct RoomView: View {
                             Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
                             Button { model.showingTrophies = game } label: { Label("Achievements", systemImage: "trophy") }
                             Button { model.showingMods = game } label: { Label("Mods", systemImage: "puzzlepiece.extension") }
-                            Button { chooseCover(game) } label: { Label("Choose cover", systemImage: "photo") }
-                            if CoverFinder.problem(with: CoverFinder.address) == nil {
-                                Button { model.findCovers(for: [game], replace: true, tell: false) } label: { Label("Look up cover", systemImage: "arrow.down.circle") }
-                            }
-                            if GameArt.cover(game.id) != nil {
-                                Button { GameArt.removeCover(game.id); model.artChanged() } label: { Label("Remove cover", systemImage: "xmark.circle") }
-                            }
+                            Button { model.look(at: game) } label: { Label("Look at the case", systemImage: "plus.magnifyingglass") }
+                            ArtButtons(model: model, game: game)
                             Button(role: .destructive) { remove(game) } label: { Label("Remove game", systemImage: "trash") }
                         }
                         .id(game.id)
@@ -592,26 +658,7 @@ struct DiscShow: View {
     }
 
     private func box(width: CGFloat, opened: CGFloat, discInside: Bool, lift: CGFloat) -> some View {
-        let height = width * ShelfInfo.boxShape
-        let angle = 176 * Double(opened)
-        return ZStack(alignment: .topLeading) {
-            if opened > 0 {
-                BoxPart(name: "BoxTray.png", width: width) { Color.clear }
-                if discInside {
-                    GameDisc(game: game, size: width * ShelfInfo.disc)
-                        .offset(x: width * (1 - ShelfInfo.disc) / 2, y: (height - width * ShelfInfo.disc) / 2)
-                }
-            }
-            Group {
-                if angle < 90 {
-                    GameBox(game: game, width: width, sharp: true)
-                } else {
-                    BoxPart(name: "BoxInside.png", width: width) { Color.clear }.scaleEffect(x: -1)
-                }
-            }
-            .rotation3DEffect(.degrees(-angle), axis: (x: 0, y: 1, z: 0), anchor: .leading, perspective: 0.45)
-        }
-        .frame(width: width, height: height, alignment: .topLeading)
+        OpenBox(game: game, width: width, opened: opened, discInside: discInside)
         // Close to the shelf the shadow is small and dark; it spreads as the box comes forward.
         .shadow(color: .black.opacity(0.75 - 0.3 * Double(lift)), radius: 4 + 18 * lift, x: -2 - 7 * lift, y: 3 + 13 * lift)
     }

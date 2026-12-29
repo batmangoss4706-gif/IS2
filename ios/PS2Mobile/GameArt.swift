@@ -18,18 +18,21 @@ enum GameArt {
     /// A cover that goes all the way round the box is kept as three pictures: its front is the game's cover.
     static func spineName(_ id: UUID) -> String { "\(id.uuidString)-spine.jpg" }
     static func backName(_ id: UUID) -> String { "\(id.uuidString)-back.jpg" }
-    static func spine(_ id: UUID) -> UIImage? { load(spineName(id)) }
-    static func back(_ id: UUID) -> UIImage? { load(backName(id)) }
-    static func cover(_ id: UUID) -> UIImage? { load(coverName(id)) }
     static func shot(_ id: UUID) -> UIImage? { load(shotName(id)) }
+    /// The disc's label: a square that ends where the disc does.
+    static func discName(_ id: UUID) -> String { "\(id.uuidString)-disc.jpg" }
 
     /// The same picture, small enough to have a whole shelf of them in memory.
-    static func small(_ name: String) -> UIImage? {
-        let key = "small-" + name
+    static func small(_ name: String) -> UIImage? { small(name, limit: 560, tag: "small-") }
+    /// For a box that is held up; for a look from close by the whole of it.
+    static func print(_ name: String, closeUp: Bool) -> UIImage? { closeUp ? load(name) : small(name, limit: 1140, tag: "held-") }
+
+    private static func small(_ name: String, limit: CGFloat, tag: String) -> UIImage? {
+        let key = tag + name
         if let hit = cache.object(forKey: key as NSString) { return hit }
-        guard let image = UIImage(contentsOfFile: folder.appendingPathComponent(name).path),
+        guard has(name), let image = UIImage(contentsOfFile: folder.appendingPathComponent(name).path),
               image.size.width > 0, image.size.height > 0 else { return nil }
-        let scale = min(1, 560 / max(image.size.width, image.size.height))
+        let scale = min(1, limit / max(image.size.width, image.size.height))
         let made = image.preparingThumbnail(of: CGSize(width: image.size.width * scale, height: image.size.height * scale)) ?? image
         cache.setObject(made, forKey: key as NSString)
         return made
@@ -44,10 +47,51 @@ enum GameArt {
             remove(backName(id))
         }
     }
+
+    // The picture a cover or label was cut from, and how it lay: so that it can be lined up again.
+    private static func sourceNames(_ id: UUID, disc: Bool) -> [String] {
+        let name = "\(id.uuidString)-\(disc ? "disc" : "cover")-source"
+        return [name + ".jpg", name + ".json"]
+    }
+    private struct Kept: Codable { let kind: ArtKind, placement: ArtPlacement }
+
+    /// Cuts out what goes on the box or the disc and keeps the rest for later. Slow: not on the main thread.
+    static func save(_ draft: ArtDraft, for id: UUID) -> Bool {
+        let p = draft.placement
+        func jpeg(_ from: CGFloat, _ to: CGFloat, _ limit: CGFloat) -> Data? { draft.print(from: from, to: to, limit: limit).jpegData(compressionQuality: 0.9) }
+        switch draft.kind {
+        case .disc:
+            guard let label = jpeg(0, 1, 1800) else { return false }
+            save(label, discName(id))
+        case .front:
+            guard let front = jpeg(0, 1, 2000) else { return false }
+            saveCover(Cover(front: front), for: id)
+        case .sleeve:
+            guard let front = jpeg(p.to, 1, 2000), let spine = jpeg(p.from, p.to, 2000), let back = jpeg(0, p.from, 2000) else { return false }
+            saveCover(Cover(front: front, spine: spine, back: back), for: id)
+        }
+        let names = sourceNames(id, disc: draft.kind == .disc)
+        if let picture = draft.flat.jpegData(compressionQuality: 0.9), let how = try? JSONEncoder().encode(Kept(kind: draft.kind, placement: p)) {
+            save(picture, names[0]); save(how, names[1])
+        }
+        return true
+    }
+
+    static func canAdjust(_ id: UUID, disc: Bool) -> Bool { sourceNames(id, disc: disc).allSatisfy(has) }
+    /// The picture as it was chosen and how it lies now. Slow: not on the main thread.
+    static func draft(_ id: UUID, disc: Bool) -> ArtDraft? {
+        let names = sourceNames(id, disc: disc)
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(names[1])), let kept = try? JSONDecoder().decode(Kept.self, from: data),
+              let picture = UIImage(contentsOfFile: folder.appendingPathComponent(names[0]).path) else { return nil }
+        return ArtDraft(kind: kept.kind, picture: picture.preparingForDisplay() ?? picture, placement: kept.placement)
+    }
+
     static func saveShot(_ data: Data, for id: UUID) { save(data, "\(id.uuidString)-shot.jpg") }
-    static func removeCover(_ id: UUID) { for name in [coverName(id), spineName(id), backName(id)] { remove(name) } }
+    static func removeCover(_ id: UUID) { for name in [coverName(id), spineName(id), backName(id)] + sourceNames(id, disc: false) { remove(name) } }
+    static func removeDisc(_ id: UUID) { for name in [discName(id)] + sourceNames(id, disc: true) { remove(name) } }
     static func removeAll(_ id: UUID) {
         removeCover(id)
+        removeDisc(id)
         remove(shotName(id))
     }
 
@@ -125,7 +169,7 @@ enum GameArt {
     }
 
     /// A box's paper laid flat is 273 mm wide and 184 mm high: the back, 14 mm of spine, the front.
-    private static let spineFrom: CGFloat = 0.4737, spineTo: CGFloat = 0.5263
+    static let spineFrom: CGFloat = 0.4737, spineTo: CGFloat = 0.5263
     private static func isSleeve(_ size: CGSize) -> Bool { size.height > 0 && (1.38...1.62).contains(size.width / size.height) }
 
     /// A photo made small enough for a cover, and cut into its sides if it goes all the way round.
@@ -175,9 +219,21 @@ enum GameArt {
         return made
     }
 
+    /// Files that aren't there, so that a shelf of games without them doesn't ask the disk for every picture it draws.
+    private static let gone = NSCache<NSString, NSNumber>()
+    static func has(_ name: String) -> Bool {
+        if gone.object(forKey: name as NSString) != nil { return false }
+        if FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) { return true }
+        gone.setObject(1, forKey: name as NSString)
+        // (It may have been saved in this moment.)
+        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) else { return false }
+        gone.removeObject(forKey: name as NSString)
+        return true
+    }
+
     private static func load(_ name: String) -> UIImage? {
         if let hit = cache.object(forKey: name as NSString) { return hit }
-        guard let file = UIImage(contentsOfFile: folder.appendingPathComponent(name).path) else { return nil }
+        guard has(name), let file = UIImage(contentsOfFile: folder.appendingPathComponent(name).path) else { return nil }
         let image = file.preparingForDisplay() ?? file
         cache.setObject(image, forKey: name as NSString)
         return image
@@ -188,6 +244,8 @@ enum GameArt {
         forget(name)
     }
     private static func forget(_ name: String) {
+        gone.removeObject(forKey: name as NSString)
+        cache.removeObject(forKey: "held-" + name as NSString)
         cache.removeObject(forKey: name as NSString)
         cache.removeObject(forKey: "small-" + name as NSString)
         for tube in [SceneInfo.tvTall, SceneInfo.tvWide] { cache.removeObject(forKey: "light-\(name)-\(Int(tube.minX * 1000))" as NSString) }
