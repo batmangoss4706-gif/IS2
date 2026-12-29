@@ -8,12 +8,13 @@ import UIKit
 final class MenuPad: ObservableObject {
     static let shared = MenuPad()
 
-    enum Key: CaseIterable { case up, down, left, right, select, back, turn, tabLeft, tabRight }
+    enum Key: CaseIterable { case up, down, left, right, select, back, turn, star, tabLeft, tabRight }
     final class Press {
         let key: Key
         /// It came from holding the key down.
         let held: Bool
         private var taken = false
+        var isTaken: Bool { taken }
         init(_ key: Key, held: Bool) { self.key = key; self.held = held }
         func take() -> Bool {
             if taken { return false }
@@ -25,12 +26,14 @@ final class MenuPad: ObservableObject {
     /// Straight from the controller; ContentView passes them on to `menu` when nothing lies over it.
     let presses = PassthroughSubject<Press, Never>()
     let menu = PassthroughSubject<Press, Never>()
+    /// The same for a sheet that lies over it.
+    let sheet = PassthroughSubject<Press, Never>()
     /// The right stick, sideways: degrees to turn a box by, sixty times a second while it is pushed.
     let spin = PassthroughSubject<CGFloat, Never>()
 
     /// What the buttons look like on this controller (names of SF Symbols).
     struct Signs: Equatable {
-        var select = "a.circle", back = "b.circle", turn = "x.circle"
+        var select = "a.circle", back = "b.circle", turn = "x.circle", star = "y.circle", cross = "dpad"
         var tabLeft = "l1.rectangle.roundedbottom", tabRight = "r1.rectangle.roundedbottom", stick = "r.joystick"
     }
     @Published private(set) var signs = Signs()
@@ -48,6 +51,7 @@ final class MenuPad: ObservableObject {
         s.select = pad.buttonA.sfSymbolsName ?? s.select
         s.back = pad.buttonB.sfSymbolsName ?? s.back
         s.turn = pad.buttonX.sfSymbolsName ?? s.turn
+        s.star = pad.buttonY.sfSymbolsName ?? s.star
         s.tabLeft = pad.leftShoulder.sfSymbolsName ?? s.tabLeft
         s.tabRight = pad.rightShoulder.sfSymbolsName ?? s.tabRight
         s.stick = pad.rightThumbstick.sfSymbolsName ?? s.stick
@@ -59,6 +63,7 @@ final class MenuPad: ObservableObject {
         if pad.buttonA.isPressed { now.insert(.select) }
         if pad.buttonB.isPressed { now.insert(.back) }
         if pad.buttonX.isPressed { now.insert(.turn) }
+        if pad.buttonY.isPressed { now.insert(.star) }
         if pad.leftShoulder.isPressed { now.insert(.tabLeft) }
         if pad.rightShoulder.isPressed { now.insert(.tabRight) }
         if pad.dpad.up.isPressed { now.insert(.up) }

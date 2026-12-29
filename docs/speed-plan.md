@@ -451,6 +451,21 @@ stayed there after the hint was switched off. No log from before it has a single
   reflected. `TubeLight*Out.jpg` is the TV's light without the controller in its way.
 - The sounds come out of `tools/sounds/make.py`; nothing is sampled.
 
+## Channels, shelves, keepsakes and settings for each game (29 Dec)
+
+- **Going on another day**: leaving a game (menu, another app, lock button) writes the save state "Where I left off"
+  (`keepMoment`). For the background it happens inside `didEnterBackground`, the last moment Metal may be used.
+  States go one after the other through `stateQueue`; `waitForStates()` comes before the console is touched again.
+  Starting over moves it to "Before starting over" instead of throwing it away. Off: Settings, "Keep my place in games".
+- **TV channels**: the last 12 games played (`recent`); left/right or a swipe, with some snow and "CH n".
+- **Shelves**: favorites and named ones are further boards of the cabinet (`rows`); empty ones are left out.
+- **From outside**: held app icon (`offerShortcuts`), and "Continue last game" for the Action button, Siri and Shortcuts.
+  Both only set `Wishes.next`; the menu grants it when it is there.
+- **Disc animation**: full the first time a game is played, then the last bit of it (`DiscMotion`).
+- **Keepsakes**: `Keep*.webp`, 8 x 4 pictures each: 24 going round, 8 losing heart. Which one a save has follows from its
+  file name unless the player chose one. `KeepStills.webp` has all of them small, for the list.
+- **Settings for one game**: `GameSettings` holds only what differs; `PlaySettings.general.with(own)` is what is used.
+
 ## Shared faults from the user's game reports (28 Dec)
 
 - **Mipmaps** (`GS::mipLevel`): the smaller copies of a texture were never used, so games that stream textures in small

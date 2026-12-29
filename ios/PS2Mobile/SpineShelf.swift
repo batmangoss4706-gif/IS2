@@ -171,7 +171,7 @@ private struct ShelfRun: View, Animatable {
     let metrics: SpineMetrics
     let out: UUID?
     let new: Set<UUID>
-    let paused: UUID?
+    let paused: Set<UUID>
     let picture: Bool
     var at: CGFloat
     var landed: CGFloat
@@ -205,7 +205,7 @@ private struct ShelfRun: View, Animatable {
                     .overlay(Color.black.opacity(0.14 * Double(1 - near)))
                     .overlay { shade(beside: CGFloat(i) - at, near: near) }
                     .overlay(alignment: .bottom) {
-                        if paused == game.id { Circle().fill(paleGlow).frame(width: 7, height: 7).shadow(color: glow, radius: 5).padding(.bottom, 9) }
+                        if paused.contains(game.id) { Circle().fill(paleGlow).frame(width: 7, height: 7).shadow(color: glow, radius: 5).padding(.bottom, 9) }
                     }
                     .scaleEffect(1 + 0.055 * near, anchor: .bottom)
                     .shadow(color: .black.opacity(0.65 * Double(near)), radius: 7, x: -3, y: 3)
@@ -282,6 +282,13 @@ struct SpineShelf: View {
     @ObservedObject var model: EmulatorModel
     let games: [EmulatorModel.Game]
     let featured: EmulatorModel.Game
+    /// The TV's channel, if there are others.
+    let channel: Int?
+    /// The board of the cabinet, and which way the camera went to get there.
+    let row: ShelfRow
+    let goingDown: Bool
+    /// To the next board down (true) or up.
+    let goOn: (Bool) -> Void
     let shelf: Bool
     /// The game whose disc is on its way.
     let playing: UUID?
@@ -295,6 +302,9 @@ struct SpineShelf: View {
 
     @State private var drag: CGFloat = 0
     @State private var landed: CGFloat = 1
+    /// New games that have already dropped into their place. (They come on the first board: it may have to be gone to first.)
+    @State private var greeted: Set<UUID> = []
+    private struct Arrival: Equatable { let new: Set<UUID>; let row: ShelfRow }
     @State private var pulled = false
     @State private var pulledFrom: CGFloat = 0
     @State private var turn: CGFloat = 0
@@ -313,15 +323,17 @@ struct SpineShelf: View {
         let m = self.m
         ZStack(alignment: .topLeading) {
             // From the TV down to the shelf and up to it.
-            RoomView(model: model, games: [], featured: featured, shelf: false, out: nil, size: size, topInset: topInset, still: true,
+            RoomView(model: model, games: [], featured: featured, shelf: false, out: nil, size: size, topInset: topInset, still: true, channel: channel,
                      open: { _, _ in }, chooseCover: { _ in }, remove: { _ in })
                 .scaleEffect(shelf ? m.zoom : 1, anchor: UnitPoint(x: 0.5, y: m.homeBase / max(size.height, 1)))
                 .offset(y: shelf ? m.base - m.homeBase : 0)
                 .allowsHitTesting(false)
-            ShelfRun(games: games, metrics: m, out: picked?.id, new: model.arrived, paused: model.paused, picture: shelf, at: at, landed: landed)
+            ShelfRun(games: games, metrics: m, out: picked?.id, new: model.arrived, paused: model.waiting, picture: shelf, at: at, landed: landed)
                 .scaleEffect(shelf ? 1 : 1 / m.zoom, anchor: UnitPoint(x: 0.5, y: m.base / max(size.height, 1)))
                 .offset(y: shelf ? 0 : m.homeBase - m.base)
                 .allowsHitTesting(false)
+                .id(row)
+                .transition(.asymmetric(insertion: .move(edge: goingDown ? .bottom : .top), removal: .move(edge: goingDown ? .top : .bottom)))
             LinearGradient(stops: [.init(color: .clear, location: 0.5), .init(color: .black.opacity(0.55), location: 0.66), .init(color: .black.opacity(0.88), location: 0.85)],
                            startPoint: .top, endPoint: .bottom)
                 .opacity(shelf && !m.wide ? 1 : 0).allowsHitTesting(false)
@@ -334,8 +346,9 @@ struct SpineShelf: View {
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
         .clipped()
-        .onChange(of: model.arrived, initial: true) { _, new in
-            guard let i = games.firstIndex(where: { new.contains($0.id) }) else { return }
+        .onChange(of: Arrival(new: model.arrived, row: row), initial: true) { _, now in
+            guard let i = games.firstIndex(where: { now.new.contains($0.id) && !greeted.contains($0.id) }) else { return }
+            greeted.formUnion(now.new)
             selected = i
             landed = 0
             // After the camera has come down.
@@ -355,6 +368,12 @@ struct SpineShelf: View {
         DragGesture(minimumDistance: 8)
             .onChanged { drag = -$0.translation.width / m.pitch }
             .onEnded { value in
+                // Up or down: another board of the cabinet.
+                if abs(value.translation.height) > 60, abs(value.translation.height) > abs(value.translation.width) * 1.4 {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { drag = 0 }
+                    goOn(value.translation.height < 0)
+                    return
+                }
                 let to = CGFloat(selected) - value.predictedEndTranslation.width / m.pitch
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.85)) {
                     selected = min(max(Int(to.rounded()), 0), max(0, games.count - 1))
@@ -388,6 +407,7 @@ struct SpineShelf: View {
         case .down: if press.take() { go(.trophies) }
         case .up: if press.take() { go(.play) }
         case .turn: if press.take() { turnOver() }
+        case .star: if press.take() { star(game) }
         case .back: if press.take() { putBack() }
         case .select:
             guard press.take() else { return }
@@ -401,7 +421,14 @@ struct SpineShelf: View {
     }
 
     private func start(_ game: EmulatorModel.Game) {
-        if model.paused == game.id { MenuSounds.play(.start); model.continuePaused() } else { play(game, shown, facing) }
+        if model.canContinue(game) { MenuSounds.play(.start); model.resume(game) } else { play(game, shown, facing) }
+    }
+
+    private func star(_ game: EmulatorModel.Game) {
+        let on = !model.isFavorite(game)
+        model.setFavorite(game, on)
+        MenuSounds.play(on ? .pull : .put)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func place(_ i: Int) -> CGFloat { m.x(i, at: at, count: games.count) }
@@ -427,6 +454,8 @@ struct SpineShelf: View {
         DispatchQueue.main.async { withAnimation(.spring(response: 0.62, dampingFraction: 0.8)) { pulled = true } }
     }
     private func putBack() {
+        // (It may have a new place meanwhile: a star less, and the row is another one.)
+        if let i = games.firstIndex(where: { $0.id == picked?.id }) { selected = i }
         pulledFrom = place(selected)
         home = 90 + 360 * ((yaw - 90) / 360).rounded()
         MenuSounds.play(.put)
@@ -498,9 +527,20 @@ struct SpineShelf: View {
     }
 
     private func facts(_ game: EmulatorModel.Game) -> some View {
-        let waiting = model.paused == game.id
+        let waiting = model.canContinue(game), favorite = model.isFavorite(game), own = model.ownSettings(game).count
         return VStack(alignment: .leading, spacing: 0) {
-            Text(game.name).font(.system(size: m.wide ? 25 : 30, weight: .bold)).tracking(-0.6).lineLimit(2).minimumScaleFactor(0.7)
+            HStack(alignment: .top, spacing: 10) {
+                Text(game.name).font(.system(size: m.wide ? 25 : 30, weight: .bold)).tracking(-0.6).lineLimit(2).minimumScaleFactor(0.7)
+                Spacer(minLength: 0)
+                Button { star(game) } label: {
+                    Image(systemName: favorite ? "star.fill" : "star").font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(favorite ? paleGlow : Color.white.opacity(0.7))
+                        .shadow(color: favorite ? glow : .clear, radius: 7)
+                        .frame(width: 44, height: 38).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(favorite ? "Remove from favorites" : "Add to favorites")
+            }
             LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], alignment: .leading, spacing: m.wide ? 9 : 14) {
                 fact("Last played", game.lastPlayed.map { $0.formatted(.relative(presentation: .named)) } ?? "Not yet")
                 fact("Time played", (game.secondsPlayed ?? 0) >= 60 ? EmulatorModel.timeText(game.secondsPlayed ?? 0) : "None yet")
@@ -521,6 +561,8 @@ struct SpineShelf: View {
                 .modifier(PadRing(on: padded && spot == .putBack, shape: Capsule()))
                 Menu {
                     if waiting { Button { play(game, shown, facing) } label: { Label("Start over", systemImage: "arrow.counterclockwise") } }
+                    ShelfButtons(model: model, game: game)
+                    Button { model.showingSettings = game } label: { Label(own == 0 ? "Settings for this game" : "Settings for this game (\(own) changed)", systemImage: "slider.horizontal.3") }
                     Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
                     Button { model.showingTrophies = game } label: { Label("Achievements", systemImage: "trophy") }
                     Button { model.showingMods = game } label: { Label("Mods", systemImage: "puzzlepiece.extension") }

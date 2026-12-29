@@ -267,7 +267,7 @@ private struct ShelfBox: View {
         }
         .frame(width: width, height: height)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isPaused ? "\(game.name), paused" : game.name)
+        .accessibilityLabel(isPaused ? "\(game.name), can be continued" : game.name)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { open(.zero) }
         .onAppear {
@@ -279,7 +279,7 @@ private struct ShelfBox: View {
     }
 
     private var pausedTag: some View {
-        Text("Paused").font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white)
+        Text("Continue").font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white)
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(ThemeStore.shared.current == .original ? Color(red: 0.48, green: 0.27, blue: 0.95) : ThemeStore.badge, in: Capsule())
             .padding(.bottom, 8)
@@ -322,6 +322,8 @@ struct RoomView: View {
     var still = false
     /// The box the controller is at.
     var chosen: Int?
+    /// The TV's channel, if there are others to switch to.
+    var channel: Int?
     let open: (EmulatorModel.Game, CGRect) -> Void
     let chooseCover: (EmulatorModel.Game) -> Void
     let remove: (EmulatorModel.Game) -> Void
@@ -403,7 +405,7 @@ struct RoomView: View {
                 .frame(width: w, height: reach)
                 .blendMode(.plusLighter)
             }
-            TubePicture(shot: GameArt.shot(featured.id), maskName: wide ? "TubeWide.png" : "Tube.png", room: GameArt.bundled(side.room), tube: tv, stand: stand, away: away)
+            TubePicture(shot: GameArt.shot(featured.id), maskName: wide ? "TubeWide.png" : "Tube.png", room: GameArt.bundled(side.room), tube: tv, stand: stand, away: away, channel: channel)
                 .frame(width: tv.width * w, height: tv.height * h)
                 .offset(x: tv.minX * w, y: tv.minY * h)
         }
@@ -433,10 +435,12 @@ struct RoomView: View {
                         .offset(x: x - pitch / 2 + 5, y: side.edge * rowScale - 8)
                         .opacity(shelf ? 1 : 0)
                         .accessibilityHidden(true)
-                    ShelfBox(game: game, width: w, isNew: model.arrived.contains(game.id), isPaused: model.paused == game.id,
+                    ShelfBox(game: game, width: w, isNew: model.arrived.contains(game.id), isPaused: model.canContinue(game),
                              isOut: out == game.id, isChosen: chosen == i, open: { open(game, $0) })
                         .contextMenu {
                             Button { open(game, .zero) } label: { Label("Play", systemImage: "play") }
+                            ShelfButtons(model: model, game: game)
+                            Button { model.showingSettings = game } label: { Label("Settings for this game", systemImage: "slider.horizontal.3") }
                             Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
                             Button { model.showingTrophies = game } label: { Label("Achievements", systemImage: "trophy") }
                             Button { model.showingMods = game } label: { Label("Mods", systemImage: "puzzlepiece.extension") }
@@ -466,10 +470,14 @@ struct DiscShow: View {
     let from: CGRect
     /// How the box was turned there: 0 with its cover to the front.
     var yaw: CGFloat = 0
+    /// Only the disc on its last bit of way into the console, a little faster.
+    var short = false
     let done: () -> Void
 
     static let length = 3.45
     private static let discIn = 2.62
+    /// Where the short one starts, and how much faster it goes.
+    private static let shortFrom = 1.72, shortSpeed = 1.5
     @State private var start = Date()
     @State private var finished = false
 
@@ -478,7 +486,9 @@ struct DiscShow: View {
         let _ = themeVersion
         GeometryReader { geo in
             TimelineView(.animation) { line in
-                picture(at: line.date.timeIntervalSince(start), size: geo.size)
+                let gone = line.date.timeIntervalSince(start)
+                picture(at: short ? Self.shortFrom + gone * Self.shortSpeed : gone, size: geo.size)
+                    .opacity(short ? min(1, max(0, gone / 0.14)) : 1)
             }
         }
         .contentShape(Rectangle())
@@ -492,6 +502,18 @@ struct DiscShow: View {
             let tap = UIImpactFeedbackGenerator(style: .light), click = UIImpactFeedbackGenerator(style: .rigid)
             tap.prepare()
             MenuSounds.play(.start)
+            if short {
+                // (The slide takes as long here as in its sound.)
+                MenuSounds.play(.disc)
+                click.prepare()
+                let caught = (Self.discIn - Self.shortFrom) / Self.shortSpeed, all = (Self.length - Self.shortFrom) / Self.shortSpeed
+                try? await Task.sleep(nanoseconds: UInt64(caught * 1_000_000_000))
+                if Task.isCancelled { return }
+                click.impactOccurred()
+                try? await Task.sleep(nanoseconds: UInt64((all - caught) * 1_000_000_000))
+                if !Task.isCancelled { finish() }
+                return
+            }
             try? await Task.sleep(nanoseconds: 520_000_000)
             if Task.isCancelled { return }
             tap.impactOccurred()

@@ -26,6 +26,7 @@ struct MenuView: View {
         let game: EmulatorModel.Game
         let from: CGRect
         let yaw: CGFloat
+        let short: Bool
         static func == (a: Opening, b: Opening) -> Bool { a.game.id == b.game.id }
     }
 
@@ -38,7 +39,7 @@ struct MenuView: View {
                 content(wide: wide, topInset: geo.safeAreaInsets.top)
                 MenuTabBar(tab: $tab, wide: wide, light: light, add: { showImporter = true }, home: { goToTV() })
                 if let opening {
-                    DiscShow(game: opening.game, from: opening.from, yaw: opening.yaw) {
+                    DiscShow(game: opening.game, from: opening.from, yaw: opening.yaw, short: opening.short) {
                         self.opening = nil
                         model.play(opening.game)
                     }
@@ -51,6 +52,7 @@ struct MenuView: View {
         .preferredColorScheme(light ? .light : .dark)
         .environment(\.artVersion, model.artVersion)
         .environment(\.themeVersion, theme.version)
+        .modifier(ShelfDialogs(model: model))
         .photosPicker(isPresented: $pickingCover, selection: $pickedPhoto, matching: .images)
         .onChange(of: pickedPhoto) { _, item in
             guard let item, let game = coverGame else { return }
@@ -128,11 +130,12 @@ struct MenuView: View {
     /// `fresh` starts a paused game over instead of asking.
     private func open(_ game: EmulatorModel.Game, from: CGRect, yaw: CGFloat, fresh: Bool) {
         guard opening == nil else { return }
-        if fresh && reduceMotion { model.play(game); return }
-        // A paused game's disc is still in the console.
-        if !fresh && (model.paused == game.id || reduceMotion) { model.choose(game); return }
+        // It can go on where it was left: asks which it shall be.
+        if !fresh && model.canContinue(game) { model.choose(game); return }
+        let motion = DiscMotion.chosen
+        if reduceMotion || motion == .none { MenuSounds.play(.start); model.play(game); return }
         searching = false
-        opening = Opening(game: game, from: from, yaw: yaw)
+        opening = Opening(game: game, from: from, yaw: yaw, short: motion == .short || motion == .first && game.lastPlayed != nil)
     }
 
     private func chooseCover(_ game: EmulatorModel.Game) {
@@ -316,7 +319,13 @@ struct TubePicture: View {
     /// The controller shows in the glass too, as long as it is there.
     let stand: SceneInfo.Stand
     let away: Bool
+    /// Shown for a moment when it changes, with some snow; nil: there is only one.
+    let channel: Int?
     @Environment(\.themeVersion) private var themeVersion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var snow = 0.0
+    @State private var numbered = false
+    @State private var hiding: Task<Void, Never>?
 
     var body: some View {
         let _ = themeVersion
@@ -338,6 +347,19 @@ struct TubePicture: View {
                         .position(x: g.size.width / 2, y: g.size.height / 2)
                 }
             }
+            Image(uiImage: Self.flakes).resizable().interpolation(.none).opacity(snow)
+            if numbered, let channel {
+                GeometryReader { g in
+                    Text("CH \(channel + 1)")
+                        .font(.system(size: g.size.width * 0.075, weight: .heavy, design: .monospaced))
+                        .foregroundStyle(ThemeStore.paleGlow)
+                        .shadow(color: ThemeStore.glow, radius: 5)
+                        .shadow(color: .black.opacity(0.8), radius: 1)
+                        .padding(.top, g.size.height * 0.10).padding(.trailing, g.size.width * 0.09)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                }
+                .transition(.opacity)
+            }
             if let room {
                 GeometryReader { g in
                     let w = g.size.width / tube.width, h = g.size.height / tube.height
@@ -357,7 +379,34 @@ struct TubePicture: View {
         .mask {
             if let mask = GameArt.bundled(maskName) { Image(uiImage: mask).resizable() } else { Color.black }
         }
+        .onChange(of: channel) { _, now in
+            guard now != nil else { numbered = false; return }
+            snow = reduceMotion ? 0 : 0.85
+            numbered = true
+            DispatchQueue.main.async { withAnimation(.easeOut(duration: 0.32)) { snow = 0 } }
+            hiding?.cancel()
+            hiding = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_700_000_000)
+                if !Task.isCancelled { withAnimation(.easeOut(duration: 0.3)) { numbered = false } }
+            }
+        }
     }
+
+    /// A TV between two channels.
+    private static let flakes: UIImage = {
+        let w = 120, h = 90
+        var seed: UInt32 = 2_463_534_242
+        let grey: [UInt8] = (0..<w * h).map { _ in
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5
+            let v = seed >> 24
+            return UInt8(truncatingIfNeeded: v * v / 300)
+        }
+        guard let data = CGDataProvider(data: Data(grey) as CFData),
+              let image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: data, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { return UIImage() }
+        return UIImage(cgImage: image)
+    }()
 }
 
 /// The fine dark lines of a tube.
@@ -396,28 +445,39 @@ private struct HomeScreen: View {
     @State private var query = ""
     @State private var removing: EmulatorModel.Game?
     @FocusState private var typing: Bool
-    /// At the TV, what the controller is at: Play or All games.
-    @State private var onAll = false
+    /// The TV's channel: which of the games played last it shows.
+    @State private var channel = 0
+    /// The board of the cabinet the camera is at, and the way it went there.
+    @State private var row = ShelfRow.all
+    @State private var goingDown = true
     @ObservedObject var pad = MenuPad.shared
     private var padded: Bool { model.controllerName != nil }
 
+    /// What is on the TV.
+    private var tuned: EmulatorModel.Game {
+        let all = model.recent
+        return all.indices.contains(channel) ? all[channel] : featured
+    }
+
     private var games: [EmulatorModel.Game] {
-        var list = model.library
+        var list = searching ? model.library : model.games(on: row)
         let q = query.trimmingCharacters(in: .whitespaces)
         if searching && !q.isEmpty { list = list.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.gameID.localizedCaseInsensitiveContains(q) } }
         if sort == "recent" { list.sort { ($0.lastPlayed ?? $0.added) > ($1.lastPlayed ?? $1.added) } }
         return list
     }
 
-    var body: some View {
+    private var stage: some View {
         ZStack {
             Color(red: 0.043, green: 0.035, blue: 0.027).ignoresSafeArea()
             GeometryReader { full in
                 if style == "spines" {
-                    SpineShelf(model: model, games: games, featured: featured, shelf: shelf, playing: out, size: full.size, topInset: topInset,
+                    SpineShelf(model: model, games: games, featured: tuned, channel: model.recent.count > 1 ? channel : nil, row: row, goingDown: goingDown, goOn: { changeRow(down: $0) },
+                               shelf: shelf, playing: out, size: full.size, topInset: topInset,
                                selected: $selected, picked: $picked, play: start, chooseCover: chooseCover, remove: { removing = $0 })
                 } else {
-                    RoomView(model: model, games: games, featured: featured, shelf: shelf, out: out, size: full.size, topInset: topInset, chosen: padded && shelf && !searching ? selected : nil,
+                    RoomView(model: model, games: games, featured: tuned, shelf: shelf, out: out, size: full.size, topInset: topInset, chosen: padded && shelf && !searching ? selected : nil,
+                             channel: model.recent.count > 1 ? channel : nil,
                              open: open, chooseCover: chooseCover, remove: { removing = $0 })
                 }
             }
@@ -426,7 +486,7 @@ private struct HomeScreen: View {
             shade
                 .contentShape(Rectangle())
                 .onTapGesture { point in if point.y > (wide ? 300 : 440) { goToShelf() } }
-                .gesture(DragGesture(minimumDistance: 24).onEnded { if $0.translation.height < -40 { goToShelf() } })
+                .gesture(swipe)
                 .ignoresSafeArea()
                 .opacity(shelf ? 0 : 1)
                 .allowsHitTesting(!shelf)
@@ -434,7 +494,7 @@ private struct HomeScreen: View {
             VStack(alignment: .leading, spacing: 0) {
                 Spacer(minLength: 0)
                 HStack(spacing: 0) {
-                    info.frame(maxWidth: wide ? 330 : .infinity, alignment: .leading)
+                    info.frame(maxWidth: wide ? 360 : .infinity, alignment: .leading).contentShape(Rectangle()).gesture(swipe)
                     if wide { Spacer(minLength: 0) }
                 }
             }
@@ -465,10 +525,17 @@ private struct HomeScreen: View {
             if wide && padded && !searching { hints }
         }
         .foregroundStyle(.white)
+    }
+
+    var body: some View {
+        stage
         .onReceive(pad.menu) { pressed($0) }
         .onChange(of: selected) { _, _ in if style != "spines", shelf { MenuSounds.play(.move) } }
         .onChange(of: sort) { _, _ in selected = 0 }
         .onChange(of: query) { _, _ in selected = 0 }
+        .onChange(of: model.arrived) { _, new in if !new.isEmpty { row = .all } }
+        // The last game was taken off it.
+        .onChange(of: model.rows) { _, now in if !now.contains(row) { row = .all; selected = 0 } }
         .confirmationDialog("Remove this game?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { game in
             Button("Remove \(game.name)", role: .destructive) { model.remove(game) }
@@ -509,8 +576,46 @@ private struct HomeScreen: View {
     private func leaveShelf() {
         typing = false
         query = ""
-        onAll = false
         back()
+    }
+
+    /// Sideways: another channel. Up: down to the shelf.
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance: 24).onEnded { value in
+            let x = value.translation.width, y = value.translation.height
+            if y < -40 && abs(y) > abs(x) { goToShelf() } else if abs(x) > 40 { tune(x < 0 ? 1 : -1) }
+        }
+    }
+
+    private func tune(_ by: Int) {
+        let to = channel + by
+        guard model.recent.indices.contains(to) else { MenuSounds.play(.end); return }
+        channel = to
+        MenuSounds.play(.channel)
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    /// The TV's button.
+    private func playTuned() {
+        if model.canContinue(tuned) { MenuSounds.play(.start); model.resume(tuned) } else { open(tuned, .zero) }
+    }
+
+    private func go(to next: ShelfRow, down: Bool) {
+        guard next != row else { return }
+        goingDown = down
+        MenuSounds.play(down ? .down : .up)
+        // (One step later, so that the shelf that goes already knows which way.)
+        DispatchQueue.main.async {
+            withAnimation(.timingCurve(0.45, 0, 0.15, 1, duration: 0.6)) { row = next }
+            selected = 0
+        }
+    }
+    /// The next board down or up; above the first one is the TV.
+    private func changeRow(down: Bool) {
+        let all = model.rows
+        guard !searching, let i = all.firstIndex(of: row) else { if !down { leaveShelf() }; return }
+        if down { if i + 1 < all.count { go(to: all[i + 1], down: true) } else { MenuSounds.play(.end) } }
+        else if i > 0 { go(to: all[i - 1], down: false) } else { leaveShelf() }
     }
 
     /// The controller, at the TV and in front of the shelf. (SpineShelf has the row of boxes and the one that is out.)
@@ -521,21 +626,23 @@ private struct HomeScreen: View {
             switch press.key {
             case .left, .right:
                 guard first, press.take() else { return }
-                let to = press.key == .right
-                MenuSounds.play(to == onAll ? .end : .move)
-                onAll = to
+                tune(press.key == .right ? 1 : -1)
             case .down: if first, press.take() { goToShelf() }
-            case .select:
-                guard first, press.take() else { return }
-                if onAll { goToShelf() } else { open(featured, .zero) }
+            case .select: if first, press.take() { playTuned() }
+            case .turn: if first, model.canContinue(tuned), press.take() { model.askingToContinue = tuned }
+            case .star: if first, press.take() { star(tuned) }
             default: break
             }
             return
         }
         guard picked == nil else { return }
         if press.key == .back { if first, press.take() { leaveShelf() }; return }
+        if press.key == .star {
+            if first, games.indices.contains(selected), press.take() { star(games[selected]) }
+            return
+        }
         guard style != "spines" else {
-            if press.key == .up, first, press.take() { leaveShelf() }
+            if press.key == .up || press.key == .down, first, press.take() { changeRow(down: press.key == .down) }
             return
         }
         let across = (wide ? ShelfInfo.wide : ShelfInfo.tall).columns, by: Int
@@ -547,18 +654,30 @@ private struct HomeScreen: View {
         default: return
         }
         guard !games.isEmpty, press.take() else { return }
-        if by == -across, selected < across { if first { leaveShelf() }; return }
+        if by == -across, selected < across { if first { changeRow(down: false) }; return }
         // (Down from the last full row: to the last box, if there is one further down at all.)
-        let last = games.count - 1, to = by == across && selected / across < last / across ? min(selected + by, last) : selected + by
+        let last = games.count - 1
+        if by == across, selected / across == last / across { if first { changeRow(down: true) }; return }
+        let to = by == across && selected / across < last / across ? min(selected + by, last) : selected + by
         if games.indices.contains(to) { withAnimation(.easeOut(duration: 0.12)) { selected = to } } else if first { MenuSounds.play(.end) }
+    }
+
+    private func star(_ game: EmulatorModel.Game) {
+        let on = !model.isFavorite(game)
+        model.setFavorite(game, on)
+        MenuSounds.play(on ? .pull : .put)
     }
 
     private var hintList: [PadHints.Hint] {
         let s = pad.signs
         func hint(_ text: String, _ signs: String...) -> PadHints.Hint { PadHints.Hint(signs: signs, text: text) }
-        if !shelf { return [hint("Select", s.select), hint("Tabs", s.tabLeft, s.tabRight)] }
-        if picked != nil { return [hint("Select", s.select), hint("Turn over", s.turn), hint("Spin", s.stick), hint("Put back", s.back)] }
-        return [hint(style == "spines" ? "Take out" : "Play", s.select), hint("TV", s.back), hint("Tabs", s.tabLeft, s.tabRight)]
+        if !shelf {
+            let goesOn = model.canContinue(tuned)
+            return [hint(goesOn ? "Continue" : "Play", s.select)] + (goesOn ? [hint("Start over", s.turn)] : [])
+                + (model.recent.count > 1 ? [hint("Channels and shelf", s.cross)] : [hint("Shelf", s.cross)])
+        }
+        if picked != nil { return [hint("Select", s.select), hint("Turn over", s.turn), hint("Favorite", s.star), hint("Spin", s.stick), hint("Put back", s.back)] }
+        return [hint(style == "spines" ? "Take out" : "Play", s.select), hint("Favorite", s.star), hint("TV", s.back), hint("Tabs", s.tabLeft, s.tabRight)]
     }
 
     private var hints: some View {
@@ -609,8 +728,8 @@ private struct HomeScreen: View {
                     .frame(height: 44)
                     .modifier(Glass(shape: Capsule()))
             } else {
-                Text("Games").font(.system(size: 30, weight: .bold)).tracking(-0.6)
-                Spacer()
+                rowMenu
+                Spacer(minLength: 0)
                 Menu {
                     Picker("Sort", selection: $sort) {
                         Text("Recent").tag("recent")
@@ -634,28 +753,75 @@ private struct HomeScreen: View {
         }
     }
 
+    /// The board's name; a tap shows the others.
+    private var rowMenu: some View {
+        Menu {
+            ForEach(model.rows, id: \.self) { one in
+                Button { go(to: one, down: (model.rows.firstIndex(of: one) ?? 0) > (model.rows.firstIndex(of: row) ?? 0)) } label: {
+                    if one == row { Label(model.name(of: one), systemImage: "checkmark") } else { Text(model.name(of: one)) }
+                }
+            }
+            Divider()
+            Button { model.namingShelf = EmulatorModel.NewShelf(game: nil) } label: { Label("New shelf", systemImage: "plus") }
+            if !model.shelves.isEmpty { Button { model.editingShelves = true } label: { Label("Edit shelves", systemImage: "pencil") } }
+        } label: {
+            HStack(spacing: 6) {
+                Text(model.name(of: row)).font(.system(size: 30, weight: .bold)).tracking(-0.6).lineLimit(1).minimumScaleFactor(0.55)
+                Image(systemName: "chevron.down").font(.system(size: 14, weight: .bold)).opacity(0.7)
+            }
+            .foregroundStyle(.white)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Shelf: \(model.name(of: row))")
+    }
+
+    /// Where in the row of channels the TV is.
+    private var channels: some View {
+        HStack(spacing: 0) {
+            Button { tune(-1) } label: { Image(systemName: "chevron.left").frame(width: 32, height: 34, alignment: .leading).contentShape(Rectangle()) }
+                .opacity(channel > 0 ? 0.9 : 0.25).accessibilityLabel("Previous channel")
+            HStack(spacing: 6) {
+                ForEach(0..<model.recent.count, id: \.self) { i in
+                    Capsule().fill(i == channel ? ThemeStore.paleGlow : Color.white.opacity(0.35)).frame(width: i == channel ? 18 : 6, height: 6)
+                        .shadow(color: i == channel ? ThemeStore.glow : .clear, radius: 5)
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: channel)
+            Button { tune(1) } label: { Image(systemName: "chevron.right").frame(width: 32, height: 34, alignment: .trailing).contentShape(Rectangle()) }
+                .opacity(channel < model.recent.count - 1 ? 0.9 : 0.25).accessibilityLabel("Next channel")
+        }
+        .font(.system(size: 14, weight: .bold))
+        .buttonStyle(.plain)
+    }
+
     private var info: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(model.paused == featured.id ? "Paused" : featured.lastPlayed == nil ? "Ready to play" : "Last played")
+        let featured = tuned, goesOn = model.canContinue(featured)
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(model.paused == featured.id ? "Paused" : goesOn ? "Ready to continue" : featured.lastPlayed == nil ? "Ready to play" : "Last played")
                 .font(.system(size: 13, weight: .semibold)).opacity(0.7)
             Text(featured.name)
                 .font(.system(size: wide ? 30 : 38, weight: .bold)).tracking(-0.8)
                 .lineLimit(2).minimumScaleFactor(0.65)
                 .padding(.top, 6)
             Text(featured.playedText).font(.system(size: 15)).opacity(0.7).padding(.top, 7)
+            if model.recent.count > 1 { channels.padding(.top, wide ? 2 : 6) }
             HStack(spacing: 10) {
-                PlayButton(height: wide ? 46 : 52) { open(featured, .zero) }
-                    .modifier(PadRing(on: padded && !onAll, shape: Capsule()))
+                PlayButton(title: goesOn ? "Continue" : "Play", height: wide ? 46 : 52) { playTuned() }
+                    .modifier(PadRing(on: padded, shape: Capsule()))
                 Button(action: goToShelf) {
                     Text("All games").font(.system(size: 17, weight: .semibold))
-                        .frame(width: 132, height: wide ? 46 : 52)
+                        .frame(width: 114, height: wide ? 46 : 52)
                         .contentShape(Capsule())
                         .modifier(Glass(shape: Capsule()))
                 }
                 .buttonStyle(.plain)
-                .modifier(PadRing(on: padded && onAll, shape: Capsule()))
+                if goesOn {
+                    Button { model.askingToContinue = featured } label: { RoundIcon(symbol: "arrow.counterclockwise") }
+                        .buttonStyle(.plain).accessibilityLabel("Start over")
+                }
             }
-            .padding(.top, wide ? 14 : 20)
+            .padding(.top, model.recent.count > 1 ? (wide ? 6 : 10) : (wide ? 14 : 20))
         }
         .foregroundStyle(.white)
     }
@@ -762,6 +928,8 @@ private struct SettingsScreen: View {
     @AppStorage("smoothPicture") private var smoothPicture = true
     @AppStorage("shelfStyle") private var shelfStyle = "spines"
     @AppStorage(MenuSounds.key) private var menuSounds = true
+    @AppStorage(DiscMotion.key) private var discMotion = 0
+    @AppStorage(EmulatorModel.autoSaveKey) private var autoSave = true
     @AppStorage(CoverFinder.key) private var coverAddress = ""
     @FocusState private var typingAddress: Bool
     @ObservedObject var theme = ThemeStore.shared
@@ -782,6 +950,9 @@ private struct SettingsScreen: View {
                 } footer: { Text("\(ConsoleTheme.all.count - 1) more colors for the console, the controller and their lights.") }
                 Section("Menu") {
                     Toggle("Menu sounds", isOn: $menuSounds)
+                    Picker("Disc animation", selection: $discMotion) {
+                        ForEach(DiscMotion.allCases) { Text($0.name).tag($0.rawValue) }
+                    }
                     Picker("Boxes on the shelf", selection: $shelfStyle) {
                         Text("Side by side").tag("spines")
                         Text("Covers to the front").tag("covers")
@@ -823,8 +994,11 @@ private struct SettingsScreen: View {
                 } header: { Text("Advanced") } footer: {
                     Text("Keep these on. Turning one off makes games slower, and is only useful for finding out why a game misbehaves.")
                 }
-                Section("Saves") {
+                Section {
+                    Toggle("Keep my place in games", isOn: $autoSave)
                     Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
+                } header: { Text("Saves") } footer: {
+                    Text("When you leave a game, IS2 saves the moment, so that Continue works another day too. About 20 MB for each game. Keep saving in the game as well.")
                 }
                 Group {
                     Section {
@@ -843,15 +1017,12 @@ private struct SettingsScreen: View {
             .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 76) }
         }
         .tint(accent)
-        .onChange(of: smoothPicture) { _, on in model.setSmoothPicture(on) }
-        .onChange(of: autoSkip) { _, on in model.setAutoSkip(on) }
-        .onChange(of: coolWhenHot) { _, on in model.setCoolWhenHot(on) }
-        .onChange(of: eeCycleRate) { _, rate in model.setEeCycleRate(rate) }
+        .onChange(of: [smoothPicture, autoSkip, coolWhenHot, originalDiscSpeed, ownPadDriver]) { _, _ in model.applySettings() }
+        .onChange(of: eeCycleRate) { _, _ in model.applySettings() }
+        .onChange(of: autoSave) { _, _ in model.refreshKept() }
         .onChange(of: gpuRenderer) { _, on in model.setGpuRenderer(on) }
         .onChange(of: gpuRaster) { _, on in model.setGpuRaster(on) }
         .onChange(of: eeBlocks) { _, on in model.setEeBlocks(on) }
-        .onChange(of: originalDiscSpeed) { _, on in model.setOriginalDiscSpeed(on) }
-        .onChange(of: ownPadDriver) { _, on in model.setOwnPadDriver(on) }
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }
         .onChange(of: menuSounds) { _, on in if on { MenuSounds.play(.start) } }

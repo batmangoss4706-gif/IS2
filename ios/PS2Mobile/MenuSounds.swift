@@ -5,6 +5,7 @@ import AVFoundation
 final class MenuSounds {
     enum Sound: String, CaseIterable {
         case move = "MenuMove", end = "MenuEnd", tab = "MenuTab", down = "MenuDown", up = "MenuUp", pull = "MenuPull"
+        case channel = "MenuChannel", sad = "MenuSad"
         case put = "MenuPut", turn = "MenuTurn", start = "MenuStart", disc = "MenuDisc", plug = "MenuPlug", unplug = "MenuUnplug"
     }
     static let key = "menuSounds"

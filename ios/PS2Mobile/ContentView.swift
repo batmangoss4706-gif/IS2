@@ -13,20 +13,15 @@ struct ContentView: View {
     @State private var showCards = false
     @AppStorage("showStats") private var showStats = true
     @AppStorage("vuThread") private var vuThread = true
-    @AppStorage("eeCycleRate") private var eeCycleRate = 2.0
-    @AppStorage("autoSkip") private var autoSkip = true
-    @AppStorage("coolWhenHot") private var coolWhenHot = true
     @AppStorage("eeFast") private var eeBlocks = true
-    @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
-    @AppStorage("ownPadDriver") private var ownPadDriver = false
     @AppStorage("vuLag") private var vuLag = true
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
-    @AppStorage("smoothPicture") private var smoothPicture = true
     @AppStorage(RetroLook.key) private var retroLook = 0
     @AppStorage(RetroLook.amountKey) private var retroAmount = 1.0
 
-    var body: some View {
+    // (In two pieces: the compiler gives up on one as long as both.)
+    private var stage: some View {
         Group {
             if model.inGame { gameScreen.preferredColorScheme(.dark) } else {
                 MenuView(model: model, showImporter: $showImporter, showCards: $showCards)
@@ -42,10 +37,15 @@ struct ContentView: View {
             }
         }
         .sheet(item: $model.report) { ShareSheet(file: $0.file).presentationDetents([.medium, .large]) }
+        .sheet(item: $model.showingSettings) { GameSettingsView(model: model, game: $0).preferredColorScheme(.dark) }
         .sheet(item: $model.showingMods) { ModsView(model: model, game: $0).preferredColorScheme(.dark) }
         .sheet(item: $model.showingStates, onDismiss: { model.closeStates() }) { StatesView(model: model, game: $0).preferredColorScheme(.dark) }
         .sheet(item: $model.showingTrophies, onDismiss: { model.goOnAfterSheet() }) { TrophySheet(trophies: model.trophies, game: $0).preferredColorScheme(.dark) }
         .sheet(isPresented: $showCards) { MemoryCardsView(model: model).preferredColorScheme(.dark) }
+    }
+
+    var body: some View {
+        stage
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.wentToBackground() }
             if phase == .active { model.cameBack() }
@@ -70,29 +70,37 @@ struct ContentView: View {
             get: { model.askingToContinue != nil },
             set: { if !$0 { model.askingToContinue = nil } }), presenting: model.askingToContinue
         ) { game in
-            Button("Continue") { model.continuePaused() }
+            Button("Continue") { model.resume(game) }
             Button("Start over", role: .destructive) { model.play(game) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("This game is paused. Continue where you left off, or start it over? Starting over loses anything you haven't saved in the game.")
+            Text("Go on where you left off, or start the game over? The moment you left it at stays in its save states.")
         }
-        .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setCoolWhenHot(coolWhenHot); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setOriginalDiscSpeed(originalDiscSpeed); model.setOwnPadDriver(ownPadDriver); model.setRetroFilter(retroLook, amount: retroAmount) }
-        .onChange(of: retroLook) { _, look in model.setRetroFilter(look, amount: retroAmount) }
-        .onChange(of: retroAmount) { _, amount in model.setRetroFilter(retroLook, amount: amount) }
+        .onAppear { model.setVuThread(vuThread); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.applySettings() }
+        .onChange(of: retroLook) { _, _ in model.applySettings() }
+        .onChange(of: retroAmount) { _, _ in model.applySettings() }
+        // (A moment later: the menu has to be there first when this is what opened the app.)
+        .onReceive(Wishes.shared.$next) { wish in
+            guard let wish else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { Wishes.shared.next = nil; model.grant(wish) }
+        }
     }
 
     /// The controller outside a game: first for what lies over the menu, otherwise for the menu.
     private func pressed(_ press: MenuPad.Press) {
         guard !model.inGame else { return }
         let first = !press.held, yes = first && press.key == .select, no = first && press.key == .back
-        if model.askingToContinue != nil {
-            if yes { model.askingToContinue = nil; MenuSounds.play(.start); model.continuePaused() }
+        if let game = model.askingToContinue {
+            if yes { model.askingToContinue = nil; MenuSounds.play(.start); model.resume(game) }
             if no { model.askingToContinue = nil }
         } else if model.alertMessage != nil {
             if yes || no { model.alertMessage = nil; model.alertOffersReport = false }
-        } else if model.unpacking != nil || model.makingReport || model.report != nil || showImporter {
+        } else if model.unpacking != nil || model.makingReport || model.report != nil || showImporter || model.namingShelf != nil {
             return
-        } else if showCards || model.showingMods != nil || model.showingStates != nil || model.showingTrophies != nil {
+        } else if showCards || model.editingShelves || model.showingMods != nil || model.showingStates != nil || model.showingTrophies != nil || model.showingSettings != nil {
+            // (The save states can be gone through; everything else only scrolls.)
+            MenuPad.shared.sheet.send(press)
+            if press.isTaken { return }
             switch press.key {
             case .up, .down:
                 if MenuPad.scroll(by: press.key == .up ? -190 : 190) { MenuSounds.play(.move) } else if first { MenuSounds.play(.end) }
@@ -100,7 +108,8 @@ struct ContentView: View {
                 guard first, !model.stateBusy else { return }
                 MenuSounds.play(.put)
                 showCards = false
-                model.showingMods = nil; model.showingStates = nil; model.showingTrophies = nil
+                model.editingShelves = false
+                model.showingMods = nil; model.showingStates = nil; model.showingTrophies = nil; model.showingSettings = nil
             default: break
             }
         } else {
@@ -183,7 +192,8 @@ struct ContentView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 14) {
+        let now = model.playSettings
+        return HStack(spacing: 14) {
             Button { model.goHome() } label: { Label("Menu", systemImage: "house") }
             if model.canSaveStates {
                 Button { model.openStates() } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
@@ -200,11 +210,11 @@ struct ContentView: View {
             }
             // How the picture looks: old TV, arcade, video tape and so on.
             Menu {
-                Picker("Retro filter", selection: $retroLook) {
+                Picker("Retro filter", selection: Binding(get: { now.retroLook }, set: { model.change(\.retroLook, RetroLook.key, to: $0) })) {
                     ForEach(RetroLook.allCases) { Text($0.name).tag($0.rawValue) }
                 }
             } label: {
-                Label("Retro filter", systemImage: retroLook == 0 ? "tv" : "tv.fill")
+                Label("Retro filter", systemImage: now.retroLook == 0 ? "tv" : "tv.fill")
             }
             Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
             Button { showStats.toggle() } label: {
@@ -219,18 +229,17 @@ struct ContentView: View {
             }
             Button {
                 // EE cycle rate: 2.0 (fastest) -> 1.5 -> 1.0 (most accurate) -> 2.0
-                eeCycleRate = eeCycleRate >= 2.0 ? 1.5 : eeCycleRate >= 1.5 ? 1.0 : 2.0
-                model.setEeCycleRate(eeCycleRate)
+                let next: Double = now.eeCycleRate >= 2.0 ? 1.5 : now.eeCycleRate >= 1.5 ? 1.0 : 2.0
+                model.change(\.eeCycleRate, "eeCycleRate", to: next)
             } label: {
-                Text(String(format: "EE %.1fx", eeCycleRate)).font(.caption.bold())
+                Text(String(format: "EE %.1fx", now.eeCycleRate)).font(.caption.bold())
             }
             .labelStyle(.titleOnly)
             Button {
-                autoSkip.toggle()
-                model.setAutoSkip(autoSkip)
+                model.change(\.autoSkip, "autoSkip", to: !now.autoSkip)
             } label: {
                 // Leave out a picture now and then when a scene is too heavy, instead of slowing the game down.
-                Text(autoSkip ? "Skip auto" : "Skip off").font(.caption.bold())
+                Text(now.autoSkip ? "Skip auto" : "Skip off").font(.caption.bold())
             }
             Button {
                 eeBlocks.toggle()
@@ -254,11 +263,10 @@ struct ContentView: View {
                 Text(gpuRenderer ? "GPU" : "CPU draw").font(.caption.bold())
             }
             Button {
-                smoothPicture.toggle()
-                model.setSmoothPicture(smoothPicture)
+                model.change(\.smoothPicture, "smoothPicture", to: !now.smoothPicture)
             } label: {
                 // Smoothed and sharpened picture, or the game's plain pixels.
-                Text(smoothPicture ? "Smooth" : "Pixels").font(.caption.bold())
+                Text(now.smoothPicture ? "Smooth" : "Pixels").font(.caption.bold())
             }
             if let name = model.controllerName {
                 Text(name).font(.caption).foregroundStyle(.green).lineLimit(1)
@@ -375,79 +383,6 @@ struct MemoryCardsView: View {
                 Button("Cancel", role: .cancel) { renaming = nil }
             }
         }
-    }
-}
-
-/// A game's save states: save as many as wanted, go back to any of them.
-struct StatesView: View {
-    @ObservedObject var model: EmulatorModel
-    let game: EmulatorModel.Game
-    @Environment(\.dismiss) private var dismiss
-    @State private var chosen: EmulatorModel.SavedState?
-
-    var body: some View {
-        let current = model.isCurrent(game)
-        NavigationStack {
-            List {
-                if current {
-                    Section {
-                        Button { model.saveState(game) } label: { Label("Save this moment", systemImage: "plus") }
-                    }
-                }
-                Section {
-                    ForEach(model.states) { state in
-                        Button { chosen = state } label: { row(state) }
-                            .foregroundStyle(.primary)
-                            .swipeActions {
-                                Button(role: .destructive) { model.deleteState(state, of: game) } label: { Label("Delete", systemImage: "trash") }
-                            }
-                    }
-                } footer: {
-                    Text((model.states.isEmpty ? (current ? "" : "No save states yet. Make one from the bar at the top of the screen while you play.\n\n") : "Tap one to go back to it.\n\n")
-                         + "Keep saving in the game too: an update of the app can make save states unusable. Your memory cards aren't part of a save state and stay as they are.")
-                }
-            }
-            .disabled(model.stateBusy)
-            .overlay { if model.stateBusy { ProgressView().controlSize(.large) } }
-            .navigationTitle("Save states")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Done") { dismiss() }.disabled(model.stateBusy) }
-            .interactiveDismissDisabled(model.stateBusy)
-            .onAppear { model.refreshStates(game) }
-            .confirmationDialog("Go back to this moment?", isPresented: Binding(get: { chosen != nil }, set: { if !$0 { chosen = nil } }),
-                                titleVisibility: .visible, presenting: chosen) { state in
-                Button("Load") { model.loadState(state, of: game) }
-                if current { Button("Save over it", role: .destructive) { model.saveState(game, over: state) } }
-                Button("Delete", role: .destructive) { model.deleteState(state, of: game) }
-                Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                if current { Text("Loading loses what you did since you last saved.") }
-            }
-            .alert("Save states", isPresented: Binding(get: { model.stateNote != nil }, set: { if !$0 { model.stateNote = nil } })) {
-                Button("OK", role: .cancel) {}
-            } message: { Text(model.stateNote ?? "") }
-        }
-    }
-
-    private func row(_ state: EmulatorModel.SavedState) -> some View {
-        HStack(spacing: 14) {
-            ZStack {
-                Color.white.opacity(0.08)
-                if let picture = UIImage(contentsOfFile: state.picture.path(percentEncoded: false)) {
-                    Image(uiImage: picture).resizable().scaledToFill()
-                } else {
-                    Image(systemName: "photo").foregroundStyle(.secondary)      // it was dark at that moment
-                }
-            }
-            .frame(width: 112, height: 84)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(state.date.formatted(date: .abbreviated, time: .shortened))
-                Text(ByteCountFormatter.string(fromByteCount: state.size, countStyle: .file)).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-        }
-        .contentShape(Rectangle())
     }
 }
 

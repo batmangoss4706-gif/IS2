@@ -66,3 +66,8 @@ t = time(0.62)                           # a controller is there
 save('MenuPlug', room(0.30 * air(t, 700, 3600, 0.7) * swell(t, 0.13, 0.36) + 0.36 * tone(t, 587.3, None, 0.14, 0.05, 0.09) + 0.36 * tone(t, 784.0, None, 0.14, 0.13, 0.10) + 0.36 * tone(t, 1174.7, None, 0.10, 0.21, 0.17), 0.22, 0.26), -11)
 t = time(0.48)                           # and gone
 save('MenuUnplug', room(0.26 * air(t, 3000, 700, 0.7) * swell(t, 0.09, 0.34) + 0.36 * tone(t, 784.0, None, 0.12, 0.02, 0.09) + 0.36 * tone(t, 523.3, None, 0.12, 0.12, 0.13), 0.2, 0.22), -12)
+t = time(0.26)                           # another channel: the switch, a breath of snow, the picture
+snow = rng.standard_normal(len(t)); snow = np.convolve(snow, np.ones(5) / 5, 'same'); snow /= np.abs(snow).max()
+save('MenuChannel', room(0.42 * tone(t, 210, 160, 0.3, 0, 0.012, 0.001) + 0.20 * snow * smooth((t - 0.012) / 0.02) * smooth((0.17 - t) / 0.09) + 0.14 * tone(t, 988, None, 0.05, 0.10, 0.05, 0.02), 0.08, 0.07), -13)
+t = time(0.60)                           # a keepsake that is to go
+save('MenuSad', room(0.42 * tone(t, 440, 415, 0.10, 0.0, 0.12, 0.012) + 0.42 * tone(t, 330, 294, 0.10, 0.17, 0.20, 0.012) + 0.10 * air(t, 900, 350, 0.7) * swell(t, 0.12, 0.5), 0.2, 0.24), -13)
