@@ -227,15 +227,19 @@ enum { kAdd, kSub, kMul, kMadd, kMsub, kMax, kMin };
 // The adder keeps one bit below the larger number's last (fpu::add, four at a time). The lost bits matter: tri-Ace's
 // games decode their data with them.
 VU_INLINE v4f addExact(v4f a, v4f b) {
-    const v4i d = (v4i)(((v4u)a >> 23) & 255u) - (v4i)(((v4u)b >> 23) & 255u);
-    auto keep = [](v4i apart) {                                // how many bits go: apart - 1, all of them from 24 on
-        v4i n = apart - 1;
-        n &= ~(n >> 31);
-        const v4i far = n > 23;
-        n = (n & ~far) | (far & 31);
-        return (v4u)v4i{-1, -1, -1, -1} << (v4u)n;
-    };
-    return (v4f)((v4u)a & keep(-d)) + (v4f)((v4u)b & keep(d));
+    const v4u ea = ((v4u)a >> 23) & 255u, eb = ((v4u)b >> 23) & 255u;
+    const v4u larger = (v4u)((v4i)ea > (v4i)eb);               // a is: b loses bits, else a (none if they are alike)
+    // How many bits go: as many as the exponents are apart, less one; all of them from 24 on.
+#if defined(__ARM_NEON)
+    v4i n = (v4i)vqsubq_u32(vabdq_u32((uint32x4_t)ea, (uint32x4_t)eb), vdupq_n_u32(1));
+#else
+    const v4i d = (v4i)(ea - eb), sign = d >> 31;
+    v4i n = ((d ^ sign) - sign) - 1;
+    n &= ~(n >> 31);
+#endif
+    n = (n | (n > 23)) & 31;
+    const v4u keep = (v4u)v4i{-1, -1, -1, -1} << (v4u)n;
+    return (v4f)((v4u)a & (keep | larger)) + (v4f)((v4u)b & (keep | ~larger));
 }
 #endif
 template <int Kind, bool Splat, bool Acc, bool Full, bool Raw> struct Fmac {

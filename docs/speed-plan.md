@@ -529,6 +529,13 @@ to one of those counts. Nothing is dropped there now, and the EE thread has a si
 Loops that wait for the vblank and make INTC_STAT's address anew in every round (`lui; lw`, Jak) are recognised too, and
 the last 640 cycles of a slice aren't looped through any more: 65,656 reads of the register a picture before, 110 now.
 
+Main thread for 120 fields, nothing drawn (this computer, evening of 28 Dec -> now): Jak 1.79 -> 1.24 s, Hulk 0.35 -> 0.22,
+Colossus 0.93 -> 0.71, Ratchet 1.65 -> 1.46 (VU0's exact adder, `addExact`, works out one mask for both numbers instead of
+one each; same result for 240 million pairs), Crash 1.08 -> 0.96.
+
+A game that goes astray (seen with an incomplete disc) piled up calls until the memory was gone. It is stopped now.
+Vibration: seen working in a Tenkaichi fight, both motors, the big one with changing strength.
+
 ## Shared faults from the user's game reports (28 Dec)
 
 - **Mipmaps** (`GS::mipLevel`): the smaller copies of a texture were never used, so games that stream textures in small
