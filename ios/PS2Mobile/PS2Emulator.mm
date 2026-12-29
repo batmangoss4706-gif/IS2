@@ -590,11 +590,11 @@ static BOOL StateError(NSError **error, const std::string &why) {
             {
                 // Record each settings change in the session log.
                 char cfg[400];
-                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | pad driver %s | picture %s%s | filter %d\n",
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | pad driver %s | picture %s%s | filter %d%s\n",
                          self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.autoSkip ? "auto" : "off",
                          self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.gpuRaster ? " (3D hardware)" : "", self.vuLag ? "on" : "off",
                          self.originalDiscSpeed ? "as on the console" : "quick", self.ownPadDriver ? "from the disc" : "built in",
-                         _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "", _display.filter);
+                         _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "", _display.filter, self.saver ? " | battery saver" : "");
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
@@ -692,7 +692,7 @@ static BOOL StateError(NSError **error, const std::string &why) {
                 // heat: 0 normal, 1 warm, 2 hot (iOS starts slowing the chip down), 3 critical.
                 const int heat = (int)NSProcessInfo.processInfo.thermalState;
                 // While the phone is hot, the picture filter does less. Back after a minute of cooler running.
-                const int light = std::min(heat, 2);
+                const int light = std::max(std::min(heat, 2), self.saver ? 1 : 0);
                 // The EE thread is what takes too long: two slow seconds in a row, one step of relief. Back again
                 // when there would be room for it for ten seconds.
                 {
@@ -711,13 +711,13 @@ static BOOL StateError(NSError **error, const std::string &why) {
                 // Hot, and a game with 60 pictures a second: every other one. (While that is on, half of the
                 // game's pictures are seen, so its own rate is twice the number.)
                 {
-                    const double own = cool ? 2 * _fps : _fps.load();
-                    const bool want = self.coolWhenHot && heat >= 2 && !(behind && !cool);
+                    const double own = (cool ? 2 * _fps : _fps.load()) * 59.94 / _sys->fieldRate();      // (as if it had 60)
+                    const bool want = (self.saver || (self.coolWhenHot && heat >= 2)) && !(behind && !cool);
                     if (!want) { cool = false; coolBad = coolGood = 0; }
                     else if (!cool) {
                         // (A game that is at 60 for a moment and at 40 the next shouldn't be switched back and forth.)
                         coolGood = own > 55 ? coolGood + 1 : 0;
-                        if (coolGood >= coolNeed) { cool = true; coolBad = coolGood = 0; CrashLogAppend("[app] hot: every other picture\n"); }
+                        if (coolGood >= coolNeed) { cool = true; coolBad = coolGood = 0; CrashLogAppend(heat >= 2 ? "[app] hot: every other picture\n" : "[app] battery saver: every other picture\n"); }
                     }
                     else if (own < 50) { if (++coolBad >= 2) { cool = false; coolNeed = std::min(coolNeed * 2, 64); CrashLogAppend("[app] every picture again\n"); } }
                     else coolBad = 0;

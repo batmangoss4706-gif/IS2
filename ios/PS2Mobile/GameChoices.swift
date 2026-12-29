@@ -10,6 +10,7 @@ struct GameSettings: Codable, Equatable {
     var retroAmount: Double?
     var originalDiscSpeed: Bool?
     var ownPadDriver: Bool?
+    var saver: Int?
     var vibration: Double?
     var screenShape: Int?
     var controls: ControlSettings?
@@ -18,7 +19,7 @@ struct GameSettings: Codable, Equatable {
     var count: Int {
         let set: [Bool] = [eeCycleRate != nil, autoSkip != nil, coolWhenHot != nil, smoothPicture != nil,
                            retroLook != nil, originalDiscSpeed != nil, ownPadDriver != nil,
-                           vibration != nil, screenShape != nil, controls != nil]
+                           saver != nil, vibration != nil, screenShape != nil, controls != nil]
         return set.filter { $0 }.count
     }
 }
@@ -33,6 +34,7 @@ struct PlaySettings: Equatable {
     var retroAmount = 1.0
     var originalDiscSpeed = false
     var ownPadDriver = false
+    var saver = BatterySaver.auto.rawValue
     var vibration = 1.0
     var screenShape = 0
     var controls = ControlSettings()
@@ -49,6 +51,7 @@ struct PlaySettings: Equatable {
         s.retroAmount = store.object(forKey: RetroLook.amountKey) as? Double ?? s.retroAmount
         s.originalDiscSpeed = store.object(forKey: "originalDiscSpeed") as? Bool ?? s.originalDiscSpeed
         s.ownPadDriver = store.object(forKey: "ownPadDriver") as? Bool ?? s.ownPadDriver
+        s.saver = store.object(forKey: BatterySaver.key) as? Int ?? s.saver
         s.vibration = store.object(forKey: "vibration") as? Double ?? s.vibration
         s.screenShape = store.object(forKey: ScreenShape.key) as? Int ?? s.screenShape
         s.controls = ControlSettings.general
@@ -66,11 +69,21 @@ struct PlaySettings: Equatable {
         s.retroAmount = own.retroAmount ?? s.retroAmount
         s.originalDiscSpeed = own.originalDiscSpeed ?? s.originalDiscSpeed
         s.ownPadDriver = own.ownPadDriver ?? s.ownPadDriver
+        s.saver = own.saver ?? s.saver
         s.vibration = own.vibration ?? s.vibration
         s.screenShape = own.screenShape ?? s.screenShape
         s.controls = own.controls ?? s.controls
         return s
     }
+}
+
+/// Fewer pictures and a lighter filter, so that the battery lasts longer.
+enum BatterySaver: Int, CaseIterable, Identifiable {
+    case off = 0, auto = 1, always = 2
+    static let key = "batterySaver"
+    var id: Int { rawValue }
+    var name: String { self == .off ? "Off" : self == .auto ? "In Low Power Mode" : "Always" }
+    static func isOn(_ choice: Int) -> Bool { choice == always.rawValue || choice == auto.rawValue && ProcessInfo.processInfo.isLowPowerModeEnabled }
 }
 
 /// How the picture is fitted to the screen.

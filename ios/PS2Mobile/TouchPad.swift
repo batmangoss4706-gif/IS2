@@ -19,6 +19,10 @@ struct TouchPad: UIViewRepresentable {
         return v
     }
     func updateUIView(_ view: TouchPadView, context: Context) {
+        let store = UserDefaults.standard
+        view.alpha = CGFloat(store.object(forKey: "touchStrength") as? Double ?? 1)
+        view.sizing = CGFloat(store.object(forKey: "touchSize") as? Double ?? 1)
+        view.clicks = store.object(forKey: "touchClicks") as? Bool ?? true
         view.margins = UIEdgeInsets(top: insets.top, left: insets.leading, bottom: insets.bottom, right: insets.trailing)
     }
     static func dismantleUIView(_ view: TouchPadView, coordinator: ()) { view.releaseAll() }
@@ -134,6 +138,10 @@ final class TouchPadView: UIView {
 
     var margins = UIEdgeInsets.zero { didSet { if margins != oldValue { setNeedsLayout() } } }
 
+    /// How large the player wants the controls (1: as designed), and whether a press can be felt.
+    var sizing: CGFloat = 1 { didSet { if sizing != oldValue { setNeedsLayout() } } }
+    var clicks = true
+
     private var keys: [Key] = []
     private let leftStick = Stick(), rightStick = Stick()
     private var fingers: [ObjectIdentifier: Finger] = [:]
@@ -190,7 +198,7 @@ final class TouchPadView: UIView {
             xl = max(column - 64 * k, margins.left > 0 ? 100 * k : 86 * k)
             crossY = y(108); stickY = y(284)
             place(Self.home, w - xl, y(365), 38 / 52 * k)
-            dpadScale = 112 / 138 * k; stickScale = 106 / 116 * k; faceScale = 46 / 54 * k; spread = 37 * k
+            dpadScale = 112 / 138 * k * sizing; stickScale = 106 / 116 * k * sizing; faceScale = 46 / 54 * k * sizing; spread = 37 * k * sizing
             let shoulder = 30 / 38 * k, middle = 20 / 24 * k
             for (bit, x) in [(PadButtons.l2, -44), (.l1, 22)] as [(PadButtons, CGFloat)] { place(bit, xl + x * k, y(28), shoulder) }
             for (bit, x) in [(PadButtons.r1, -22), (.r2, 44)] as [(PadButtons, CGFloat)] { place(bit, w - xl + x * k, y(28), shoulder) }
@@ -205,7 +213,7 @@ final class TouchPadView: UIView {
             xl = 94 * k
             crossY = y(548); stickY = y(706)
             place(Self.home, w / 2, y(796), 46 / 52 * k)
-            dpadScale = k; stickScale = k; faceScale = k; spread = 44 * k
+            dpadScale = k * sizing; stickScale = k * sizing; faceScale = k * sizing; spread = 44 * k * sizing
             place(.l2, 56 * k, y(438), k); place(.l1, 138 * k, y(438), k)
             place(.r1, w - 138 * k, y(438), k); place(.r2, w - 56 * k, y(438), k)
             place(.l3, w / 2 - 128 * k, y(796), k); place(.select, w / 2 - 65 * k, y(796), k)
@@ -386,7 +394,7 @@ final class TouchPadView: UIView {
         onSticks?(leftStick.value, rightStick.value)
         guard now != pressed else { return }
         onButtons?(now.subtracting(Self.home))
-        if !now.subtracting(pressed).isEmpty { click.impactOccurred(); click.prepare() }
+        if !now.subtracting(pressed).isEmpty { if clicks { click.impactOccurred(); click.prepare() } }
         for key in keys where now.contains(key.bit) != pressed.contains(key.bit) {
             shine(key.light, now.contains(key.bit))
         }

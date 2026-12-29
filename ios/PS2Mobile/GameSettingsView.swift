@@ -78,49 +78,72 @@ struct GameSettingsView: View {
     let game: EmulatorModel.Game
     @Environment(\.dismiss) private var dismiss
 
+    private var own: GameSettings { model.ownSettings(game) }
+    private var general: PlaySettings { .general }
+
     var body: some View {
-        let own = model.ownSettings(game), general = PlaySettings.general
         NavigationStack {
             Form {
-                Section {
-                    row("Speed or accuracy", \.eeCycleRate, [("Fastest", 2.0), ("Balanced", 1.5), ("Most accurate", 1.0)], general.eeCycleRate)
-                    row("Skip frames when needed", \.autoSkip, Self.onOff, general.autoSkip)
-                    row("Cool down when hot", \.coolWhenHot, Self.onOff, general.coolWhenHot)
-                } header: { Text("Speed") }
-                Section {
-                    row("Smooth picture", \.smoothPicture, Self.onOff, general.smoothPicture)
-                    row("Retro filter", \.retroLook, RetroLook.allCases.map { ($0.name, $0.rawValue) }, general.retroLook)
-                    if let look = own.retroLook, look != 0 {
-                        row("Filter strength", \.retroAmount, [("Light", 0.4), ("Medium", 0.7), ("Full", 1.0)], general.retroAmount)
-                    }
-                    row("Shape of the picture", \.screenShape, ScreenShape.allCases.map { ($0.name, $0.rawValue) }, general.screenShape)
-                } header: { Text("Picture") } footer: {
-                    Text("Most games draw for 4:3 and look stretched in widescreen. Choose it for a game that has a widescreen option of its own, once that is on.")
-                }
-                Section {
-                    row("Vibration", \.vibration, SettingsText.vibration, general.vibration)
-                    NavigationLink { ControlsView(model: model, game: game) } label: {
-                        HStack(spacing: 8) {
-                            if own.controls != nil { Circle().fill(ThemeStore.accent).frame(width: 8, height: 8).accessibilityLabel("Changed") }
-                            Text("Controller buttons")
-                        }
-                    }
-                } header: { Text("Controller") }
-                Section {
-                    row("Original disc speed", \.originalDiscSpeed, Self.onOff, general.originalDiscSpeed)
-                    row("The game's own controller driver", \.ownPadDriver, Self.onOff, general.ownPadDriver)
-                } header: { Text("Fixes") } footer: { Text("The controller driver counts from the next time the game is started.") }
-                Section {
-                    Button("Reset this game", role: .destructive) { model.setOwn(GameSettings(), for: game) }.disabled(own.count == 0)
-                } footer: {
-                    Text(own.count == 0 ? "Everything is as in the Settings tab." : "What has a dot is different for this game. Everything else follows the Settings tab.")
-                }
+                speed
+                picture
+                controller
+                fixes
+                reset
             }
             .navigationTitle(game.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
         }
         .tint(ThemeStore.accent)
+    }
+
+    private var speed: some View {
+        Section("Speed") {
+            row("Speed or accuracy", \.eeCycleRate, [("Fastest", 2.0), ("Balanced", 1.5), ("Most accurate", 1.0)], general.eeCycleRate)
+            row("Skip frames when needed", \.autoSkip, Self.onOff, general.autoSkip)
+            row("Cool down when hot", \.coolWhenHot, Self.onOff, general.coolWhenHot)
+            row("Battery saver", \.saver, BatterySaver.allCases.map { ($0.name, $0.rawValue) }, general.saver)
+        }
+    }
+
+    private var picture: some View {
+        Section {
+            row("Smooth picture", \.smoothPicture, Self.onOff, general.smoothPicture)
+            row("Retro filter", \.retroLook, RetroLook.allCases.map { ($0.name, $0.rawValue) }, general.retroLook)
+            if let look = own.retroLook, look != 0 {
+                row("Filter strength", \.retroAmount, [("Light", 0.4), ("Medium", 0.7), ("Full", 1.0)], general.retroAmount)
+            }
+            row("Shape of the picture", \.screenShape, ScreenShape.allCases.map { ($0.name, $0.rawValue) }, general.screenShape)
+        } header: { Text("Picture") } footer: {
+            Text("Most games draw for 4:3 and look stretched in widescreen. Choose it for a game that has a widescreen option of its own, once that is on.")
+        }
+    }
+
+    private var controller: some View {
+        Section("Controller") {
+            row("Vibration", \.vibration, SettingsText.vibration, general.vibration)
+            NavigationLink { ControlsView(model: model, game: game) } label: {
+                HStack(spacing: 8) {
+                    if own.controls != nil { Circle().fill(ThemeStore.accent).frame(width: 8, height: 8).accessibilityLabel("Changed") }
+                    Text("Controller buttons")
+                }
+            }
+        }
+    }
+
+    private var fixes: some View {
+        Section {
+            row("Original disc speed", \.originalDiscSpeed, Self.onOff, general.originalDiscSpeed)
+            row("The game's own controller driver", \.ownPadDriver, Self.onOff, general.ownPadDriver)
+        } header: { Text("Fixes") } footer: { Text("The controller driver counts from the next time the game is started.") }
+    }
+
+    private var reset: some View {
+        Section {
+            Button("Reset this game", role: .destructive) { model.setOwn(GameSettings(), for: game) }.disabled(own.count == 0)
+        } footer: {
+            Text(own.count == 0 ? "Everything is as in the Settings tab." : "What has a dot is different for this game. Everything else follows the Settings tab.")
+        }
     }
 
     private static let onOff: [(String, Bool)] = [("On", true), ("Off", false)]

@@ -9,6 +9,24 @@ struct PlayLog: Codable {
     var sessions: [String: Int] = [:]
     var longest: [String: Double] = [:]
     var first: [String: Date] = [:]
+    /// What it costs the phone, by the game's id. (Optional: the first log had none.)
+    var cost: [String: Cost]?
+
+    struct Cost: Codable {
+        var seconds = 0.0                   // looked at
+        var full = 0.0, warm = 0.0, hot = 0.0
+        var battery = 0.0, unplugged = 0.0  // share of the battery used (0-1), and in how many seconds
+        /// Percent of the battery an hour, once there is enough to tell.
+        var anHour: Int? { unplugged >= 600 && battery > 0 ? Int((battery / unplugged * 360_000).rounded()) : nil }
+    }
+    mutating func note(_ new: Cost, for game: UUID) {
+        guard new.seconds > 0 else { return }
+        var all = cost ?? [:], c = all[game.uuidString] ?? Cost()
+        c.seconds += new.seconds; c.full += new.full; c.warm += new.warm; c.hot += new.hot
+        c.battery += new.battery; c.unplugged += new.unplugged
+        all[game.uuidString] = c
+        cost = all
+    }
 
     struct Day: Identifiable { let date: Date, hours: Double; var id: Date { date } }
 
@@ -92,6 +110,7 @@ struct HistoryView: View {
         NavigationStack {
             Form {
                 Section("The last 30 days") { PlayBars(days: log.last(30, game: game.id)) }
+                phone
                 Section {
                     LabeledContent("Time played", value: EmulatorModel.timeText(total))
                     if let sessions = log.sessions[id], sessions > 0 {
@@ -111,4 +130,17 @@ struct HistoryView: View {
         }
         .tint(ThemeStore.accent)
     }
+
+    /// What the game asks of this iPhone.
+    @ViewBuilder private var phone: some View {
+        if let cost = model.log.cost?[game.id.uuidString], cost.seconds >= 60 {
+            Section {
+                LabeledContent("At full speed", value: share(cost.full, of: cost.seconds))
+                LabeledContent("Battery", value: cost.anHour.map { "about \($0)% an hour" } ?? "Not enough played yet")
+                LabeledContent("Warm", value: share(cost.warm, of: cost.seconds))
+                LabeledContent("Hot", value: share(cost.hot, of: cost.seconds))
+            } header: { Text("On this iPhone") } footer: { Text("The battery is only counted while the iPhone isn't charging. Hot is when iOS starts to slow it down.") }
+        }
+    }
+    private func share(_ part: Double, of all: Double) -> String { "\(Int((part / max(all, 1) * 100).rounded()))% of the time" }
 }

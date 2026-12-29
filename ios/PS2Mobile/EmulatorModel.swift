@@ -45,6 +45,7 @@ final class EmulatorModel: ObservableObject {
         emulator.eeCycleRate = s.eeCycleRate
         emulator.autoSkip = s.autoSkip
         emulator.coolWhenHot = s.coolWhenHot
+        emulator.saver = BatterySaver.isOn(s.saver)
         emulator.originalDiscSpeed = s.originalDiscSpeed
         emulator.ownPadDriver = s.ownPadDriver
         emulator.display.smooth = s.smoothPicture
@@ -136,12 +137,15 @@ final class EmulatorModel: ObservableObject {
             self.speedPercent = self.emulator.speedPercent
             self.mips = self.emulator.mips
             self.breakdown = self.emulator.breakdown
+            self.watchPhone()
         }
         setUpMemoryCards()
         loadLibrary()
         loadShelves()
         loadLog()
         refreshKept()
+        // The battery saver follows iOS' own.
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in self?.applySettings() }
         // While this is being told, iOS still lets the app use the graphics chip: the last chance to keep the game.
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
             self?.leavingApp()
@@ -462,6 +466,23 @@ final class EmulatorModel: ObservableObject {
     /// The game whose history is being looked at.
     @Published var showingHistory: Game?
     private var sessionSeconds = 0.0
+    /// What the game cost since that was last written down.
+    private var cost = PlayLog.Cost()
+    private var batteryBefore: Float?
+    /// Once a second while a game runs. (iOS tells the battery in steps of a few percent: only what lies between two
+    /// steps on battery power is counted.)
+    private func watchPhone() {
+        let heat = ProcessInfo.processInfo.thermalState
+        cost.seconds += 1
+        if speedPercent >= 97 { cost.full += 1 }
+        if heat == .fair { cost.warm += 1 } else if heat == .serious || heat == .critical { cost.hot += 1 }
+        let device = UIDevice.current
+        if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
+        guard device.batteryState == .unplugged, device.batteryLevel >= 0 else { batteryBefore = nil; return }
+        cost.unplugged += 1
+        if let before = batteryBefore, device.batteryLevel < before { cost.battery += Double(before - device.batteryLevel) }
+        batteryBefore = device.batteryLevel
+    }
     private static var logFile: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("playlog.json") }
     private func loadLog() {
         if let data = try? Data(contentsOf: Self.logFile), let kept = try? JSONDecoder().decode(PlayLog.self, from: data) { log = kept }
@@ -488,6 +509,9 @@ final class EmulatorModel: ObservableObject {
             library[i].lastPlayed = now
             sessionSeconds += seconds
             log.add(seconds, to: id, at: now, session: sessionSeconds)
+            log.note(cost, for: id)
+            cost = PlayLog.Cost()
+            batteryBefore = nil
             saveLog()
             let place = trophies.client.whereInGame()
             if !place.isEmpty { library[i].place = place }
@@ -1075,6 +1099,39 @@ final class EmulatorModel: ObservableObject {
                 return "\(url.lastPathComponent) was made for another version of this game (yours is \(number)). It's added, but it may do nothing or make the game stop."
             }
         }
+        return nil
+    }
+
+    /// Codes the player typed in become a file of codes of their own, switched on. Returns what is wrong with them.
+    func addCodes(_ text: String, named name: String, to game: Game) -> String? {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "[/:\\\\\\[\\]]", with: "-", options: .regularExpression)
+        let title = clean.isEmpty ? "My codes" : String(clean.prefix(40))
+        var lines: [String] = [], raw = 0
+        for (i, line) in text.components(separatedBy: .newlines).enumerated() {
+            let one = line.trimmingCharacters(in: .whitespaces)
+            if one.isEmpty || one.hasPrefix("//") { continue }
+            if one.lowercased().hasPrefix("patch=") { lines.append(one); raw += 1; continue }
+            let parts = one.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == ":" }).map(String.init)
+            guard parts.count == 2, parts.allSatisfy({ $0.count == 8 && $0.allSatisfy(\.isHexDigit) }) else {
+                return "Line \(i + 1) isn't a code: \(one.prefix(40))"
+            }
+            lines.append("patch=1,EE,\(parts[0].uppercased()),extended,\(parts[1].uppercased())")
+            raw += 1
+        }
+        guard raw > 0 else { return "There are no codes in this text." }
+        let folder = modsFolder(game), file = title + ".pnach"
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard !FileManager.default.fileExists(atPath: folder.appendingPathComponent(file).path(percentEncoded: false)) else { return "There are codes called \(title) already." }
+            try ("[\(title)]\n" + lines.joined(separator: "\n") + "\n").write(to: folder.appendingPathComponent(file), atomically: true, encoding: .utf8)
+        } catch { return "Couldn't keep them: \(error.localizedDescription)" }
+        let groups = PS2Emulator.codeGroups(atPath: folder.appendingPathComponent(file).path(percentEncoded: false))
+        guard !groups.isEmpty else {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(file))
+            return "The app can't use any of these codes."
+        }
+        for group in groups { setCodes(game, file: file, group: group["name"] ?? "", on: true) }
+        CrashLogAppend("[mods] \(raw) typed codes for \(game.fileName)\n")
         return nil
     }
 

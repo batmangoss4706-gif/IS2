@@ -962,6 +962,10 @@ private struct SettingsScreen: View {
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
     @AppStorage("vibration") private var vibration = 1.0
+    @AppStorage(BatterySaver.key) private var saver = BatterySaver.auto.rawValue
+    @AppStorage("touchStrength") private var touchStrength = 1.0
+    @AppStorage("touchSize") private var touchSize = 1.0
+    @AppStorage("touchClicks") private var touchClicks = true
     @AppStorage(EmulatorModel.pauseKey) private var pauseButtons = true
     @AppStorage(ScreenShape.key) private var screenShape = 0
     @AppStorage("shelfStyle") private var shelfStyle = "spines"
@@ -987,60 +991,29 @@ private struct SettingsScreen: View {
                         }
                     }
                 } footer: { Text("\(ConsoleTheme.all.count - 1) more colors for the console, the controller and their lights.") }
-                Section("Menu") {
-                    Toggle("Menu sounds", isOn: $menuSounds)
-                    if menuSounds {
-                        HStack(spacing: 12) {
-                            Image(systemName: "speaker.wave.1").foregroundStyle(.secondary)
-                            Slider(value: $menuVolume, in: 0.1...1) { moving in if !moving { MenuSounds.play(.pull) } }
-                            Image(systemName: "speaker.wave.3").foregroundStyle(.secondary)
-                        }
-                        .accessibilityElement(children: .contain)
-                    }
-                    Picker("Disc animation", selection: $discMotion) {
-                        ForEach(DiscMotion.allCases) { Text($0.name).tag($0.rawValue) }
-                    }
-                    Picker("Boxes on the shelf", selection: $shelfStyle) {
-                        Text("Side by side").tag("spines")
-                        Text("Covers to the front").tag("covers")
-                    }
-                }
+                menuPart
                 covers
                 RetroSection()
-                Section("Picture") {
-                    Toggle("Smooth picture", isOn: $smoothPicture)
-                    Picker("Shape", selection: $screenShape) {
-                        ForEach(ScreenShape.allCases) { Text($0.name).tag($0.rawValue) }
-                    }
-                    Toggle("Show FPS", isOn: $showStats)
-                }
+                picturePart
                 Section {
                     Toggle("Skip frames when needed", isOn: $autoSkip)
                     Toggle("Cool down when hot", isOn: $coolWhenHot)
+                    Picker("Battery saver", selection: $saver) { ForEach(BatterySaver.allCases) { Text($0.name).tag($0.rawValue) } }
                     Picker("Game speed or accuracy", selection: $eeCycleRate) {
                         Text("Fastest").tag(2.0)
                         Text("Balanced").tag(1.5)
                         Text("Most accurate").tag(1.0)
                     }
                 } header: { Text("Speed") } footer: {
-                    Text("Frames are only skipped when the iPhone can't keep up. When it is hot, games that run at 60 pictures a second are shown at 30 until it has cooled down.")
+                    Text("Frames are only skipped when the iPhone can't keep up. When it is hot, games that run at 60 pictures a second are shown at 30 until it has cooled down. The battery saver does the same whatever the temperature.")
                 }
                 Section {
                     Toggle("Original disc speed", isOn: $originalDiscSpeed)
                 } header: { Text("Disc") } footer: {
                     Text("Loading takes as long as on the console. Try it for a game that freezes while loading.")
                 }
-                Section {
-                    Picker("Vibration", selection: $vibration) {
-                        ForEach(SettingsText.vibration.indices, id: \.self) { i in Text(SettingsText.vibration[i].0).tag(SettingsText.vibration[i].1) }
-                    }
-                    NavigationLink("Controller buttons") { ControlsView(model: model, game: nil) }
-                    if model.padCount > 0 { PlayersRow(model: model) }
-                    Toggle("Start and Select pause", isOn: $pauseButtons)
-                    Toggle("Use the game's own driver", isOn: $ownPadDriver)
-                } header: { Text("Controller") } footer: {
-                    Text("A controller that can't vibrate leaves it to the iPhone. Hold Start and Select together in a game for the pause screen. The game's own driver is for a game that doesn't see the controller; start the game again afterwards.")
-                }
+                controllerPart
+                touchPart
                 Section {
                     Toggle("Draw with the graphics chip", isOn: $gpuRenderer)
                     Toggle("Cool drawing (3D hardware)", isOn: $gpuRaster).disabled(!gpuRenderer)
@@ -1075,6 +1048,7 @@ private struct SettingsScreen: View {
         .tint(accent)
         .onChange(of: [smoothPicture, autoSkip, coolWhenHot, originalDiscSpeed, ownPadDriver]) { _, _ in model.applySettings() }
         .onChange(of: eeCycleRate) { _, _ in model.applySettings() }
+        .onChange(of: saver) { _, _ in model.applySettings() }
         .onChange(of: vibration) { _, _ in model.applySettings(); Rumble.shared.knock() }
         .onChange(of: autoSave) { _, _ in model.refreshKept() }
         .onChange(of: gpuRenderer) { _, on in model.setGpuRenderer(on) }
@@ -1083,6 +1057,66 @@ private struct SettingsScreen: View {
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }
         .onChange(of: menuSounds) { _, on in if on { MenuSounds.play(.start) } }
+    }
+
+    private var menuPart: some View {
+        Section("Menu") {
+            Toggle("Menu sounds", isOn: $menuSounds)
+            if menuSounds {
+                HStack(spacing: 12) {
+                    Image(systemName: "speaker.wave.1").foregroundStyle(.secondary)
+                    Slider(value: $menuVolume, in: 0.1...1) { moving in if !moving { MenuSounds.play(.pull) } }
+                    Image(systemName: "speaker.wave.3").foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .contain)
+            }
+            Picker("Disc animation", selection: $discMotion) {
+                ForEach(DiscMotion.allCases) { Text($0.name).tag($0.rawValue) }
+            }
+            Picker("Boxes on the shelf", selection: $shelfStyle) {
+                Text("Side by side").tag("spines")
+                Text("Covers to the front").tag("covers")
+            }
+        }
+    }
+
+    private var picturePart: some View {
+        Section("Picture") {
+            Toggle("Smooth picture", isOn: $smoothPicture)
+            Picker("Shape", selection: $screenShape) {
+                ForEach(ScreenShape.allCases) { Text($0.name).tag($0.rawValue) }
+            }
+            Toggle("Show FPS", isOn: $showStats)
+        }
+    }
+
+    private var touchPart: some View {
+        Section("Touch controls") {
+            Picker("Size", selection: $touchSize) {
+                Text("Small").tag(0.88)
+                Text("Normal").tag(1.0)
+                Text("Large").tag(1.12)
+            }
+            HStack(spacing: 12) {
+                Text("See-through")
+                Slider(value: Binding(get: { 1 - touchStrength }, set: { touchStrength = 1 - $0 }), in: 0...0.75)
+            }
+            Toggle("Click when pressed", isOn: $touchClicks)
+        }
+    }
+
+    private var controllerPart: some View {
+        Section {
+            Picker("Vibration", selection: $vibration) {
+                ForEach(SettingsText.vibration.indices, id: \.self) { i in Text(SettingsText.vibration[i].0).tag(SettingsText.vibration[i].1) }
+            }
+            NavigationLink("Controller buttons") { ControlsView(model: model, game: nil) }
+            if model.padCount > 0 { PlayersRow(model: model) }
+            Toggle("Start and Select pause", isOn: $pauseButtons)
+            Toggle("Use the game's own driver", isOn: $ownPadDriver)
+        } header: { Text("Controller") } footer: {
+            Text("A controller that can't vibrate leaves it to the iPhone. Hold Start and Select together in a game for the pause screen. The game's own driver is for a game that doesn't see the controller; start the game again afterwards.")
+        }
     }
 
     /// For a game that doesn't run: the parts of the disc it read, to try it out away from the phone.

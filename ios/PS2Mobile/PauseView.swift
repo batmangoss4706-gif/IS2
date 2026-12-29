@@ -39,7 +39,7 @@ struct PauseView: View {
                 Color.black.opacity(0.35).ignoresSafeArea()
                 page(wide: wide, height: geo.size.height)
             }
-            .onReceive(MenuPad.shared.pause) { pressed($0, across: wide ? 2 : 1) }
+            .onReceive(MenuPad.shared.pause) { pressed($0, across: wide ? 3 : 1) }
         }
         .environment(\.colorScheme, .dark)
         .disabled(model.stateBusy)
@@ -65,7 +65,7 @@ struct PauseView: View {
                     if !discs.isEmpty { back }
                 }
                 .padding(.horizontal, 24).padding(.vertical, wide ? 18 : 40)
-                .frame(maxWidth: wide ? 720 : 460)
+                .frame(maxWidth: wide ? 780 : 460)
                 .frame(maxWidth: .infinity, minHeight: height)
             }
             .scrollBounceBehavior(.basedOnSize)
@@ -75,7 +75,7 @@ struct PauseView: View {
     }
 
     private func grid(wide: Bool) -> some View {
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: wide ? 2 : 1)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: wide ? 3 : 1)
         return LazyVGrid(columns: columns, spacing: wide ? 10 : 11) {
             if discs.isEmpty {
                 ForEach(items) { item in button(item).id(item.id) }
@@ -167,11 +167,11 @@ struct PauseView: View {
         switch item {
         case .goOn: return "Continue"
         case .save: return "Save this moment"
-        case .back: return sure ? "Press again to go back" : "Go back to the last save"
+        case .back: return sure ? "Press again to load" : "Load the last save"
         case .states: return "Save states"
         case .trophies: return "Achievements"
         case .picture: return "Retro filter"
-        case .settings: return "Settings for this game"
+        case .settings: return "Game settings"
         case .cards: return "Memory cards"
         case .disc: return "Change disc"
         case .players: return model.padCount > 1 ? "Swap players" : "Controller plays as"
@@ -244,7 +244,8 @@ struct PauseView: View {
         case .left, .right:
             let step = press.key == .right ? 1 : -1
             if spot == .picture && across == 1 { if first, press.take() { turnFilter(step) }; return }
-            guard across > 1, (at % across == 0) == (step > 0) else { return }
+            let column = at % across + step
+            guard column >= 0, column < across else { if first, press.take() { MenuSounds.play(.end) }; return }
             by = step
         case .up: by = -across
         case .down: by = across

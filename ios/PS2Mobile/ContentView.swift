@@ -351,6 +351,7 @@ struct ModsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var files: [EmulatorModel.CodeFile] = []
     @State private var choosing = false
+    @State private var typing = false
     @State private var note: String?
 
     var body: some View {
@@ -358,6 +359,7 @@ struct ModsView: View {
             List {
                 Section {
                     Button { choosing = true } label: { Label("Add a mod", systemImage: "plus") }
+                    Button { typing = true } label: { Label("Type or paste codes", systemImage: "keyboard") }
                 } footer: {
                     Text("A patch (xdelta, PPF or IPS) makes a new game next to this one; your own copy stays as it is. Codes (.pnach files) change this game while it runs. A mod that comes as a whole disc image is added like any other game.")
                 }
@@ -384,6 +386,7 @@ struct ModsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
             .onAppear(perform: refresh)
+            .sheet(isPresented: $typing, onDismiss: refresh) { CodeEditor(model: model, game: game).preferredColorScheme(.dark) }
             .fileImporter(isPresented: $choosing, allowedContentTypes: [.item]) { result in
                 switch result {
                 case .success(let url):
@@ -400,6 +403,47 @@ struct ModsView: View {
     }
 
     private func refresh() { files = model.codeFiles(for: game) }
+}
+
+/// Codes typed in or pasted: raw ones (two groups of eight digits a line) or lines of a .pnach file.
+private struct CodeEditor: View {
+    @ObservedObject var model: EmulatorModel
+    let game: EmulatorModel.Game
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var text = ""
+    @State private var trouble: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name", text: $name)
+                    TextEditor(text: $text)
+                        .font(.body.monospaced())
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .frame(minHeight: 180)
+                } footer: {
+                    Text("One code on each line, like 20123456 00000001. Codes for a cheat device are often scrambled: only raw ones work. They count from the next time the game is started.")
+                }
+                if let trouble { Section { Text(trouble).foregroundStyle(.red) } }
+            }
+            .navigationTitle("Codes")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add") {
+                        trouble = model.addCodes(text, named: name, to: game)
+                        if trouble == nil { dismiss() }
+                    }
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .tint(ThemeStore.accent)
+    }
 }
 
 /// iOS's own sheet for sending a file.
