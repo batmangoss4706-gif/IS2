@@ -53,6 +53,7 @@ struct MenuView: View {
         .environment(\.themeVersion, theme.version)
         .modifier(ShelfDialogs(model: model))
         .modifier(PictureChooser(model: model))
+        .modifier(ManualDialogs())
         .onChange(of: model.arrived) { _, new in if !new.isEmpty { showArrivals() } }
         .onChange(of: tab) { _, _ in MenuSounds.play(.tab) }
         .onChange(of: shelf) { _, down in MenuSounds.play(down ? .down : .up) }
@@ -1015,6 +1016,7 @@ private struct SettingsScreen: View {
     @AppStorage(EmulatorModel.autoSaveKey) private var autoSave = true
     @AppStorage(CoverFinder.key) private var coverAddress = ""
     @AppStorage(CoverFinder.discKey) private var discAddress = ""
+    @AppStorage(Manuals.key) private var manualAddress = ""
     @FocusState private var typingAddress: Bool
     @ObservedObject var theme = ThemeStore.shared
 
@@ -1189,6 +1191,7 @@ private struct SettingsScreen: View {
         Section {
             address("Covers", $coverAddress)
             address("Disc labels", $discAddress)
+            address("Manuals", $manualAddress)
             if let search = model.coverSearch {
                 HStack {
                     ProgressView(value: Double(search.done), total: Double(max(1, search.total)))
@@ -1203,8 +1206,8 @@ private struct SettingsScreen: View {
                 .disabled((coverAddress + discAddress).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.library.isEmpty)
             }
             if let result = model.coverResult, model.coverSearch == nil { Text(result).font(.footnote).foregroundStyle(.secondary) }
-        } header: { Text("Covers and disc labels") } footer: {
-            Text(verbatim: "Empty: nothing is looked up. To use a cover site, paste its address with ${serial} where the game's ID goes, for example https://example.com/covers/${serial}.jpg. New games are then looked up when you add them. Pictures you chose yourself are kept. To add one by hand, hold a game on the shelf or open its menu.")
+        } header: { Text("Covers and manuals") } footer: {
+            Text(verbatim: "Empty: nothing is looked up. To use a cover site, paste its address with ${serial} where the game's ID goes, for example https://example.com/covers/${serial}.jpg. New games are then looked up when you add them. Pictures you chose yourself are kept. To add one by hand, hold a game on the shelf or open its menu. For manuals, paste the address of any page that lists PDF manuals, with or without other pages for other letters. They are looked up one at a time: open the case and tap the booklet.")
         }
     }
 

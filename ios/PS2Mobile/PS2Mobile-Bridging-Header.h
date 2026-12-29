@@ -3,5 +3,6 @@
 #import "CrashLog.h"
 #import "ThemePainter.h"
 #import "DiscPainter.h"
+#import "ManualFinder.h"
 #import "TrophyClient.h"
 #import "CardReader.h"

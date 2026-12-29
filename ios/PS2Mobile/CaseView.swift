@@ -175,11 +175,13 @@ struct CasePose: VectorArithmetic {
     var zoom = 1.0, panX = 0.0, panY = 0.0
     /// How the case and the disc are turned.
     var yaw = 0.0, spin = 0.0, pitch = 0.0
+    /// The manual out of its clips and in front of the player (0...1).
+    var read = 0.0
 
-    static let zero = CasePose(enter: 0, opened: 0, out: 0, zoom: 0, panX: 0, panY: 0, yaw: 0, spin: 0, pitch: 0)
+    static let zero = CasePose(enter: 0, opened: 0, out: 0, zoom: 0, panX: 0, panY: 0, yaw: 0, spin: 0, pitch: 0, read: 0)
     private static func both(_ a: CasePose, _ b: CasePose, _ f: (Double, Double) -> Double) -> CasePose {
         CasePose(enter: f(a.enter, b.enter), opened: f(a.opened, b.opened), out: f(a.out, b.out), zoom: f(a.zoom, b.zoom),
-                 panX: f(a.panX, b.panX), panY: f(a.panY, b.panY), yaw: f(a.yaw, b.yaw), spin: f(a.spin, b.spin), pitch: f(a.pitch, b.pitch))
+                 panX: f(a.panX, b.panX), panY: f(a.panY, b.panY), yaw: f(a.yaw, b.yaw), spin: f(a.spin, b.spin), pitch: f(a.pitch, b.pitch), read: f(a.read, b.read))
     }
     static func + (a: CasePose, b: CasePose) -> CasePose { both(a, b, +) }
     static func - (a: CasePose, b: CasePose) -> CasePose { both(a, b, -) }
@@ -187,7 +189,7 @@ struct CasePose: VectorArithmetic {
     var magnitudeSquared: Double {
         let a = enter * enter + opened * opened + out * out
         let b = zoom * zoom + panX * panX + panY * panY
-        return a + b + yaw * yaw + spin * spin + pitch * pitch
+        return a + b + yaw * yaw + spin * spin + pitch * pitch + read * read
     }
 }
 
@@ -198,6 +200,9 @@ struct CaseLayout {
     let room: CGRect
     /// Where it stood on the shelf; empty: it only fades in.
     let from: CGRect
+    /// The manual: a page's width / height, and whether two of them are side by side.
+    var page: CGFloat = 0.7
+    var two = false
 
     var closedWidth: CGFloat { min(room.width * 0.80, room.height * 0.97 / ShelfInfo.boxShape) }
     var openWidth: CGFloat { min(room.width * 0.475, closedWidth) }
@@ -224,6 +229,23 @@ struct CaseLayout {
         return CGRect(x: x - w / 2, y: y - w / 2, width: w, height: w)
     }
 
+    /// The manual when it is open.
+    var book: CGRect {
+        // (Upright there is a slider under it.)
+        let high = room.height - (two ? 0 : 40), wide = (room.width - (two ? 150 : 28)) / (two ? 2 : 1)
+        let h = min(high, wide / page), w = h * page * (two ? 2 : 1)
+        return CGRect(x: room.midX - w / 2, y: room.minY + (high - h) / 2, width: w, height: h)
+    }
+    /// Its front page: under the clips of the open case, or where the open manual has it.
+    func manual(_ p: CasePose) -> CGRect {
+        let tray = box(p), w = tray.width / ShelfInfo.boxOutline.width, h = w * ShelfInfo.boxPicture.height / ShelfInfo.boxPicture.width
+        let b = ShelfInfo.booklet, o = ShelfInfo.boxOutline
+        let there = CGRect(x: tray.minX - tray.width + (b.minX - o.minX) * w, y: tray.minY + (b.minY - o.minY) * h, width: b.width * w, height: b.height * h)
+        let open = book, front = two ? CGRect(x: open.midX, y: open.minY, width: open.width / 2, height: open.height) : open
+        return CGRect(x: mix(there.minX, front.minX, p.read), y: mix(there.minY, front.minY, p.read),
+                      width: mix(there.width, front.width, p.read), height: mix(there.height, front.height, p.read))
+    }
+
     /// How far it can be moved while it is larger than the screen.
     func limit(_ p: CasePose) -> CGSize {
         let z = CGFloat(p.zoom)
@@ -238,6 +260,10 @@ struct CaseLayout {
 private struct CaseScene: View, Animatable {
     let game: EmulatorModel.Game
     let layout: CaseLayout
+    /// Changes with the game's manual.
+    let manuals: Int
+    /// The manual is open: its pages are drawn elsewhere.
+    let reading: Bool
     var pose: CasePose
     var animatableData: CasePose {
         get { pose }
@@ -248,7 +274,7 @@ private struct CaseScene: View, Animatable {
     var body: some View {
         let _ = themeVersion
         let box = layout.box(pose), disc = layout.disc(pose)
-        let there = min(1, max(0, pose.enter)), out = min(1, max(0, pose.out))
+        let there = min(1, max(0, pose.enter)), out = min(1, max(0, pose.out)), read = min(1, max(0, pose.read))
         ZStack(alignment: .topLeading) {
             Color.black.opacity(0.95 * there)
             RadialGradient(colors: [glow.opacity(0.42), .clear], center: .center, startRadius: 10, endRadius: layout.room.height * 0.62)
@@ -257,9 +283,9 @@ private struct CaseScene: View, Animatable {
                 .opacity(there)
             Group {
                 if pose.opened > 0.0005 {
-                    OpenBox(game: game, width: box.width, opened: min(1, CGFloat(pose.opened)), discInside: out <= 0.0005)
+                    OpenBox(game: game, width: box.width, opened: min(1, CGFloat(pose.opened)), discInside: out <= 0.0005, manualOut: read > 0.0005)
                         .offset(x: box.minX, y: box.minY)
-                        .opacity(1 - 0.86 * out)
+                        .opacity(1 - 0.86 * max(out, read))
                 } else {
                     BoxInSpace(game: game, width: box.width, yaw: CGFloat(pose.yaw), x: box.midX, y: box.midY)
                 }
@@ -267,6 +293,13 @@ private struct CaseScene: View, Animatable {
             .opacity(layout.from.width > 1 ? 1 : there)
             if out > 0.0005 {
                 DiscInSpace(game: game, width: disc.width, yaw: CGFloat(pose.spin), pitch: CGFloat(pose.pitch), x: disc.midX, y: disc.midY, light: out)
+            }
+            if read > 0.0005, !reading, let cover = Manuals.cover(game.id) {
+                let page = layout.manual(pose)
+                Image(uiImage: cover).resizable()
+                    .frame(width: page.width, height: page.height)
+                    .shadow(color: .black.opacity(0.55), radius: 16 * read, y: 10 * read)
+                    .position(x: page.midX, y: page.midY)
             }
         }
         .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
@@ -301,7 +334,7 @@ struct CaseView: View {
     let size: CGSize
     let insets: EdgeInsets
 
-    private enum Stage { case closed, open, disc }
+    private enum Stage { case closed, open, disc, manual }
     @State private var stage = Stage.closed
     @State private var pose: CasePose
     /// Something is on its way by itself; it isn't disturbed.
@@ -309,6 +342,11 @@ struct CaseView: View {
     @State private var dragFrom: CasePose?
     @State private var dragStart = CGSize.zero
     @State private var pinchFrom: CasePose?
+    /// The manual once it is out, and whether its pages are there already.
+    @State private var reading: ManualReading?
+    @State private var pagesOpen = false
+    @State private var askingForManual = false
+    @ObservedObject private var manuals = Manuals.shared
     @StateObject private var clock = FrameClock()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -322,14 +360,15 @@ struct CaseView: View {
     private var padded: Bool { model.controllerName != nil }
     private var layout: CaseLayout {
         let top = insets.top + (wide ? 14 : 64), bottom = insets.bottom + (wide ? (padded ? 90 : 66) : 118)
-        return CaseLayout(size: size, room: CGRect(x: 0, y: top, width: size.width, height: max(100, size.height - top - bottom)), from: looking.from)
+        return CaseLayout(size: size, room: CGRect(x: 0, y: top, width: size.width, height: max(100, size.height - top - bottom)), from: looking.from,
+                          page: reading?.book.shape ?? 0.7, two: wide)
     }
     private static let most = 6.0
     private var zoomed: Bool { pose.zoom > 1.02 }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            CaseScene(game: game, layout: layout, pose: pose)
+            CaseScene(game: game, layout: layout, manuals: manuals.version, reading: pagesOpen, pose: pose)
                 .environment(\.closeUp, true)
                 .allowsHitTesting(false)
             Color.clear.contentShape(Rectangle())
@@ -343,6 +382,11 @@ struct CaseView: View {
             LinearGradient(stops: [.init(color: .black.opacity(0.7), location: 0), .init(color: .clear, location: wide ? 0.26 : 0.17),
                                    .init(color: .clear, location: wide ? 0.72 : 0.80), .init(color: .black.opacity(0.8), location: 0.94)], startPoint: .top, endPoint: .bottom)
                 .opacity(zoomed ? 1 : 0).allowsHitTesting(false)
+            if pagesOpen, let reading {
+                ManualPagesView(reading: reading, two: wide, frame: layout.book)
+                    .frame(width: size.width, height: size.height)
+                    .id(wide)
+            }
             controls
                 .opacity(pose.enter > 0.5 ? 1 : 0)
         }
@@ -353,6 +397,13 @@ struct CaseView: View {
             move(0.5) { $0.enter = 1; $0.yaw = nearest(pose.yaw, 0, every: 360) }
         }
         .onDisappear { clock.stop() }
+        .onChange(of: manuals.version) { _, _ in
+            // It was taken away while it was open.
+            if stage == .manual, !Manuals.has(game.id) { pagesOpen = false; reading = nil; pose.read = 0; stage = .open; busy = false }
+        }
+        .confirmationDialog("No manual in this case yet", isPresented: $askingForManual, titleVisibility: .visible) {
+            ManualButtons(game: game)
+        } message: { Text(Manuals.problem == nil ? "Look it up on your page with manuals, or add a PDF." : "Add a PDF. To look manuals up, put the address of a page that lists them into Settings, Covers and manuals.") }
         .onReceive(MenuPad.shared.closeUp) { pressed($0) }
         .onReceive(MenuPad.shared.spin) { by in
             guard !busy, model.fitting == nil else { return }
@@ -368,6 +419,7 @@ struct CaseView: View {
         case .closed: return "\(game.name), the closed case"
         case .open: return "\(game.name), the open case with its disc"
         case .disc: return "\(game.name), the disc, \(showsLabel ? "label side" : "shiny side")"
+        case .manual: return "\(game.name), the manual"
         }
     }
     private var showsLabel: Bool { cos(pose.spin * .pi / 180) >= 0 }
@@ -381,12 +433,27 @@ struct CaseView: View {
                 Text(game.name).font(.system(size: 16, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.7)
                     .frame(maxWidth: .infinity)
                     .shadow(color: .black.opacity(0.7), radius: 3)
+                    // (Held sideways the case reaches up to here, and so does a manual that is zoomed in.)
+                    .opacity(wide || stage == .manual ? 0 : 1)
                 Menu { ArtButtons(model: model, game: game) } label: { RoundIcon(symbol: "photo.badge.plus") }
-                    .accessibilityLabel("Cover and disc label")
+                    .accessibilityLabel("Cover, disc label and manual")
             }
             .padding(.top, insets.top + 10)
             Spacer(minLength: 0)
             if wide && padded { PadHints(hints: hints).padding(.bottom, 6) }
+            if stage == .manual {
+                if let reading, pagesOpen { ManualControls(reading: reading, two: wide) { putManualBack() } }
+            } else {
+                buttons
+            }
+        }
+        .padding(.leading, max(insets.leading, 18))
+        .padding(.trailing, max(insets.trailing, 18))
+        .padding(.bottom, insets.bottom + (wide ? 8 : 18))
+    }
+
+    private var buttons: some View {
+        VStack(spacing: 0) {
             if !wide && !zoomed {
                 Text(hint).font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.62))
                     .multilineTextAlignment(.center).padding(.bottom, 12)
@@ -398,36 +465,40 @@ struct CaseView: View {
                     big("Turn over", "arrow.triangle.2.circlepath") { turnOver() }
                     big("Open", "book") { open() }
                 case .open:
-                    big("Close case", "book.closed") { close() }
-                    big("Take out disc", "opticaldisc") { takeOut() }
+                    big("Close", "xmark.rectangle.portrait") { close() }.accessibilityLabel("Close the case")
+                    big("Manual", "book") { takeManual() }.accessibilityLabel("Take out the manual")
+                    big("Disc", "opticaldisc") { takeOut() }.accessibilityLabel("Take out the disc")
                 case .disc:
                     big("Turn over", "arrow.triangle.2.circlepath") { turnOver() }
                     big("Put back", "tray.and.arrow.down") { putIn() }
+                case .manual:
+                    EmptyView()
                 }
                 Button { toggleZoom(at: nil) } label: { RoundIcon(symbol: zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass") }
                     .buttonStyle(.plain)
                     .accessibilityLabel(zoomed ? "Zoom out" : "Zoom in")
             }
             .frame(maxWidth: 460)
-            .padding(.bottom, insets.bottom + (wide ? 8 : 18))
         }
-        .padding(.leading, max(insets.leading, 18))
-        .padding(.trailing, max(insets.trailing, 18))
     }
 
     private var hint: String {
         switch stage {
         case .closed: return "Drag to turn it, pinch to zoom."
-        case .open: return "Tap the disc to take it out."
+        case .open: return "Tap the disc or the manual to take it out."
         case .disc: return "Drag to spin it, pinch to zoom."
+        case .manual: return ""
         }
     }
 
     private var hints: [PadHints.Hint] {
         let s = MenuPad.shared.signs
-        let main = stage == .closed ? "Open" : stage == .open ? "Take out disc" : "Put back"
+        if stage == .manual {
+            return [PadHints.Hint(signs: [s.tabLeft, s.tabRight], text: "Turn the page"), PadHints.Hint(signs: [s.star], text: "Zoom"), PadHints.Hint(signs: [s.back], text: "Put back")]
+        }
+        let main = stage == .closed ? "Open" : stage == .open ? "Disc" : "Put back"
         var all = [PadHints.Hint(signs: [s.select], text: main), PadHints.Hint(signs: [s.star], text: zoomed ? "Zoom out" : "Zoom in"), PadHints.Hint(signs: [s.back], text: "Back")]
-        if stage != .open { all.insert(contentsOf: [PadHints.Hint(signs: [s.turn], text: "Turn over"), PadHints.Hint(signs: [s.stick], text: "Spin")], at: 1) }
+        if stage != .open { all.insert(contentsOf: [PadHints.Hint(signs: [s.turn], text: "Turn over"), PadHints.Hint(signs: [s.stick], text: "Spin")], at: 1) } else { all.insert(PadHints.Hint(signs: [s.turn], text: "Manual"), at: 1) }
         return all
     }
 
@@ -463,9 +534,10 @@ struct CaseView: View {
         case .closed:
             if layout.box(pose).insetBy(dx: -20, dy: -20).contains(p) { turnOver() }
         case .open:
-            if onDisc { takeOut() } else if p.x < layout.box(pose).minX { close() }
+            if onDisc { takeOut() } else if layout.manual(pose).contains(p) { takeManual() } else if p.x < layout.box(pose).minX { close() }
         case .disc:
             if onDisc { turnOver() } else { putIn() }
+        case .manual: break
         }
     }
 
@@ -637,11 +709,46 @@ struct CaseView: View {
         })
     }
 
+    /// The manual out of its clips and open. Without one: asks for it.
+    private func takeManual() {
+        guard !busy, stage == .open else { return }
+        guard Manuals.has(game.id) else { askingForManual = true; return }
+        busy = true
+        let file = Manuals.file(game.id)
+        Task { @MainActor in
+            let book = await Task.detached(priority: .userInitiated) { ManualBook(file) }.value
+            guard let book, stage == .open else {
+                busy = false
+                if stage == .open { manuals.trouble = "This manual can't be read any more. Remove it and add it again." }
+                return
+            }
+            reading = ManualReading(book)
+            book.load(0, width: 1100)
+            stage = .manual
+            MenuSounds.play(.pull)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            move(0.6, { $0.read = 1; $0.zoom = 1; $0.panX = 0; $0.panY = 0 }, then: { pagesOpen = stage == .manual; busy = false })
+        }
+    }
+
+    private func putManualBack() {
+        guard !busy, stage == .manual else { return }
+        pagesOpen = false
+        stage = .open
+        move(0.55, { $0.read = 0 }, then: {
+            MenuSounds.play(.put)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            reading = nil
+            busy = false
+        })
+    }
+
     /// One step back: the disc into its tray, the case closed, back to the shelf.
     private func back() {
         guard !busy else { return }
         if zoomed { toggleZoom(at: nil); return }
         switch stage {
+        case .manual: if reading?.zoomed == true { reading?.toggleZoom() } else { putManualBack() }
         case .disc: putIn()
         case .open: close()
         case .closed: leave()
@@ -663,7 +770,8 @@ struct CaseView: View {
         }
         guard stage != .closed else { home(); return }
         let flat = nearest(pose.spin, 0, every: 360)
-        move(0.45, { $0.out = 0; $0.opened = 0; $0.spin = flat; $0.pitch = 0; $0.zoom = 1; $0.panX = 0; $0.panY = 0 }, then: { stage = .closed; home() })
+        pagesOpen = false
+        move(0.45, { $0.out = 0; $0.read = 0; $0.opened = 0; $0.spin = flat; $0.pitch = 0; $0.zoom = 1; $0.panX = 0; $0.panY = 0 }, then: { stage = .closed; home() })
     }
 
     // MARK: Controller
@@ -671,6 +779,7 @@ struct CaseView: View {
     private func pressed(_ press: MenuPad.Press) {
         guard model.fitting == nil else { return }
         let first = !press.held
+        if stage == .manual { turnPages(press); return }
         switch press.key {
         case .select:
             guard first, press.take() else { return }
@@ -678,9 +787,10 @@ struct CaseView: View {
             case .closed: open()
             case .open: takeOut()
             case .disc: putIn()
+            case .manual: break
             }
         case .back: if first, press.take() { back() }
-        case .turn: if first, press.take() { turnOver() }
+        case .turn: if first, press.take() { if stage == .open { takeManual() } else { turnOver() } }
         case .star: if first, press.take() { toggleZoom(at: nil) }
         case .left, .right, .up, .down:
             guard press.take(), !busy else { return }
@@ -703,17 +813,103 @@ struct CaseView: View {
         default: break
         }
     }
+
+    /// The controller while the manual is open.
+    private func turnPages(_ press: MenuPad.Press) {
+        guard press.take(), !busy, let reading else { return }
+        let first = !press.held
+        switch press.key {
+        case .left: if reading.zoomed { reading.move(x: -70, y: 0) } else { reading.flip(-1) }
+        case .right: if reading.zoomed { reading.move(x: 70, y: 0) } else { reading.flip(1) }
+        case .up: reading.move(x: 0, y: -70)
+        case .down: reading.move(x: 0, y: 70)
+        case .tabLeft: reading.flip(-1)
+        case .tabRight, .select: reading.flip(1)
+        case .star: if first { reading.toggleZoom() }
+        case .back: if first { back() }
+        case .turn: break
+        }
+    }
+}
+
+/// What is under the open manual: where in it you are, and the way back into the case.
+private struct ManualControls: View {
+    @ObservedObject var reading: ManualReading
+    let two: Bool
+    let putBack: () -> Void
+
+    var body: some View {
+        if two {
+            HStack(spacing: 12) {
+                back.frame(width: 140)
+                slider
+                zoom
+            }
+        } else {
+            VStack(spacing: 12) {
+                slider
+                HStack(spacing: 10) {
+                    arrow("chevron.left", "Page before", -1)
+                    back
+                    arrow("chevron.right", "Next page", 1)
+                    zoom
+                }
+            }
+        }
+    }
+
+    private var text: String {
+        let n = reading.book.count, at = reading.leaf + 1
+        return two && at > 1 && at < n ? "Pages \(at) and \(at + 1) of \(n)" : "Page \(at) of \(n)"
+    }
+
+    private var slider: some View {
+        HStack(spacing: 12) {
+            Text(text).font(.system(size: 13, weight: .semibold).monospacedDigit()).lineLimit(1).fixedSize()
+            Slider(value: Binding(get: { Double(reading.leaf) }, set: { reading.go(to: Int($0.rounded())) }), in: 0...Double(max(1, reading.book.count - 1)))
+                .tint(ThemeStore.paleGlow)
+                .disabled(reading.book.count < 2)
+                .accessibilityLabel("Page")
+                .accessibilityValue(text)
+        }
+        // (Zoomed in, the paper is behind it.)
+        .opacity(reading.zoomed ? 0 : 1)
+        .allowsHitTesting(!reading.zoomed)
+    }
+
+    private var back: some View {
+        Button(action: putBack) {
+            Label("Put back", systemImage: "tray.and.arrow.down")
+                .font(.system(size: 16, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity).frame(height: two ? 44 : 50)
+                .contentShape(Capsule())
+                .modifier(Glass(shape: Capsule()))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func arrow(_ symbol: String, _ label: String, _ by: Int) -> some View {
+        Button { reading.flip(by) } label: { RoundIcon(symbol: symbol) }.buttonStyle(.plain).accessibilityLabel(label)
+    }
+
+    private var zoom: some View {
+        Button { reading.toggleZoom() } label: { RoundIcon(symbol: reading.zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass") }
+            .buttonStyle(.plain)
+            .accessibilityLabel(reading.zoomed ? "Zoom out" : "Zoom in")
+    }
 }
 
 // MARK: - Pictures for the case
 
-/// What can be done about a game's cover and its disc's label, for a menu.
+/// What can be done about a game's cover, its disc's label and its manual, for a menu.
 struct ArtButtons: View {
     @ObservedObject var model: EmulatorModel
     let game: EmulatorModel.Game
     var body: some View {
         Menu { choices(disc: false) } label: { Label("Cover", systemImage: "photo") }
         Menu { choices(disc: true) } label: { Label("Disc label", systemImage: "opticaldisc") }
+        Menu { ManualButtons(game: game) } label: { Label("Manual", systemImage: "book") }
     }
 
     @ViewBuilder private func choices(disc: Bool) -> some View {

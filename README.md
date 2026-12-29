@@ -25,6 +25,9 @@ so it needs no StikDebug, no debugger tricks, and works on iOS 26.
 - **The case up close:** the magnifying glass beside the box (or a pinch) brings it closer: zoom in to read it, open it,
   take the disc out and spin it. Its underside is worked out from the light in the room (`DiscOptics.h`): silver for a DVD,
   blue for a CD.
+- **Manuals:** a PDF of a game's manual lies in its case under the clips. Tapped, it comes out and its pages turn like paper;
+  two side by side when the phone is held sideways. Scans of two pages at once are cut apart. The app comes without any:
+  add one from Files, or type the address of a page that lists them into Settings, and the game's own is found by its name.
 - **Disc labels:** a photo or scan of a disc can be put on a game's disc. The app finds the disc's edge in it, and the paper's
   edge and folds in a cover; what it found can be moved, sized and turned by hand before it is used and again later.
 - **Achievements:** from [RetroAchievements](https://retroachievements.org), with an account there (casual mode). They

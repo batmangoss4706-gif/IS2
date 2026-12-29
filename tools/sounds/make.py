@@ -71,3 +71,6 @@ snow = rng.standard_normal(len(t)); snow = np.convolve(snow, np.ones(5) / 5, 'sa
 save('MenuChannel', room(0.42 * tone(t, 210, 160, 0.3, 0, 0.012, 0.001) + 0.20 * snow * smooth((t - 0.012) / 0.02) * smooth((0.17 - t) / 0.09) + 0.14 * tone(t, 988, None, 0.05, 0.10, 0.05, 0.02), 0.08, 0.07), -13)
 t = time(0.60)                           # a keepsake that is to go
 save('MenuSad', room(0.42 * tone(t, 440, 415, 0.10, 0.0, 0.12, 0.012) + 0.42 * tone(t, 330, 294, 0.10, 0.17, 0.20, 0.012) + 0.10 * air(t, 900, 350, 0.7) * swell(t, 0.12, 0.5), 0.2, 0.24), -13)
+t = time(0.30)                           # a page of the manual: thin paper bends, then lies down
+crackle = rng.standard_normal(len(t)) * (rng.random(len(t)) < 0.012) * np.sin(np.pi * np.clip(t / 0.24, 0, 1)) ** 1.5; crackle = np.convolve(crackle, np.exp(-np.arange(60) / 9.0), 'same'); crackle /= np.abs(crackle).max()
+save('MenuPage', pan(room(0.75 * air(t, 2600, 5600, 1.0, 0.7) * swell(t, 0.10, 0.27, 1.6) + 0.22 * crackle + 0.22 * air(t, 900, 500, 0.8) * smooth((t - 0.19) / 0.012) * np.exp(-np.maximum(t - 0.20, 0) / 0.022), 0.08, 0.07), 0.5, -0.4), -13)

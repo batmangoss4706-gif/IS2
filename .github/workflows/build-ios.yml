@@ -38,6 +38,7 @@ jobs:
           ./build/poll_unit
           ./build/own_unit
           ./build/optics_unit
+          ./build/manual_unit
           ./build/pad_unit tests/bin/fliptest.elf
           ./build/state_unit tests/bin/hwtest.elf tests/bin/threadtest.elf tests/bin/kerneltest.elf tests/bin/gstest.elf tests/bin/fliptest.elf
           ./build/ipu_unit tests/data/ipu_a.m2v tests/data/ipu_a.rgb 96 64

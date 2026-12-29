@@ -1293,6 +1293,7 @@ final class EmulatorModel: ObservableObject {
         library.removeAll { $0.id == game.id }
         kept[game.id] = nil
         GameArt.removeAll(game.id)
+        Manuals.shared.remove(game.id)
         saveLibrary()
     }
 

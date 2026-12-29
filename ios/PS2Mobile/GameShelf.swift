@@ -45,6 +45,9 @@ enum ShelfInfo {
     static let discMiddle = CGPoint(x: 0.5008, y: 0.5)
     /// Its hole and its clear middle, as parts of its width.
     static let discHole: CGFloat = 0.128, discHub: CGFloat = 0.379
+    /// In BoxInside.png (parts of the picture): the booklet, and the two clips that hold it.
+    static let booklet = CGRect(x: 0.1106, y: 0.1135, width: 0.7833, height: 0.7861)
+    static let clips = [CGRect(x: 0.826, y: 0.238, width: 0.098, height: 0.117), CGRect(x: 0.826, y: 0.664, width: 0.098, height: 0.117)]
 }
 
 /// Goes up when a cover changes, so that every box shows the new one.
@@ -248,12 +251,64 @@ struct GameDisc: View {
     }
 }
 
+/// The inside of a box's front: its manual under the two clips, or a plain booklet.
+private struct InsideOfLid: View {
+    let game: EmulatorModel.Game
+    let width: CGFloat
+    let manualOut: Bool
+    var body: some View {
+        let w = width / ShelfInfo.boxOutline.width, h = w * ShelfInfo.boxPicture.height / ShelfInfo.boxPicture.width
+        let b = ShelfInfo.booklet, o = ShelfInfo.boxOutline
+        BoxPart(name: "BoxInside.png", width: width) { Color.clear }
+            .overlay(alignment: .topLeading) {
+                if let cover = Manuals.cover(game.id) {
+                    ZStack(alignment: .topLeading) {
+                        paper(cover)
+                            .frame(width: b.width * w, height: b.height * h)
+                            .offset(x: (b.minX - o.minX) * w, y: (b.minY - o.minY) * h)
+                        // The clips are over the paper.
+                        BoxPart(name: "BoxInside.png", width: width) { Color.clear }
+                            .mask(alignment: .topLeading) {
+                                ZStack(alignment: .topLeading) {
+                                    clip(ShelfInfo.clips[0], w, h)
+                                    clip(ShelfInfo.clips[1], w, h)
+                                }
+                            }
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder private func paper(_ cover: UIImage) -> some View {
+        if manualOut {
+            // Its place is empty.
+            LinearGradient(colors: [Color(white: 0.10), Color(white: 0.06)], startPoint: .top, endPoint: .bottom)
+                .overlay { Rectangle().strokeBorder(Color.black.opacity(0.5), lineWidth: 1) }
+        } else {
+            // (A manual that is wide instead of tall lies in the middle.)
+            let shape = cover.size.width / max(cover.size.height, 1)
+            Image(uiImage: cover).resizable()
+                .aspectRatio((0.62...0.83).contains(shape) ? nil : shape, contentMode: .fit)
+                .overlay { LinearGradient(colors: [.black.opacity(0.10), .black.opacity(0.30)], startPoint: .topLeading, endPoint: .bottomTrailing) }
+                .shadow(color: .black.opacity(0.7), radius: 2, x: 1, y: 1)
+        }
+    }
+
+    private func clip(_ r: CGRect, _ w: CGFloat, _ h: CGFloat) -> some View {
+        let o = ShelfInfo.boxOutline
+        return RoundedRectangle(cornerRadius: w * 0.012).frame(width: r.width * w, height: r.height * h)
+            .offset(x: (r.minX - o.minX) * w, y: (r.minY - o.minY) * h)
+    }
+}
+
 /// A box lying open like a book (0: closed ... 1), `width` being its closed one's: the tray, and its front turned over to the left.
 struct OpenBox: View {
     let game: EmulatorModel.Game
     let width: CGFloat
     let opened: CGFloat
     let discInside: Bool
+    /// Its manual is in the player's hands.
+    var manualOut = false
     var body: some View {
         let height = width * ShelfInfo.boxShape
         let angle = 176 * Double(opened)
@@ -269,7 +324,7 @@ struct OpenBox: View {
                 if angle < 90 {
                     GameBox(game: game, width: width, sharp: true)
                 } else {
-                    BoxPart(name: "BoxInside.png", width: width) { Color.clear }.scaleEffect(x: -1)
+                    InsideOfLid(game: game, width: width, manualOut: manualOut).scaleEffect(x: -1)
                 }
             }
             .rotation3DEffect(.degrees(-angle), axis: (x: 0, y: 1, z: 0), anchor: .leading, perspective: 0.45)
