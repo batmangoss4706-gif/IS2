@@ -59,9 +59,9 @@ struct MenuView: View {
         .onChange(of: model.arrived) { _, new in if !new.isEmpty { showArrivals() } }
         .onAppear {
             if !model.arrived.isEmpty { showArrivals() }
-            let model = self.model, games = model.library.map(\.id)
+            let owner = model, games = model.library.map(\.id)
             DispatchQueue.global(qos: .utility).async {
-                if GameArt.cutOldSleeves(games) { DispatchQueue.main.async { model.artChanged() } }
+                if GameArt.cutOldSleeves(games) { DispatchQueue.main.async { owner.artChanged() } }
             }
             GameArt.warmUp(["SceneConsole.jpg", "SceneConsoleLit.jpg", "BoxTray.png", "BoxInside.png", "GameDisc.png", "ShelfClose.jpg", "GameSpine.png"])
         }

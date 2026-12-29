@@ -11,6 +11,9 @@
 // goes through the interpreter's code. Stores into a RAM page that blocks were made from
 // drop those blocks: their first record then leads to a fresh translation, so links from
 // other blocks stay valid.
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include "ps2core/ee.h"
 #include "ps2core/ps2float.h"
 #include <algorithm>
