@@ -123,6 +123,8 @@ static ps2::Achievements::GameDone GameAnswer(TrophyAnswer completion) {
     return _core->running(&game) ? Json(Fields(game)) : nil;
 }
 
+- (NSString *)whereInGame { return Text(_core->where()); }
+
 - (void)fetchDisc:(NSString *)number completion:(TrophyAnswer)completion { _core->fetchGame(Plain(number), GameAnswer(completion)); }
 - (void)fetchGame:(uint32_t)identifier completion:(TrophyAnswer)completion { _core->fetchGame(identifier, GameAnswer(completion)); }
 

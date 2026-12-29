@@ -248,6 +248,7 @@ void Achievements::loadGame() {
 void Achievements::stop() {
     std::lock_guard<std::mutex> lk(mutex_);
     number_.clear();
+    where_.clear(); whereIn_ = 0;
     later_.clear(); hasLater_ = false;
     retryIn_ = 0;
     rc_client_unload_game(client_);
@@ -261,7 +262,17 @@ void Achievements::frame(const System& sys) {
     ram_ = sys.bus().ram.data(); scratch_ = sys.bus().scratch.data();
     rc_client_do_frame(client_);
     if (hasLater_ && rc_client_is_game_loaded(client_)) { use(later_); later_.clear(); hasLater_ = false; }
+    if (--whereIn_ <= 0) {
+        whereIn_ = 120;
+        char text[256];
+        where_ = rc_client_has_rich_presence(client_) && rc_client_get_rich_presence_message(client_, text, sizeof text) ? text : "";
+    }
     ram_ = scratch_ = nullptr;
+}
+
+std::string Achievements::where() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return number_.empty() ? std::string() : where_;
 }
 
 void Achievements::idle() { rc_client_idle(client_); }

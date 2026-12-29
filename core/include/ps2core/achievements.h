@@ -86,6 +86,8 @@ public:
     void start(const std::string& number);
     void stop();                                                 // (forgets a progress that hasn't been used, too)
     bool running(TrophyGame* game) const;                        // its list as it is now
+    // Where the player is in the game, in the words of whoever made the set ("Racing in San Diego"); "" if they made none.
+    std::string where() const;
     void frame(const System& sys);                               // after every frame, the emulator's thread
     void idle();                                                 // about once a second while the game is halted
     // How far counting achievements are goes into a save state. Set before the set is loaded, it is used once it is.
@@ -127,6 +129,7 @@ private:
     const uint8_t* ram_ = nullptr; const uint8_t* scratch_ = nullptr;      // while a frame is looked at
     std::string number_;                                         // of the running game
     std::string later_; bool hasLater_ = false;                  // progress for when its set is there
+    std::string where_; int whereIn_ = 0;                        // the last answer, and frames until the next look
     std::atomic<int> retryIn_{0};                                // frames until the set is asked for again (no connection)
     mutable std::mutex userMutex_;
     std::string user_, token_;

@@ -44,4 +44,18 @@ struct PadButtons: OptionSet {
         if p.rightThumbstickButton?.isPressed == true { b.insert(.r3) }
         self = b
     }
+
+    /// How hard each of them is pressed, by its bit: 1-255, or 0 when it isn't. (Triggers tell; most other
+    /// buttons only know all or nothing.)
+    static func pressures(of p: GCExtendedGamepad) -> [UInt8] {
+        var all = [UInt8](repeating: 0, count: 16)
+        func note(_ bit: Int, _ button: GCControllerButtonInput?) {
+            guard let button, button.isPressed else { return }
+            all[bit] = UInt8(max(1, min(255, button.value * 255)))
+        }
+        note(4, p.dpad.up); note(5, p.dpad.right); note(6, p.dpad.down); note(7, p.dpad.left)
+        note(8, p.leftTrigger); note(9, p.rightTrigger); note(10, p.leftShoulder); note(11, p.rightShoulder)
+        note(12, p.buttonY); note(13, p.buttonB); note(14, p.buttonA); note(15, p.buttonX)
+        return all
+    }
 }

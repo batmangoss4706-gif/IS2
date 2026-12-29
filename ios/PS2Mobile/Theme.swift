@@ -4,7 +4,7 @@ import UIKit
 /// Colours for the console and controller on the shelf, their lights, the wall behind the TV
 /// and the buttons on the screen.
 struct ConsoleTheme: Identifiable, Equatable {
-    enum Finish { case plain, satin, metal, pearl, clear }
+    enum Finish: Int, CaseIterable { case plain, satin, metal, pearl, clear }
     let id: String, name: String
     let shell: UInt32, finish: Finish
     let light: UInt32, left: UInt32, right: UInt32
@@ -41,7 +41,30 @@ struct ConsoleTheme: Identifiable, Equatable {
         ConsoleTheme(id: "ember", name: "Ember", shell: 0xA31A16, finish: .satin, light: 0xFF5A24, left: 0xD8281C, right: 0xFF8C3A),
     ]
 
-    var surface: String {
+    /// One in the player's own colours. Everything else follows from the two; the id says what they are.
+    static func own(shell: UInt32, light: UInt32, finish: Finish) -> ConsoleTheme {
+        var hue: CGFloat = 0, strength: CGFloat = 0, bright: CGFloat = 0
+        UIColor(red: CGFloat(light >> 16 & 255) / 255, green: CGFloat(light >> 8 & 255) / 255, blue: CGFloat(light & 255) / 255, alpha: 1)
+            .getHue(&hue, saturation: &strength, brightness: &bright, alpha: nil)
+        func like(_ turn: CGFloat, _ b: CGFloat) -> UInt32 {
+            UIColor(hue: (hue + turn + 1).truncatingRemainder(dividingBy: 1), saturation: strength, brightness: b, alpha: 1).hex
+        }
+        let r = Double(shell >> 16 & 255), g = Double(shell >> 8 & 255), b = Double(shell & 255)
+        let pale = (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.55 && finish != .clear
+        return ConsoleTheme(id: String(format: "own-%06X-%06X-%d", shell, light, finish.rawValue), name: "Your own", shell: shell, finish: finish,
+                            light: light, left: like(-0.05, max(0.7, bright)), right: like(0.07, max(0.85, bright)), ink: pale ? like(0, 0.32) : nil)
+    }
+    var isOwn: Bool { id.hasPrefix("own-") }
+    static func named(_ id: String) -> ConsoleTheme? {
+        if let known = all.first(where: { $0.id == id }) { return known }
+        let parts = id.split(separator: "-")
+        guard parts.count == 4, parts[0] == "own", let shell = UInt32(parts[1], radix: 16), let light = UInt32(parts[2], radix: 16),
+              let number = Int(parts[3]), let finish = Finish(rawValue: number) else { return nil }
+        return own(shell: shell, light: light, finish: finish)
+    }
+
+    var surface: String { Self.name(of: finish) }
+    static func name(of finish: Finish) -> String {
         switch finish {
         case .plain: return "Matte"
         case .satin: return "Satin"
@@ -62,6 +85,16 @@ struct ConsoleTheme: Identifiable, Equatable {
         }
         return ThemeLook(shell: shell, light: light, wallLeft: left, wallRight: right, ink: ink ?? 0,
                          plain: share.0, metal: share.1, clear: share.2, pale: ink != nil)
+    }
+}
+
+extension UIColor {
+    /// 0xRRGGBB
+    var hex: UInt32 {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+        getRed(&r, green: &g, blue: &b, alpha: nil)
+        func part(_ v: CGFloat) -> UInt32 { UInt32(max(0, min(255, (v * 255).rounded()))) }
+        return part(r) << 16 | part(g) << 8 | part(b)
     }
 }
 
@@ -98,7 +131,7 @@ final class ThemeStore: ObservableObject {
 
     private init() {
         let id = UserDefaults.standard.string(forKey: Self.key) ?? ""
-        current = ConsoleTheme.all.first { $0.id == id } ?? .original
+        current = ConsoleTheme.named(id) ?? .original
         paint()
     }
 
@@ -194,6 +227,25 @@ struct ThemeScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 preview
+                NavigationLink { OwnThemeView() } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "paintpalette").font(.title3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Make your own").font(.body.weight(.semibold))
+                            Text("Any color for the console and for its lights").font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        if store.current.isOwn {
+                            Circle().fill(Color(hex: store.current.shell)).frame(width: 24, height: 24)
+                                .overlay { Circle().strokeBorder(Color(hex: store.current.light), lineWidth: 3) }
+                        }
+                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                    }
+                    .padding(14)
+                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
                 LazyVGrid(columns: columns, spacing: 16) {
                     ForEach(ConsoleTheme.all) { tile($0) }
                 }
@@ -265,4 +317,45 @@ struct ThemeScreen: View {
         }
         return out
     }()
+}
+
+/// The player's own colours.
+struct OwnThemeView: View {
+    @ObservedObject var store = ThemeStore.shared
+    @State private var shell = Color(hex: 0x26262F)
+    @State private var light = Color(hex: 0x7A35FF)
+    @State private var finish = ConsoleTheme.Finish.plain
+    @State private var ready = false
+
+    private var made: ConsoleTheme { .own(shell: UIColor(shell).hex, light: UIColor(light).hex, finish: finish) }
+
+    var body: some View {
+        Form {
+            Section {
+                ColorPicker("Console and controller", selection: $shell, supportsOpacity: false)
+                Picker("Surface", selection: $finish) {
+                    ForEach(ConsoleTheme.Finish.allCases, id: \.self) { Text(ConsoleTheme.name(of: $0)).tag($0) }
+                }
+                ColorPicker("Lights", selection: $light, supportsOpacity: false)
+            } footer: { Text("The room's light, the buttons on the screen and the glow in the menus follow the lights.") }
+            Section {
+                Button { store.choose(made) } label: {
+                    HStack {
+                        Text(made == store.current ? "This is what you have" : "Paint it")
+                        Spacer()
+                        if store.painting { ProgressView() }
+                    }
+                }
+                .disabled(made == store.current)
+            } footer: { Text("Painting every picture takes a few seconds. You can go on meanwhile.") }
+        }
+        .navigationTitle("Your own color")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 76) }
+        .onAppear {
+            guard !ready else { return }
+            ready = true
+            shell = Color(hex: store.current.shell); light = Color(hex: store.current.light); finish = store.current.finish
+        }
+    }
 }

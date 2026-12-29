@@ -8,9 +8,19 @@ namespace ps2 {
 
 void DualShock2::reset() { *this = DualShock2(); }
 
+int32_t DualShock2::motorsOf(const uint8_t* cmd, size_t size) const {
+    if (size < 2 || cmd[1] != 0x42 || config_) return -1;
+    int32_t v = 0;
+    for (size_t i = 0; i < 6 && 3 + i < size; ++i) {
+        if (motors_[i] == 0) v |= (cmd[3 + i] & 1) << 8; else if (motors_[i] == 1) v |= cmd[3 + i];
+    }
+    return v;
+}
+
 uint8_t DualShock2::mode() const { return !analog_ ? 0x41 : (mask_ & 0x3FFC0u) ? 0x79 : 0x73; }
 
-void DualShock2::packet(const uint8_t* cmd, size_t size, uint8_t* reply, size_t replySize, uint32_t buttons, uint32_t sticks) {
+void DualShock2::packet(const uint8_t* cmd, size_t size, uint8_t* reply, size_t replySize, uint32_t buttons, uint32_t sticks,
+                        const uint8_t* presses) {
     uint8_t out[21];
     std::memset(out, 0, sizeof out);
     auto in = [&](size_t i) -> uint8_t { return i < size ? cmd[i] : 0; };
@@ -26,7 +36,7 @@ void DualShock2::packet(const uint8_t* cmd, size_t size, uint8_t* reply, size_t 
         out[3] = static_cast<uint8_t>(~buttons); out[4] = static_cast<uint8_t>(~buttons >> 8);
         for (int i = 0; i < 4; ++i) out[5 + i] = static_cast<uint8_t>(sticks >> (8 * i));
         static constexpr int order[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};   // right left up down, shapes, L1 R1 L2 R2
-        for (int i = 0; i < 12; ++i) out[9 + i] = (buttons >> order[i] & 1) ? 0xFF : 0;
+        for (int i = 0; i < 12; ++i) out[9 + i] = !(buttons >> order[i] & 1) ? 0 : presses ? presses[i] : 0xFF;
     };
     if (command == 0x42) {                                      // read the buttons (bytes 3 and on drive the motors)
         poll();
@@ -86,7 +96,12 @@ void Sio2::transfer() {
         uint32_t buttons = 0, sticks = 0x80808080u;
         // There is no multitap or remote control. What isn't there leaves the line high.
         const bool there = send && cmd[0] == 0x01 && port < 2 && readPad && readPad(static_cast<int>(port), buttons, sticks);
-        if (there) pads_[port].packet(cmd.data(), cmd.size(), reply.data(), reply.size(), buttons, sticks);
+        if (there) {
+            uint8_t presses[12];
+            if (readPresses) readPresses(static_cast<int>(port), presses);
+            if (const int32_t v = pads_[port].motorsOf(cmd.data(), cmd.size()); v >= 0 && motors) motors(static_cast<int>(port), static_cast<uint32_t>(v));
+            pads_[port].packet(cmd.data(), cmd.size(), reply.data(), reply.size(), buttons, sticks, readPresses ? presses : nullptr);
+        }
         else if (send && cmd[0] == 0x81 && port >= 2 && cardFile) {
             RawCard& card = cards[port - 2];
             card.insert(cardFile(static_cast<int>(port) - 2));

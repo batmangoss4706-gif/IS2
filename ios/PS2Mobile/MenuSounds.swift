@@ -8,7 +8,8 @@ final class MenuSounds {
         case channel = "MenuChannel", sad = "MenuSad"
         case put = "MenuPut", turn = "MenuTurn", start = "MenuStart", disc = "MenuDisc", plug = "MenuPlug", unplug = "MenuUnplug"
     }
-    static let key = "menuSounds"
+    static let key = "menuSounds", volumeKey = "menuVolume"
+    private static var volume: Float { Float(UserDefaults.standard.object(forKey: volumeKey) as? Double ?? 1) }
     static var on: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
 
     private static let shared = MenuSounds()
@@ -52,6 +53,7 @@ final class MenuSounds {
         let player = all.first { !$0.isPlaying } ?? all[turn % all.count]
         turn += 1
         player.currentTime = 0
+        player.volume = Self.volume
         player.play()
     }
 }

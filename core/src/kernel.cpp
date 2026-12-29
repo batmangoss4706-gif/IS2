@@ -47,6 +47,7 @@ void System::resetKernel(bool keepIop) {
     alarmIrqs_ = 0;
     alarmRoutine_ = 0;
     for (Pad& p : pads_) p = Pad{};
+    stopMotors();
     padStatBuf_ = 0; padFrame_ = 0;
     if (!keepIop) {                     // a new machine, not just a new program
         gsImr_ = 0x7F00; gsCsr_ = 0;
@@ -1076,13 +1077,17 @@ void System::setupIopKernel() {
     if (const char* real = std::getenv("PS2_DISC_REAL"); real && *real == '1') drive_.likeConsole = true;    // for tests
     if (const char* own = std::getenv("PS2_REAL_PADMAN"); own && *own == '1') padDriver_ = 1;            // for tests
     iopk_->drive.likeConsole = drive_.likeConsole;
+    iopk_->setFieldCycles(static_cast<uint32_t>(cyclesPerFrame() / 8));
     iopk_->dualLayer = iso_ && iso_->dualLayer();
-    iopk_->sio2.readPad = [this](int port, uint32_t& buttons, uint32_t& sticks) {      // one DualShock 2, in port 1
-        buttons = padState.load(std::memory_order_relaxed) & 0xFFFF;
-        sticks = padAnalog.load(std::memory_order_relaxed);
-        return port == 0;
+    iopk_->sio2.readPad = [this](int port, uint32_t& buttons, uint32_t& sticks) {
+        buttons = padButtons(port);
+        sticks = padSticks(port);
+        return padThere(port);
     };
+    iopk_->sio2.readPresses = [this](int port, uint8_t* out) { padPresses(port, out); };
+    iopk_->sio2.motors = [this](int port, uint32_t v) { padMotors[port].store(v, std::memory_order_relaxed); };
     iopk_->sio2.cardFile = [this](int slot) { return memcards.rawFile(slot); };
+    memcards.onInsert = [this](int slot) { if (iopk_) iopk_->sio2.cards[slot & 1].renew(); };
     // Games may load their drivers under any file name, or from memory: go by the name inside.
     iopk_->hostProvides = [this](const std::string& name, uint32_t version) {
         static const char* const kBuiltIn[] = {
@@ -1148,14 +1153,23 @@ const System::IopService& System::iopService(uint32_t sid) {
     return iopServices_.back();
 }
 
+void System::padPresses(int port, uint8_t out[12]) const {
+    static constexpr int order[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};      // right left up down, shapes, L1 R1 L2 R2
+    const uint32_t buttons = padButtons(port);
+    for (int i = 0; i < 12; ++i) {
+        const uint8_t v = padPressure[port][order[i]].load(std::memory_order_relaxed);
+        out[i] = !(buttons >> order[i] & 1) ? 0 : v ? v : 0xFF;
+    }
+}
+
 // High-level versions of the IOP services games use during start-up.
 // Controllers: like PADMAN on the IOP, write each open port's state into its EE
 // buffer once per frame (two 128-byte halves, the newer one has the larger frame).
 void System::padUpdate() {
     ++padFrame_;
-    const uint32_t buttons = padState.load(std::memory_order_relaxed) & 0xFFFF;
     for (int port = 0; port < 2; ++port) {
         Pad& p = pads_[port];
+        const uint32_t buttons = padButtons(port);
         for (const uint32_t area : p.tapArea) if (area) {                 // a multitap's slots: nothing there
             const uint32_t block = p.old ? 64 : 128, base = area + ((padFrame_ & 1) ? block : 0);
             for (uint32_t i = 0; i < block; i += 4) bus_.write32(base + i, 0);
@@ -1164,17 +1178,16 @@ void System::padUpdate() {
         if (!p.open || !p.area) continue;
         const uint32_t block = p.old ? 64 : 128, base = p.area + ((padFrame_ & 1) ? block : 0);
         for (uint32_t i = 0; i < block; i += 4) bus_.write32(base + i, 0);
-        const bool connected = port == 0;               // one DualShock 2 in port 1
+        const bool connected = padThere(port);
+        if (!connected) p.analog = p.pressure = false;                    // whatever is plugged in next starts afresh
         uint8_t data[32];
         std::memset(data, 0xFF, sizeof data);
         const uint8_t mode = !p.analog ? 0x41 : p.pressure ? 0x79 : 0x73;
         data[0] = 0; data[1] = mode;
         data[2] = static_cast<uint8_t>(~buttons); data[3] = static_cast<uint8_t>(~buttons >> 8);
-        const uint32_t sticks = padAnalog.load(std::memory_order_relaxed);
+        const uint32_t sticks = padSticks(port);
         for (int i = 0; i < 4; ++i) data[4 + i] = static_cast<uint8_t>(sticks >> (8 * i));
-        static const uint32_t kPressOrder[12] = {1u << 5, 1u << 7, 1u << 4, 1u << 6, 1u << 12, 1u << 13,
-                                                 1u << 14, 1u << 15, 1u << 10, 1u << 11, 1u << 8, 1u << 9};
-        for (int i = 0; i < 12; ++i) data[8 + i] = (buttons & kPressOrder[i]) ? 0xFF : 0x00;
+        padPresses(port, data + 8);
         const uint32_t length = 2 + (mode & 0xF) * 2;
         if (p.old) {                                                     // { frame, state, request state, ok, -, data[32], length, ... }
             for (int i = 0; i < 32; ++i) bus_.write8(base + 8 + i, data[i]);
@@ -1216,7 +1229,7 @@ void System::padUpdate() {
         const uint32_t base = padStatBuf_ + ((padFrame_ & 1) ? 128 : 0);
         bus_.write32(base, padFrame_);
         bus_.write32(base + 4, pads_[0].open ? 1 : 0);
-        bus_.write32(base + 8, 0);
+        bus_.write32(base + 8, pads_[1].open && padThere(1) ? 1 : 0);
     }
 }
 
@@ -1573,6 +1586,15 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             pads_[port].lock = static_cast<uint8_t>(payload32(16));
             result(1);
             return true;
+        case 0x07: {                                    // the motors: what goes into the bytes of a poll that drive them
+            uint32_t v = 0;
+            for (int i = 0; i < 6; ++i) {
+                const uint8_t to = pads_[port].align[i], b = static_cast<uint8_t>(payload32(12 + (i & 4)) >> (8 * (i & 3)));
+                if (to == 0) v |= (b & 1u) << 8; else if (to == 1) v |= b;
+            }
+            padMotors[port].store(padThere(port) ? v : 0, std::memory_order_relaxed);
+            result(1);
+            return true; }
         case 0x08:                                      // which byte of a poll drives which motor
             for (int i = 0; i < 6; ++i) pads_[port].align[i] = static_cast<uint8_t>(payload32(12 + (i & 4)) >> (8 * (i & 3)));
             result(1);
@@ -1591,9 +1613,10 @@ bool System::iopRpcCall(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvS
             return true; }
         case 0x0C: result(2); return true;              // ports
         case 0x0D: result(1); return true;              // slots per port
-        case 0x0E: pads_[port].open = false; result(1); return true;   // close
+        case 0x0E: pads_[port].open = false; padMotors[port].store(0, std::memory_order_relaxed); result(1); return true;   // close
         case 0x0F:                                      // end: nothing is written to the EE any more
             for (Pad& p : pads_) p = Pad{};
+            stopMotors();
             padStatBuf_ = 0;
             result(1);
             return true;
@@ -1752,6 +1775,7 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         // The picture signal starts afresh, with the first field. Games count on it: Budokai Tenkaichi 3 picks the
         // picture its movies are written to by the field right after this; the wrong one, and it is the one shown.
         gsCrt_[0] = arg(0); gsCrt_[1] = arg(1); gsCrt_[2] = arg(2);
+        if (iopk_) iopk_->setFieldCycles(static_cast<uint32_t>(cyclesPerFrame() / 8));
         gsCsr_ &= ~(1ull << 13);
         break;
 

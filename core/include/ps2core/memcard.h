@@ -29,7 +29,9 @@ public:
         slotPresent[slot] = !folder.empty();
         infoSeen_[slot] = false;
         curDir_[slot] = "/";
+        if (onInsert) onInsert(slot);
     }
+    std::function<void(int slot)> onInsert;     // optional
     // The same card for games with a card driver of their own (rawcard.h): one file in its folder.
     std::string rawFile(int slot) const;
     bool changedSince[2] = {false, false};  // set by loading a state: not the card it was made with any more

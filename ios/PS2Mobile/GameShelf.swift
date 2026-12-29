@@ -327,6 +327,7 @@ struct RoomView: View {
     let open: (EmulatorModel.Game, CGRect) -> Void
     let chooseCover: (EmulatorModel.Game) -> Void
     let remove: (EmulatorModel.Game) -> Void
+    @State private var slides: [UIImage] = []
 
     static let pan = Animation.timingCurve(0.5, 0, 0.15, 1, duration: 0.95)
 
@@ -405,7 +406,11 @@ struct RoomView: View {
                 .frame(width: w, height: reach)
                 .blendMode(.plusLighter)
             }
-            TubePicture(shot: GameArt.shot(featured.id), maskName: wide ? "TubeWide.png" : "Tube.png", room: GameArt.bundled(side.room), tube: tv, stand: stand, away: away, channel: channel)
+            TubePicture(shot: GameArt.shot(featured.id), maskName: wide ? "TubeWide.png" : "Tube.png", room: GameArt.bundled(side.room), tube: tv, stand: stand, away: away, channel: channel, slides: slides)
+                .task(id: featured.id) {
+                    slides = []
+                    slides = await model.tvPictures(of: featured)
+                }
                 .frame(width: tv.width * w, height: tv.height * h)
                 .offset(x: tv.minX * w, y: tv.minY * h)
         }

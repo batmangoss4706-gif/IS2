@@ -27,12 +27,9 @@ enum Keepsake: Int, CaseIterable {
     // MARK: Which one
 
     private static let store = "keepsakes"
-    private static func key(_ state: EmulatorModel.SavedState) -> String {
-        state.file.deletingLastPathComponent().lastPathComponent + "/" + state.file.lastPathComponent
-    }
     /// Chosen by the player, or else one that follows from the file's name: always the same.
     static func of(_ state: EmulatorModel.SavedState) -> Keepsake {
-        let file = key(state)
+        let file = state.key
         if let all = UserDefaults.standard.dictionary(forKey: store) as? [String: Int], let number = all[file], let one = Keepsake(rawValue: number) { return one }
         var sum: UInt32 = 2_166_136_261
         for byte in file.utf8 { sum = (sum ^ UInt32(byte)) &* 16_777_619 }
@@ -40,7 +37,7 @@ enum Keepsake: Int, CaseIterable {
     }
     static func choose(_ one: Keepsake?, for state: EmulatorModel.SavedState) {
         var all = UserDefaults.standard.dictionary(forKey: store) as? [String: Int] ?? [:]
-        all[key(state)] = one?.rawValue
+        all[state.key] = one?.rawValue
         UserDefaults.standard.set(all, forKey: store)
     }
 
@@ -147,6 +144,8 @@ struct StatesView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var chosen: EmulatorModel.SavedState?
     @State private var deleting = false
+    @State private var renaming = false
+    @State private var newName = ""
     /// Goes up when another keepsake was chosen.
     @State private var swaps = 0
     /// What the controller is at: 0 is "Save this moment", if there is that.
@@ -172,6 +171,11 @@ struct StatesView: View {
             .interactiveDismissDisabled(model.stateBusy)
             .onAppear { model.refreshStates(game) }
             .onReceive(MenuPad.shared.sheet) { pressed($0) }
+            .alert("Name this save", isPresented: $renaming, presenting: chosen) { state in
+                TextField("Before the boss", text: $newName)
+                Button("Save") { if let new = model.rename(state, to: newName, of: game) { chosen = new } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in Text("Leave it empty to go back to the date.") }
             .alert("Save states", isPresented: Binding(get: { model.stateNote != nil }, set: { if !$0 { model.stateNote = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(model.stateNote ?? "") }
@@ -192,7 +196,7 @@ struct StatesView: View {
                         .foregroundStyle(.primary)
                         .listRowBackground(shade(padded && spot == i + lead))
                         .swipeActions {
-                            Button { open(state, deleting: true) } label: { Label("Delete", systemImage: "trash") }.tint(.red)
+                            if !model.isLocked(state) { Button { open(state, deleting: true) } label: { Label("Delete", systemImage: "trash") }.tint(.red) }
                         }
                         .id(state.id)
                 }
@@ -217,6 +221,11 @@ struct StatesView: View {
         deleting = false
     }
     private func ask() { deleting = true; MenuSounds.play(.sad) }
+    private func lock(_ state: EmulatorModel.SavedState) {
+        let on = !model.isLocked(state)
+        model.setLocked(state, on)
+        MenuSounds.play(on ? .put : .pull)
+    }
     private func spare() { deleting = false; MenuSounds.play(.pull) }
     private func delete(_ state: EmulatorModel.SavedState) {
         withAnimation(.easeOut(duration: 0.18)) { chosen = nil }
@@ -238,7 +247,8 @@ struct StatesView: View {
             guard first, press.take() else { return }
             switch press.key {
             case .select: if deleting { spare() } else { load(state) }
-            case .turn: if deleting { delete(state) } else { ask() }
+            case .turn: if deleting { delete(state) } else if model.isLocked(state) { MenuSounds.play(.end) } else { ask() }
+            case .star: if !deleting { lock(state) }
             case .back: if deleting { spare() } else { shut() }
             default: break
             }
@@ -261,12 +271,13 @@ struct StatesView: View {
         return HStack(spacing: 14) {
             shot(state).frame(width: 112, height: 84).clipShape(RoundedRectangle(cornerRadius: 8))
             VStack(alignment: .leading, spacing: 3) {
-                if let note = state.note { Text(note) }
-                Text(state.date.formatted(date: .abbreviated, time: .shortened)).font(state.note == nil ? .body : .caption)
-                    .foregroundStyle(state.note == nil ? Color.primary : Color.secondary)
+                if let name = state.name { Text(name).lineLimit(2) }
+                Text(state.date.formatted(date: .abbreviated, time: .shortened)).font(state.name == nil ? .body : .caption)
+                    .foregroundStyle(state.name == nil ? Color.primary : Color.secondary)
                 Text(ByteCountFormatter.string(fromByteCount: state.size, countStyle: .file)).font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
+            if model.isLocked(state) { Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary) }
             if let thing = Keepsake.of(state).still { Image(uiImage: thing).resizable().frame(width: 58, height: 58).accessibilityHidden(true) }
         }
         .contentShape(Rectangle())
@@ -318,7 +329,7 @@ struct StatesView: View {
     }
 
     private func words(_ state: EmulatorModel.SavedState) -> some View {
-        let title: String = deleting ? "Delete this save?" : (state.note ?? "Go back to this moment?")
+        let title: String = deleting ? "Delete this save?" : (state.name ?? "Go back to this moment?")
         var text: String = deleting ? "It can't be brought back." : state.date.formatted(date: .abbreviated, time: .shortened)
         if current && !deleting { text += "\nLoading loses what you did since you last saved." }
         return VStack(spacing: 4) {
@@ -329,14 +340,18 @@ struct StatesView: View {
     }
 
     @ViewBuilder private func choices(_ state: EmulatorModel.SavedState) -> some View {
-        let signs = MenuPad.shared.signs
+        let signs = MenuPad.shared.signs, locked = model.isLocked(state)
         if deleting {
             big("Keep it", signs.select, white: true) { spare() }
             big("Delete", signs.turn, white: false, tint: .red) { delete(state) }
         } else {
             big("Load", signs.select, white: true) { load(state) }
-            if current && state.note == nil { big("Save over it", nil, white: false) { chosen = nil; model.saveState(game, over: state) } }
-            big("Delete", signs.turn, white: false, tint: .red) { ask() }
+            if current && state.note == nil && !locked { big("Save over it", nil, white: false) { chosen = nil; model.saveState(game, over: state) } }
+            HStack(spacing: 10) {
+                if state.note == nil { big("Rename", nil, white: false) { newName = state.called ?? ""; renaming = true } }
+                big(locked ? "Unlock" : "Lock", signs.star, white: false) { lock(state) }
+            }
+            if !locked { big("Delete", signs.turn, white: false, tint: .red) { ask() } }
         }
     }
 

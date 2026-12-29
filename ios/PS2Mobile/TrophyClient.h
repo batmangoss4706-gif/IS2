@@ -19,6 +19,8 @@ typedef void (^TrophyAnswer)(NSData *_Nullable json, NSString *why);
 - (void)startDisc:(NSString *)number;
 - (void)stopDisc;
 - (nullable NSData *)runningGame;
+/// Where the player is in it ("Racing in San Diego"), or "".
+- (NSString *)whereInGame;
 /// About once a second while no game runs.
 - (void)idle;
 

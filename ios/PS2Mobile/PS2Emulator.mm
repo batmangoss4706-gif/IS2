@@ -90,7 +90,9 @@ using ps2::AudioRing;
     std::shared_ptr<AudioRing> _audio;
     AVAudioEngine *_engine;
     std::atomic<bool> _stopFlag;
-    std::atomic<uint32_t> _held, _tapped;        // buttons down now; pressed since the last vblank
+    std::atomic<uint32_t> _held[2], _tapped[2];  // by controller: buttons down now; pressed since the last vblank
+    std::atomic<uint8_t> _pressure[2][16];
+    uint32_t _motors[2];                         // what the motors were last told (the emulator's thread, or nobody runs)
     std::atomic<double> _mips, _fps, _speed;
     std::atomic<double> _pEe, _pVu, _pGs, _pIop, _pWait;
     NSThread *_thread;
@@ -112,7 +114,7 @@ using ps2::AudioRing;
 
 - (instancetype)init {
     if ((self = [super init])) {
-        self.analog = 0x80808080u;   // sticks centred
+        self.analog = self.analog2 = 0x80808080u;   // sticks centred
         _display = [[GameDisplay alloc] initWithFrame:CGRectZero];
         // Memory card saves live in the app's Documents folder (visible in the Files app).
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -172,10 +174,17 @@ using ps2::AudioRing;
     };
 }
 
-- (uint32_t)buttons { return _held.load(); }
+- (uint32_t)buttons2 { return _held[1].load(); }
+- (void)setButtons2:(uint32_t)now {
+    const uint32_t before = _held[1].exchange(now);
+    if (now & ~before) _tapped[1].fetch_or(now & ~before);
+}
+- (void)setPressure:(uint8_t)pressure ofButton:(int)bit port:(int)port { _pressure[port & 1][bit & 15].store(pressure, std::memory_order_relaxed); }
+
+- (uint32_t)buttons { return _held[0].load(); }
 - (void)setButtons:(uint32_t)now {
-    const uint32_t before = _held.exchange(now);
-    if (now & ~before) _tapped.fetch_or(now & ~before);
+    const uint32_t before = _held[0].exchange(now);
+    if (now & ~before) _tapped[0].fetch_or(now & ~before);
     // (In the log, so that a report shows whether a game that waits for a button got it.)
     if (now != before && _sys && self.running && _pressLines.fetch_add(1) < 600) {
         static const char *const names[16] = {"select", "L3", "R3", "start", "up", "right", "down", "left",
@@ -520,6 +529,13 @@ static BOOL StateError(NSError **error, const std::string &why) {
     _stopFlag = true;
     while (_thread && !_thread.finished) usleep(1000);
     _thread = nil;
+    for (int port = 0; port < 2; ++port) [self motorsOf:port are:0];
+}
+
+- (void)motorsOf:(int)port are:(uint32_t)now {
+    if (now == _motors[port]) return;
+    _motors[port] = now;
+    if (self.motorHandler) self.motorHandler(port, (int)(now & 0xFF), (now & 0x100) != 0);
 }
 
 - (void)runLoop {
@@ -527,7 +543,6 @@ static BOOL StateError(NSError **error, const std::string &why) {
     using Clock = std::chrono::steady_clock;
     TrophyClient *trophyClient = self.trophies;        // (kept as long as this thread runs)
     ps2::Achievements *const trophies = static_cast<ps2::Achievements *>(trophyClient.core);
-    const auto frameTime = std::chrono::microseconds(16667); // 60 Hz
     auto nextFrame = Clock::now();
     auto statTime = Clock::now();
     uint64_t statCount = _sys->instructionCount();
@@ -550,7 +565,7 @@ static BOOL StateError(NSError **error, const std::string &why) {
     double gpuShare = 0, gsShare = 0, gsBusy0 = _sys->hostTimes().gs, gpuBusy0 = _sys->gpuBusySeconds(), filter0 = _display.gpuSeconds; auto gpuTime = Clock::now();
     uint64_t energy0 = 0; double filterStat = filter0, all0 = 0, fast0 = 0;
     int coolFor = 0;                                   // seconds since the phone was last hot
-    uint32_t tapBits = 0; int tapLeft = 0;             // short presses being held a little longer
+    uint32_t tapBits[2] = {}; int tapLeft[2] = {};     // short presses being held a little longer
     double mhzLow = 0, mhzHigh = 0;                    // this thread's core, measured a few times a second
 
     while (!_stopFlag) {
@@ -592,14 +607,20 @@ static BOOL StateError(NSError **error, const std::string &why) {
             _gpuActive = _sys->gpuOn();
             // The game reads the pad once per game frame (two vblanks or more): keep every press
             // up for three, even if the finger is gone already.
-            if (const uint32_t fresh = _tapped.exchange(0)) { tapBits |= fresh; tapLeft = 3; }
-            _sys->padState = _held.load() | tapBits;
-            if (tapLeft > 0 && --tapLeft == 0) tapBits = 0;
+            for (int i = 0; i < 2; ++i) {
+                if (const uint32_t fresh = _tapped[i].exchange(0)) { tapBits[i] |= fresh; tapLeft[i] = 3; }
+                (i ? _sys->pad2State : _sys->padState) = _held[i].load() | tapBits[i];
+                if (tapLeft[i] > 0 && --tapLeft[i] == 0) tapBits[i] = 0;
+                for (int b = 0; b < 16; ++b) _sys->padPressure[i][b].store(_pressure[i][b].load(std::memory_order_relaxed), std::memory_order_relaxed);
+            }
             _sys->padAnalog = self.analog;
+            _sys->pad2Analog = self.analog2;
+            _sys->pad2Connected = (bool)self.secondPad;
             _shownVblank.store(_sys->vblankCount(), std::memory_order_relaxed);
             const auto runStart = Clock::now();
             ps2::StopReason r = _sys->runFrame();
             busy += std::chrono::duration<double>(Clock::now() - runStart).count();
+            for (int i = 0; i < 2; ++i) [self motorsOf:i are:_sys->padMotors[i].load(std::memory_order_relaxed)];
             if (_sys->vblankCount() % 12 == 0) {
                 const double mhz = CoreMHz();
                 mhzLow = mhzLow > 0 ? std::min(mhzLow, mhz) : mhz;
@@ -630,7 +651,7 @@ static BOOL StateError(NSError **error, const std::string &why) {
                 statCount = count;
                 const uint64_t frames = _newPictures, vbl = _sys->vblankCount();
                 _fps = (frames - statFrames) / secs;
-                _speed = (vbl - statVblanks) / secs / 59.94 * 100.0;
+                _speed = (vbl - statVblanks) / secs / _sys->fieldRate() * 100.0;
                 statFrames = frames;
                 statVblanks = vbl;
                 statTime = now;
@@ -731,7 +752,7 @@ static BOOL StateError(NSError **error, const std::string &why) {
                 // Work comes in lumps (a game frame spans two vblanks, and some are heavier), so
                 // being late now and then is made up for by the next light one. Only a delay of
                 // more than a few vblanks is written off.
-                nextFrame += frameTime;
+                nextFrame += std::chrono::microseconds(_sys->pal() ? 20000 : 16667);    // European pictures come 50 times a second
                 now = Clock::now();
                 const auto ht = _sys->hostTimes();
                 drawWait += ((ht.wait + ht.disp - lastWait) - drawWait) * 0.15;

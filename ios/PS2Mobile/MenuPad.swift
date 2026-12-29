@@ -28,6 +28,8 @@ final class MenuPad: ObservableObject {
     let menu = PassthroughSubject<Press, Never>()
     /// The same for a sheet that lies over it.
     let sheet = PassthroughSubject<Press, Never>()
+    /// The same for the pause screen over a game.
+    let pause = PassthroughSubject<Press, Never>()
     /// The right stick, sideways: degrees to turn a box by, sixty times a second while it is pushed.
     let spin = PassthroughSubject<CGFloat, Never>()
 
@@ -205,7 +207,7 @@ struct ControllerBubble: View {
                         .shadow(color: ThemeStore.glow, radius: 7)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(notice.name).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                        Text(notice.on ? "Connected" : "Disconnected").font(.system(size: 12, weight: .medium)).opacity(0.78)
+                        Text(!notice.on ? "Disconnected" : notice.player.map { "Connected, player \($0)" } ?? "Connected").font(.system(size: 12, weight: .medium)).opacity(0.78)
                     }
                     .foregroundStyle(.white)
                     .shadow(color: .black.opacity(0.35), radius: 2)

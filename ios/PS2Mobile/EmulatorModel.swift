@@ -13,7 +13,7 @@ final class EmulatorModel: ObservableObject {
     @Published var status = ""
     @Published var controllerName: String?
     /// A controller has just come or gone: shown at the top for a moment.
-    struct ControllerNotice: Identifiable, Equatable { let id = UUID(); let name: String; let on: Bool }
+    struct ControllerNotice: Identifiable, Equatable { let id = UUID(); let name: String; let on: Bool; let player: Int? }
     @Published private(set) var controllerNotice: ControllerNotice?
     private var attached: Set<ObjectIdentifier> = []
     private var fromMenu: PadButtons = []
@@ -50,6 +50,23 @@ final class EmulatorModel: ObservableObject {
         emulator.display.smooth = s.smoothPicture
         emulator.display.filterAmount = Float(s.retroAmount)
         emulator.display.filter = Int32(s.retroLook)
+        Rumble.shared.set(strength: s.vibration)
+        if controls != s.controls { controls = s.controls; pushAnalog() }
+    }
+    /// How a real controller's buttons and sticks count in the game that is on.
+    private var controls = ControlSettings()
+    /// (`game` nil: for every game.)
+    func ownControls(_ game: Game?) -> ControlSettings? { game.flatMap { ownSettings($0).controls } }
+    func setControls(_ new: ControlSettings?, for game: Game?) {
+        if let game {
+            var own = ownSettings(game)
+            own.controls = new
+            setOwn(own, for: game)
+        } else {
+            objectWillChange.send()
+            ControlSettings.general = new ?? ControlSettings()
+            applySettings()
+        }
     }
     /// A game's own settings are being looked at.
     @Published var showingSettings: Game?
@@ -78,6 +95,12 @@ final class EmulatorModel: ObservableObject {
 
     var touchButtons: PadButtons = [] { didSet { pushButtons() } }
     private var controllerButtons: PadButtons = [] { didSet { pushButtons() } }
+    /// The controllers there are, in the order they came: the first one is player 1's and works the menu.
+    private var pads: [GCController] = []
+    /// Two can play: with a second controller, or with one and the touch controls (then `touchFirst` says who is who).
+    @Published private(set) var twoPlayers = false
+    @Published private(set) var padCount = 0
+    @Published private(set) var touchFirst = false
     /// On-screen sticks, -1...1 (y up). nil while not touched.
     var touchStick: CGPoint? { didSet { if touchStick != oldValue { pushAnalog() } } }
     var touchRightStick: CGPoint? { didSet { if touchRightStick != oldValue { pushAnalog() } } }
@@ -85,6 +108,7 @@ final class EmulatorModel: ObservableObject {
 
     init() {
         emulator.trophies = trophies.client
+        emulator.motorHandler = { port, big, small in Rumble.shared.set(port: Int(port), big: Int(big), small: small) }
         emulator.firstPictureHandler = { [weak self] in self?.hasPicture = true }
         emulator.logHandler = { [weak self] text in self?.appendLog(text) }
         emulator.stoppedHandler = { [weak self] reason in
@@ -116,6 +140,7 @@ final class EmulatorModel: ObservableObject {
         setUpMemoryCards()
         loadLibrary()
         loadShelves()
+        loadLog()
         refreshKept()
         // While this is being told, iOS still lets the app use the graphics chip: the last chance to keep the game.
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
@@ -251,6 +276,7 @@ final class EmulatorModel: ObservableObject {
     }
 
     func deleteMemoryCard(_ name: String) {
+        CardBackups.make(of: name, in: memoryCardFolder)          // (it can be brought back for a while)
         for slot in 0..<2 where slotCards[slot] == name { insert("", slot: slot) }
         try? FileManager.default.removeItem(at: memoryCardFolder.appendingPathComponent(name))
         refreshMemoryCards()
@@ -261,8 +287,21 @@ final class EmulatorModel: ObservableObject {
         guard !clean.isEmpty, clean != name, !memoryCards.contains(clean) else { return }
         try? FileManager.default.moveItem(at: memoryCardFolder.appendingPathComponent(name),
                                           to: memoryCardFolder.appendingPathComponent(clean))
+        CardBackups.rename(name, to: clean)
         refreshMemoryCards()
         for slot in 0..<2 where slotCards[slot] == name { insert(clean, slot: slot) }
+    }
+
+    /// What is on a card was changed from here: a game that is on sees it as taken out and put in again.
+    func cardChanged(_ name: String) {
+        refreshMemoryCards()
+        for slot in 0..<2 where slotCards[slot] == name { insert(name, slot: slot) }
+    }
+    /// Puts a copy of a card back; what is on it now is kept as a copy too. Returns why it didn't work.
+    func restore(_ backup: CardBackups.Backup) -> String? {
+        let trouble = CardBackups.restore(backup, in: memoryCardFolder)
+        cardChanged(backup.card)
+        return trouble
     }
 
     // MARK: Game library
@@ -289,6 +328,10 @@ final class EmulatorModel: ObservableObject {
         var shelves: [UUID]?
         /// What is different for this game alone.
         var settings: GameSettings?
+        var status: GameStatus?
+        var finished: Date?
+        /// Where the player was when they left ("Racing in San Diego"), if its achievements come with that.
+        var place: String?
 
         /// The file's name without the usual tags: "Game (USA) [v1]" -> "Game".
         var name: String {
@@ -336,6 +379,7 @@ final class EmulatorModel: ObservableObject {
     var rows: [ShelfRow] {
         var list: [ShelfRow] = [.all]
         if library.contains(where: { $0.favorite == true }) { list.append(.favorites) }
+        for status in GameStatus.allCases where library.contains(where: { $0.status == status }) { list.append(.status(status)) }
         for shelf in shelves where library.contains(where: { $0.shelves?.contains(shelf.id) == true }) { list.append(.own(shelf.id)) }
         return list
     }
@@ -343,6 +387,7 @@ final class EmulatorModel: ObservableObject {
         switch row {
         case .all: return "Games"
         case .favorites: return "Favorites"
+        case .status(let status): return status.name
         case .own(let id): return shelves.first { $0.id == id }?.name ?? "Shelf"
         }
     }
@@ -350,6 +395,7 @@ final class EmulatorModel: ObservableObject {
         switch row {
         case .all: return library
         case .favorites: return library.filter { $0.favorite == true }
+        case .status(let status): return library.filter { $0.status == status }
         case .own(let id): return library.filter { $0.shelves?.contains(id) == true }
         }
     }
@@ -357,6 +403,13 @@ final class EmulatorModel: ObservableObject {
     func setFavorite(_ game: Game, _ on: Bool) {
         guard let i = library.firstIndex(where: { $0.id == game.id }) else { return }
         library[i].favorite = on ? true : nil
+        saveLibrary()
+    }
+    func status(of game: Game) -> GameStatus? { library.first { $0.id == game.id }?.status }
+    func setStatus(_ status: GameStatus?, for game: Game) {
+        guard let i = library.firstIndex(where: { $0.id == game.id }) else { return }
+        library[i].status = status
+        library[i].finished = status == .finished ? library[i].finished ?? Date() : nil
         saveLibrary()
     }
     func isOn(_ shelf: Shelf, _ game: Game) -> Bool { library.first { $0.id == game.id }?.shelves?.contains(shelf.id) == true }
@@ -404,12 +457,40 @@ final class EmulatorModel: ObservableObject {
     private var playing: UUID?          // the library game that is running
     private var playingSince: Date?
 
+    /// When what was played.
+    @Published private(set) var log = PlayLog()
+    /// The game whose history is being looked at.
+    @Published var showingHistory: Game?
+    private var sessionSeconds = 0.0
+    private static var logFile: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("playlog.json") }
+    private func loadLog() {
+        if let data = try? Data(contentsOf: Self.logFile), let kept = try? JSONDecoder().decode(PlayLog.self, from: data) { log = kept }
+    }
+    private func saveLog() { if let data = try? JSONEncoder().encode(log) { try? data.write(to: Self.logFile, options: .atomic) } }
+
+    /// The pictures of a game's save states, the newest first, for the TV to go through.
+    func tvPictures(of game: Game) async -> [UIImage] {
+        let folder = statesFolder(game)
+        return await Task.detached(priority: .utility) { () -> [UIImage] in
+            let all = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            func when(_ file: URL) -> Date { (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast }
+            let newest = all.filter { $0.pathExtension == "jpg" }.map { ($0, when($0)) }.sorted { $0.1 > $1.1 }.prefix(5)
+            return newest.compactMap { UIImage(contentsOfFile: $0.0.path(percentEncoded: false))?.preparingThumbnail(of: CGSize(width: 640, height: 480)) }
+        }.value
+    }
+
     /// Adds the time played and keeps the picture on screen for the menu.
     private func noteSession() {
         guard let id = playing, let i = library.firstIndex(where: { $0.id == id }) else { return }
         if let since = playingSince {
-            library[i].secondsPlayed = (library[i].secondsPlayed ?? 0) + max(0, Date().timeIntervalSince(since))
-            library[i].lastPlayed = Date()
+            let now = Date(), seconds = max(0, now.timeIntervalSince(since))
+            library[i].secondsPlayed = (library[i].secondsPlayed ?? 0) + seconds
+            library[i].lastPlayed = now
+            sessionSeconds += seconds
+            log.add(seconds, to: id, at: now, session: sessionSeconds)
+            saveLog()
+            let place = trophies.client.whereInGame()
+            if !place.isEmpty { library[i].place = place }
         }
         playingSince = Date()
         if let picture = emulator.snapshotJPEG() { GameArt.saveShot(picture, for: id); artChanged() }
@@ -436,7 +517,7 @@ final class EmulatorModel: ObservableObject {
     /// Games added just now, until the menu has put them on the shelf.
     @Published var arrived: Set<UUID> = []
     /// True while a game is on screen; false shows the game menu.
-    @Published var inGame = false { didSet { MenuPad.shared.awake = !inGame } }
+    @Published var inGame = false { didSet { MenuPad.shared.awake = !inGame || pausing } }
 
     private var libraryFile: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -600,11 +681,14 @@ final class EmulatorModel: ObservableObject {
         let size: Int64
         var id: String { file.lastPathComponent }
         var picture: URL { file.deletingPathExtension().appendingPathExtension("jpg") }
+        private var stem: String { file.deletingPathExtension().lastPathComponent }
         /// The app's own have names instead of dates.
-        var note: String? {
-            let name = file.deletingPathExtension().lastPathComponent
-            return name == EmulatorModel.lastMoment || name == EmulatorModel.beforeStartingOver ? name : nil
-        }
+        var note: String? { [EmulatorModel.lastMoment, EmulatorModel.beforeStartingOver, EmulatorModel.beforeLoading].contains(stem) ? stem : nil }
+        /// What the player called it. (The others are named after the time they were made.)
+        var called: String? { note != nil || EmulatorModel.stamp.date(from: stem) != nil ? nil : stem }
+        var name: String? { note ?? called }
+        /// The same whichever way the file is reached: its folder's name and its own.
+        var key: String { file.deletingLastPathComponent().lastPathComponent + "/" + file.lastPathComponent }
     }
 
     /// The game whose save states are being looked at.
@@ -636,7 +720,13 @@ final class EmulatorModel: ObservableObject {
 
     // MARK: Going on another day
 
-    fileprivate static let lastMoment = "Where I left off", beforeStartingOver = "Before starting over"
+    fileprivate static let lastMoment = "Where I left off", beforeStartingOver = "Before starting over", beforeLoading = "Before loading"
+    fileprivate static let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        return f
+    }()
     static let autoSaveKey = "autoSave"
     private var autoSaves: Bool { UserDefaults.standard.object(forKey: Self.autoSaveKey) as? Bool ?? true }
     /// States are written and read one after the other, away from the main thread.
@@ -729,7 +819,7 @@ final class EmulatorModel: ObservableObject {
             if playing == game.id { return }
             goHome()
         }
-        showingStates = nil; showingMods = nil; showingTrophies = nil; showingSettings = nil; askingToContinue = nil
+        showingStates = nil; showingMods = nil; showingTrophies = nil; showingSettings = nil; showingHistory = nil; askingToContinue = nil
         CrashLogAppend("[library] asked for from outside: \(game.name)\n")
         resume(game)
     }
@@ -754,6 +844,22 @@ final class EmulatorModel: ObservableObject {
         return try? URL(resolvingBookmarkData: game.bookmark, bookmarkDataIsStale: &stale)
     }
 
+    /// The pause screen lies over the game.
+    @Published private(set) var pausing = false { didSet { MenuPad.shared.awake = !inGame || pausing } }
+    var playingGame: Game? { library.first { $0.id == playing } }
+    func pause() {
+        guard inGame, !pausing, showingStates == nil, showingTrophies == nil, let game = haltForSheet() else { return }
+        refreshStates(game)
+        MenuSounds.play(.down)
+        pausing = true
+    }
+    func unpause() {
+        guard pausing else { return }
+        MenuSounds.play(.up)
+        pausing = false
+        goOnAfterSheet()
+    }
+
     /// From the game: it waits while the list is open.
     func openStates() { if let game = haltForSheet() { showingStates = game } }
     func openTrophies() { if let game = haltForSheet() { showingTrophies = game } }
@@ -769,11 +875,11 @@ final class EmulatorModel: ObservableObject {
 
     /// The list was closed.
     func closeStates() {
-        states = []
+        if !pausing { states = [] }
         goOnAfterSheet()
     }
     func goOnAfterSheet() {
-        guard haltedForSheet else { return }
+        guard haltedForSheet, !pausing else { return }
         haltedForSheet = false
         guard inGame, !emulator.halted else { return }
         emulator.start()
@@ -785,10 +891,7 @@ final class EmulatorModel: ObservableObject {
         guard !stateBusy, isCurrent(game), !emulator.isRunning else { return }
         let folder = statesFolder(game)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let stamp = DateFormatter()
-        stamp.locale = Locale(identifier: "en_US_POSIX")
-        stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let file = old?.file ?? folder.appendingPathComponent(stamp.string(from: Date())).appendingPathExtension("is2state")
+        let file = old?.file ?? folder.appendingPathComponent(Self.stamp.string(from: Date())).appendingPathExtension("is2state")
         let picture = emulator.snapshotJPEG()
         stateBusy = true
         stateQueue.async { [self] in
@@ -816,19 +919,66 @@ final class EmulatorModel: ObservableObject {
         }
         guard !emulator.isRunning else { return }
         stateBusy = true
+        // What is left behind is kept too, should it have been the wrong one. (Not in place of the one that is asked for.)
+        let behind = ownState(game, Self.beforeLoading), picture = state.note == Self.beforeLoading ? nil : emulator.snapshotJPEG()
+        let keeps = state.note != Self.beforeLoading
         stateQueue.async { [self] in
             var trouble: String?
+            if keeps {
+                try? FileManager.default.createDirectory(at: behind.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if (try? emulator.saveState(toPath: behind.path(percentEncoded: false))) != nil {
+                    let shot = behind.deletingPathExtension().appendingPathExtension("jpg")
+                    if let picture { try? picture.write(to: shot, options: .atomic) } else { try? FileManager.default.removeItem(at: shot) }
+                }
+            }
             do { try emulator.loadState(fromPath: state.file.path(percentEncoded: false)) } catch { trouble = error.localizedDescription }
             DispatchQueue.main.async { [self] in
                 stateBusy = false
                 if let trouble { stateNote = "Couldn't load it: \(trouble)."; return }
+                let fromList = showingStates != nil
+                pausing = false
                 showingStates = nil                             // closeStates() lets the game go on
-                if paused == game.id { continuePaused() }
+                if paused == game.id { continuePaused() } else if !fromList { goOnAfterSheet() }
             }
         }
     }
 
+    // Kept safe: can't be deleted or saved over until it is unlocked.
+    private static let lockedKey = "lockedStates"
+    func isLocked(_ state: SavedState) -> Bool { (UserDefaults.standard.stringArray(forKey: Self.lockedKey) ?? []).contains(state.key) }
+    func setLocked(_ state: SavedState, _ on: Bool) {
+        objectWillChange.send()
+        var all = (UserDefaults.standard.stringArray(forKey: Self.lockedKey) ?? []).filter { $0 != state.key }
+        if on { all.append(state.key) }
+        UserDefaults.standard.set(all, forKey: Self.lockedKey)
+    }
+
+    /// Gives a state a name; an empty one gives it back the time it was made. Returns it as it is then.
+    @discardableResult func rename(_ state: SavedState, to name: String, of game: Game) -> SavedState? {
+        guard state.note == nil else { return nil }
+        let clean = String(name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "[/:\\\\]", with: "-", options: .regularExpression).prefix(48))
+        var stem = clean.isEmpty || clean.hasPrefix(".") ? Self.stamp.string(from: state.date) : clean
+        let folder = state.file.deletingLastPathComponent(), files = FileManager.default
+        guard stem != state.file.deletingPathExtension().lastPathComponent else { return state }
+        let taken = [Self.lastMoment, Self.beforeStartingOver, Self.beforeLoading]
+        var n = 1
+        while taken.contains(stem) || files.fileExists(atPath: folder.appendingPathComponent(stem).appendingPathExtension("is2state").path(percentEncoded: false)) {
+            n += 1
+            stem = (clean.isEmpty ? Self.stamp.string(from: state.date) : clean) + " \(n)"
+        }
+        let to = folder.appendingPathComponent(stem).appendingPathExtension("is2state")
+        guard (try? files.moveItem(at: state.file, to: to)) != nil else { return nil }
+        let new = SavedState(file: to, date: state.date, size: state.size)
+        try? files.moveItem(at: state.picture, to: new.picture)
+        // Its keepsake and its lock go with it.
+        Keepsake.choose(Keepsake.of(state), for: new); Keepsake.choose(nil, for: state)
+        if isLocked(state) { setLocked(new, true); setLocked(state, false) }
+        refreshStates(game)
+        return new
+    }
+
     func deleteState(_ state: SavedState, of game: Game) {
+        guard !isLocked(state) else { return }
         try? FileManager.default.removeItem(at: state.file)
         try? FileManager.default.removeItem(at: state.picture)
         if state.note == Self.lastMoment { kept[game.id] = nil }
@@ -1051,6 +1201,7 @@ final class EmulatorModel: ObservableObject {
         }
         playing = nil
         playingSince = nil
+        for card in slotCards where !card.isEmpty { CardBackups.make(of: card, in: memoryCardFolder) }
         let folder = modsFolder(game)
         let codes = library.first { $0.id == game.id }?.codes ?? [:]
         emulator.codes = Dictionary(uniqueKeysWithValues: codes.map { (folder.appendingPathComponent($0.key).path(percentEncoded: false), $0.value) })
@@ -1058,6 +1209,7 @@ final class EmulatorModel: ObservableObject {
         bootDisc(url: url, state: state)
         if inGame {
             playing = game.id; playingSince = Date(); marksRunning(true)
+            sessionSeconds = 0; log.begin(game.id)
             if state == nil { setAside(game) }
             trophies.begin(game, disc: url.path(percentEncoded: false))
         }
@@ -1068,11 +1220,13 @@ final class EmulatorModel: ObservableObject {
     func goHome() {
         guard inGame else { return }
         // Not from the list, or no longer running: there is nothing to continue.
-        guard playing != nil, emulator.isRunning else { backToLibrary(); return }
+        guard playing != nil, emulator.isRunning || haltedForSheet && !emulator.halted else { pausing = false; haltedForSheet = false; backToLibrary(); return }
         emulator.stop()                                            // only halts it; start() goes on from here
+        haltedForSheet = false
         noteSession()
         playingSince = nil
         paused = playing
+        pausing = false
         inGame = false
         marksRunning(false)
         keepMoment(wait: false)
@@ -1260,8 +1414,8 @@ final class EmulatorModel: ObservableObject {
     /// rest, Y growing downward. A PS2 stick reports its end values some way before the edge, on the diagonals too;
     /// today's sticks stop at a circle, 71% of the way on each axis. Without the difference made up for, a game
     /// that runs only on a full push (Crash) falls back to walking whenever the stick isn't pushed straight.
-    private static func stick(_ x: CGFloat, _ y: CGFloat) -> UInt32 {
-        let push = (x * x + y * y).squareRoot(), rest: CGFloat = 0.05
+    private static func stick(_ x: CGFloat, _ y: CGFloat, rest: CGFloat = 0.05) -> UInt32 {
+        let push = (x * x + y * y).squareRoot()
         guard push > rest else { return 0x8080 }
         let far = min(1, (push - rest) / (1 - rest))
         let scale = far / push * (1 + 0.4 * far * far)          // small moves (steering) stay as fine as they were
@@ -1274,14 +1428,66 @@ final class EmulatorModel: ObservableObject {
         func pair(_ p: CGPoint) -> UInt32 { Self.stick(p.x, p.y) }
         var both = controllerAnalog
         if let p = touchStick { both = (both & 0x0000FFFF) | (pair(p) << 16) }
-        if let p = touchRightStick { both = (both & 0xFFFF0000) | pair(p) }
+        if let p = touchRightStick { both = (both & 0xFFFF0000) | pair(CGPoint(x: controls.invertX ? -p.x : p.x, y: controls.invertY ? -p.y : p.y)) }
         emulator.analog = both
     }
 
     /// The button that chose the game in the menu isn't for the game: it counts there once it has been let go.
-    private func pressed(_ now: PadButtons) {
-        if inGame { fromMenu.formIntersection(now) } else { fromMenu = now }
-        controllerButtons = now.subtracting(fromMenu)
+    private func moved(_ controller: GCController, _ pad: GCExtendedGamepad) {
+        guard let place = pads.firstIndex(where: { $0 === controller }), place < 2 else { return }
+        var now = PadButtons(gamepad: pad)
+        if place == 0 {
+            if inGame && !pausing { fromMenu.formIntersection(now) } else { fromMenu = now }
+            now.subtract(fromMenu)
+            watchForPause(now)
+        }
+        now = controls.apply(to: now)
+        let left = pad.leftThumbstick, right = pad.rightThumbstick, rest = CGFloat(controls.deadZone)
+        let a = Self.stick(CGFloat(left.xAxis.value), CGFloat(left.yAxis.value), rest: rest)
+        let turn = CGPoint(x: CGFloat(right.xAxis.value) * (controls.invertX ? -1 : 1), y: CGFloat(right.yAxis.value) * (controls.invertY ? -1 : 1))
+        let b = Self.stick(turn.x, turn.y, rest: rest)
+        let sticks = controls.swapSticks ? a | (b << 16) : b | (a << 16)
+        let port = place == 1 || touchFirst ? 1 : 0
+        for (bit, value) in controls.apply(to: PadButtons.pressures(of: pad)).enumerated() { emulator.setPressure(value, ofButton: Int32(bit), port: Int32(port)) }
+        if port == 0 { controllerButtons = now; controllerAnalog = sticks } else { emulator.buttons2 = now.rawValue; emulator.analog2 = sticks }
+        if place == 0 { MenuPad.shared.update(pad) }           // (last: it may start a game right away)
+    }
+
+    /// Start and Select held together for a moment: the pause screen.
+    private func watchForPause(_ now: PadButtons) {
+        guard inGame, !pausing, now.contains([.start, .select]), UserDefaults.standard.object(forKey: Self.pauseKey) as? Bool ?? true else {
+            pauseWait?.cancel(); pauseWait = nil
+            return
+        }
+        guard pauseWait == nil else { return }
+        let wait = DispatchWorkItem { [weak self] in self?.pauseWait = nil; self?.pause() }
+        pauseWait = wait
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: wait)
+    }
+    static let pauseKey = "pauseWithButtons"
+    private var pauseWait: DispatchWorkItem?
+
+    /// Who plays with what, after a controller came or went.
+    private func seat() {
+        if pads.count != 1 { touchFirst = false }
+        twoPlayers = pads.count > 1 || touchFirst
+        padCount = pads.count
+        controllerButtons = []; controllerAnalog = 0x80808080
+        emulator.buttons2 = 0; emulator.analog2 = 0x80808080
+        for port in 0..<2 { for bit in 0..<16 { emulator.setPressure(0, ofButton: Int32(bit), port: Int32(port)) } }
+        emulator.secondPad = twoPlayers
+        let first: GCController? = touchFirst ? nil : pads.first, second: GCController? = touchFirst ? pads.first : pads.count > 1 ? pads[1] : nil
+        Rumble.shared.use(first, port: 0)
+        Rumble.shared.use(second, port: 1)
+        first?.playerIndex = .index1
+        second?.playerIndex = .index2
+        controllerName = pads.first.map { Self.name(of: $0) }
+        if let pad = pads.first?.extendedGamepad { MenuPad.shared.learn(pad) }
+    }
+    /// The controllers change places. (Only one: it is player 2's now, and the touch controls are player 1's; or back.)
+    func swapPlayers() {
+        if pads.count > 1 { pads.swapAt(0, 1) } else if pads.count == 1 { touchFirst.toggle() }
+        seat()
     }
 
     /// What to call it: "Backbone One", "DualSense Controller", "Xbox Controller".
@@ -1294,10 +1500,10 @@ final class EmulatorModel: ObservableObject {
         return "Controller"
     }
 
-    private func tell(_ name: String, on: Bool, after wait: TimeInterval) {
+    private func tell(_ name: String, on: Bool, player: Int? = nil, after wait: TimeInterval) {
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self else { return }
-            let notice = ControllerNotice(name: name, on: on)
+            let notice = ControllerNotice(name: name, on: on, player: player)
             self.controllerNotice = notice
             if !self.inGame { MenuSounds.play(on ? .plug : .unplug) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.4) { if self.controllerNotice == notice { self.controllerNotice = nil } }
@@ -1306,28 +1512,23 @@ final class EmulatorModel: ObservableObject {
 
     private func detach(_ controller: GCController) {
         guard attached.remove(ObjectIdentifier(controller)) != nil else { return }
-        controllerButtons = []
-        controllerAnalog = 0x80808080
-        MenuPad.shared.unplugged()
+        if pads.first === controller { MenuPad.shared.unplugged() }
+        pads.removeAll { $0 === controller }
         tell(Self.name(of: controller), on: false, after: 0.25)
         // Another one that is still there takes over.
-        controllerName = nil
-        if let other = GCController.controllers().first(where: { $0 !== controller && $0.extendedGamepad != nil }) { attach(other) }
+        seat()
     }
 
     private func attach(_ controller: GCController) { attach(controller, tellAfter: 0.25) }
     /// (`tellAfter`: plugging one in often switches the sound to it as well; the chime waits for that.)
     private func attach(_ controller: GCController, tellAfter wait: TimeInterval) {
         guard let pad = controller.extendedGamepad else { return }
-        controllerName = Self.name(of: controller)
-        MenuPad.shared.learn(pad)
-        if attached.insert(ObjectIdentifier(controller)).inserted { tell(Self.name(of: controller), on: true, after: wait) }
-        pad.valueChangedHandler = { [weak self] gamepad, _ in
-            self?.pressed(PadButtons(gamepad: gamepad))          // (first: the menu may start the game right away)
-            MenuPad.shared.update(gamepad)
-            let left = gamepad.leftThumbstick, right = gamepad.rightThumbstick
-            self?.controllerAnalog = Self.stick(CGFloat(right.xAxis.value), CGFloat(right.yAxis.value))
-                | (Self.stick(CGFloat(left.xAxis.value), CGFloat(left.yAxis.value)) << 16)
+        guard attached.insert(ObjectIdentifier(controller)).inserted else { return }
+        pads.append(controller)
+        seat()
+        tell(Self.name(of: controller), on: true, player: pads.count > 1 ? pads.count : nil, after: wait)
+        pad.valueChangedHandler = { [weak self, weak controller] gamepad, _ in
+            if let self, let controller { self.moved(controller, gamepad) }
         }
     }
 

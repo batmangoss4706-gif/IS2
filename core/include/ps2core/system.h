@@ -90,7 +90,11 @@ public:
 
     // EE timing: about 294.912 MHz / 59.94 Hz, one instruction counted as one cycle.
     static constexpr uint64_t kCyclesPerFrame = 4'920'000;
-    static constexpr uint64_t kVBlankStartCycle = kCyclesPerFrame * 93 / 100;
+    // A game that sets the European picture gets 50 fields a second instead of 59.94, each that much longer.
+    static constexpr uint64_t kCyclesPerFrame50 = 5'898'240;
+    bool pal() const { return gsCrt_[1] == 3; }
+    uint64_t cyclesPerFrame() const { return pal() ? kCyclesPerFrame50 : kCyclesPerFrame; }
+    double fieldRate() const { return pal() ? 50.0 : 59.94; }
 
     // Latest presented frame, 0xAABBGGRR per pixel (RGBA8888 in memory order).
     const std::vector<uint32_t>& framebuffer() const { return fb_; }
@@ -104,6 +108,15 @@ public:
     std::atomic<uint32_t> padState{0};
     // Analog sticks, one byte each in PS2 order: right X, right Y, left X, left Y (0x80 = centre).
     std::atomic<uint32_t> padAnalog{0x80808080u};
+    // The same for a controller in the second port, if there is one.
+    std::atomic<uint32_t> pad2State{0}, pad2Analog{0x80808080u};
+    std::atomic<bool> pad2Connected{false};
+    // How hard a button is pressed (by port and PadButton bit): 1-255, 0 where that isn't known (a pressed button then
+    // counts as pressed all the way).
+    std::atomic<uint8_t> padPressure[2][16] = {};
+    // What the game wants the controllers' motors to do: the big one's speed (0-255) in the low byte, the small one
+    // (on or off) in bit 8.
+    std::atomic<uint32_t> padMotors[2] = {};
 
     std::function<void(const std::string&)> onLog;   // console output + diagnostics
 
@@ -293,6 +306,11 @@ private:
         uint32_t area = 0, tapArea[3] = {};
     };
     Pad pads_[2];
+    bool padThere(int port) const { return port == 0 || pad2Connected.load(std::memory_order_relaxed); }
+    uint32_t padButtons(int port) const { return (port ? pad2State : padState).load(std::memory_order_relaxed) & 0xFFFF; }
+    uint32_t padSticks(int port) const { return (port ? pad2Analog : padAnalog).load(std::memory_order_relaxed); }
+    void padPresses(int port, uint8_t out[12]) const;   // in the order a poll reports them
+    void stopMotors() { for (auto& m : padMotors) m.store(0, std::memory_order_relaxed); }
     bool realPadman_ = false;           // the game's own PADMAN runs on the IOP and serves the controllers
     int padDriver_ = 0;                 // 0: built in for the versions it knows, 1: always the game's own
     uint32_t padStatBuf_ = 0, padFrame_ = 0;

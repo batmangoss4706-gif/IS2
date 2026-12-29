@@ -17,7 +17,12 @@ class DualShock2 {
 public:
     void reset();
     // Answers a packet (command[0] = 0x01, the controller's address) with `replySize` bytes.
-    void packet(const uint8_t* command, size_t size, uint8_t* reply, size_t replySize, uint32_t buttons, uint32_t sticks);
+    // `presses`: how hard the twelve buttons that can tell are pressed (null: all the way or not at all).
+    void packet(const uint8_t* command, size_t size, uint8_t* reply, size_t replySize, uint32_t buttons, uint32_t sticks,
+                const uint8_t* presses = nullptr);
+    // What a packet does to the motors: the big one's speed in the low byte, the small one in bit 8; -1: nothing (not a poll).
+    // (Nothing is kept of it: save states hold these objects as they are.)
+    int32_t motorsOf(const uint8_t* command, size_t size) const;
     uint8_t mode() const;                       // 0x41 digital, 0x73 analogue, 0x79 with pressure
 
 private:
@@ -35,6 +40,8 @@ public:
 
     // Buttons (1 = pressed) and sticks of the controller in a port; false: nothing plugged in.
     std::function<bool(int port, uint32_t& buttons, uint32_t& sticks)> readPad;
+    std::function<void(int port, uint8_t* presses)> readPresses;      // optional
+    std::function<void(int port, uint32_t motors)> motors;            // optional: a poll has set them
 
     // Memory cards, for games whose driver talks to them itself: the file of the one in a slot (empty: none).
     std::function<std::string(int slot)> cardFile;

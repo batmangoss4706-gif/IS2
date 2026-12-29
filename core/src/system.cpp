@@ -167,7 +167,7 @@ StopReason System::runFrame() {
     for (;;) {
         // Run in short slices so timer events and newly enabled interrupts are
         // handled promptly, stopping exactly at the next scheduled event.
-        const uint64_t target = vblankStartFired_ ? kCyclesPerFrame : kVBlankStartCycle;
+        const uint64_t target = vblankStartFired_ ? cyclesPerFrame() : cyclesPerFrame() * 93 / 100;
         uint64_t slice = target > cyclesInFrame_ ? target - cyclesInFrame_ : 1;
         slice = std::min<uint64_t>(slice, 20000);
         const uint64_t timerAt = nextTimerEvent();
@@ -228,7 +228,7 @@ StopReason System::runFrame() {
             else { emit(threadReport()); emit("CPU stopped: " + cpu_.errorMessage + "\n"); }
             return r;
         }
-        if (!vblankStartFired_ && cyclesInFrame_ >= kVBlankStartCycle) {
+        if (!vblankStartFired_ && cyclesInFrame_ >= cyclesPerFrame() * 93 / 100) {
             vblankStartFired_ = true;
             if (!modCodes.empty()) writeCodes(false);
             gsCsr_ |= 1u << 3;                              // VSINT
@@ -291,7 +291,7 @@ StopReason System::runFrame() {
             vsyncFlagPtr_ = vsyncCsrPtr_ = 0;                // once only: they are often on a stack that is used for something else next
             raiseIntc(2);                                   // INTC_VBLANK_S
         }
-        if (cyclesInFrame_ >= kCyclesPerFrame) {
+        if (cyclesInFrame_ >= cyclesPerFrame()) {
             // Host time for the profiled frames alone (gameplay without boot/movies).
             if (profFrom_ != ~0ull && profTo_ > profFrom_ && (vblanks_ == profFrom_ || vblanks_ == profTo_)) {
                 const auto t = std::chrono::steady_clock::now();

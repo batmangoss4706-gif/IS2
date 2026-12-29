@@ -280,10 +280,25 @@ private struct TrophyElsewhere: View {
 private struct TrophySections: View {
     let list: TrophyGame
     let trouble: String?
+    /// The order of those that are left.
+    private enum Order: String, CaseIterable, Identifiable {
+        case site = "As on the site", close = "Closest first", easy = "Most common first", points = "Most points first", missable = "Can be missed first"
+        var id: String { rawValue }
+        func sorted(_ all: [Trophy]) -> [Trophy] {
+            switch self {
+            case .site: return all
+            case .close: return all.sorted { $0.percent > $1.percent }
+            case .easy: return all.sorted { $0.rarity > $1.rarity }
+            case .points: return all.sorted { $0.points > $1.points }
+            case .missable: return all.filter { $0.kind == 1 } + all.filter { $0.kind != 1 }
+            }
+        }
+    }
+    @AppStorage("trophyOrder") private var order = Order.site
 
     var body: some View {
         let got = list.trophies.filter(\.unlocked).sorted { $0.when > $1.when }
-        let left = list.trophies.filter { !$0.unlocked }
+        let left = order.sorted(list.trophies.filter { !$0.unlocked })
         Section {
             HStack(spacing: 14) {
                 TrophyPicture(address: list.picture, size: 60)
@@ -296,7 +311,12 @@ private struct TrophySections: View {
             .padding(.vertical, 4)
         } footer: { if let trouble { Text(trouble) } }
         if !got.isEmpty { Section("Unlocked") { ForEach(got) { TrophyRow(trophy: $0) } } }
-        if !left.isEmpty { Section("Still to get") { ForEach(left) { TrophyRow(trophy: $0) } } }
+        if !left.isEmpty {
+            Section("Still to get") {
+                Picker("Order", selection: $order) { ForEach(Order.allCases) { Text($0.rawValue).tag($0) } }
+                ForEach(left) { TrophyRow(trophy: $0) }
+            }
+        }
     }
 }
 

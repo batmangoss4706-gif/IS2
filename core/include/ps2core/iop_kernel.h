@@ -187,6 +187,10 @@ private:
     struct VblankHandler { uint32_t atEnd, func, arg, gp; };
     std::vector<VblankHandler> vblankHandlers_;
     uint64_t nextVblank_ = 0;
+    uint32_t fieldCycles_ = 614400;         // from one picture to the next: 1/60 s, or 1/50 with the European one
+public:
+    void setFieldCycles(uint32_t n) { fieldCycles_ = n >= 700000 ? 737280 : 614400; }
+private:
     bool timedCalls();
     uint64_t nextTimedCall() const;
     // disc: read-finished callback, streaming

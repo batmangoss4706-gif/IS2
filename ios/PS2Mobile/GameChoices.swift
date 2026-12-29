@@ -10,11 +10,15 @@ struct GameSettings: Codable, Equatable {
     var retroAmount: Double?
     var originalDiscSpeed: Bool?
     var ownPadDriver: Bool?
+    var vibration: Double?
+    var screenShape: Int?
+    var controls: ControlSettings?
 
     /// How many things are different (a filter and its strength count as one).
     var count: Int {
         let set: [Bool] = [eeCycleRate != nil, autoSkip != nil, coolWhenHot != nil, smoothPicture != nil,
-                           retroLook != nil, originalDiscSpeed != nil, ownPadDriver != nil]
+                           retroLook != nil, originalDiscSpeed != nil, ownPadDriver != nil,
+                           vibration != nil, screenShape != nil, controls != nil]
         return set.filter { $0 }.count
     }
 }
@@ -29,6 +33,9 @@ struct PlaySettings: Equatable {
     var retroAmount = 1.0
     var originalDiscSpeed = false
     var ownPadDriver = false
+    var vibration = 1.0
+    var screenShape = 0
+    var controls = ControlSettings()
 
     /// The Settings tab's. (The names are those the switches there use.)
     static var general: PlaySettings {
@@ -42,6 +49,9 @@ struct PlaySettings: Equatable {
         s.retroAmount = store.object(forKey: RetroLook.amountKey) as? Double ?? s.retroAmount
         s.originalDiscSpeed = store.object(forKey: "originalDiscSpeed") as? Bool ?? s.originalDiscSpeed
         s.ownPadDriver = store.object(forKey: "ownPadDriver") as? Bool ?? s.ownPadDriver
+        s.vibration = store.object(forKey: "vibration") as? Double ?? s.vibration
+        s.screenShape = store.object(forKey: ScreenShape.key) as? Int ?? s.screenShape
+        s.controls = ControlSettings.general
         return s
     }
 
@@ -56,8 +66,27 @@ struct PlaySettings: Equatable {
         s.retroAmount = own.retroAmount ?? s.retroAmount
         s.originalDiscSpeed = own.originalDiscSpeed ?? s.originalDiscSpeed
         s.ownPadDriver = own.ownPadDriver ?? s.ownPadDriver
+        s.vibration = own.vibration ?? s.vibration
+        s.screenShape = own.screenShape ?? s.screenShape
+        s.controls = own.controls ?? s.controls
         return s
     }
+}
+
+/// How the picture is fitted to the screen.
+enum ScreenShape: Int, CaseIterable, Identifiable {
+    case tv = 0, wide = 1, whole = 2
+    static let key = "screenShape"
+    var id: Int { rawValue }
+    var name: String {
+        switch self {
+        case .tv: return "As on a TV (4:3)"
+        case .wide: return "Widescreen (16:9)"
+        case .whole: return "Whole screen"
+        }
+    }
+    /// nil: whatever there is room for.
+    var ratio: CGFloat? { self == .tv ? 4.0 / 3 : self == .wide ? 16.0 / 9 : nil }
 }
 
 /// A shelf the player made and named.
@@ -68,7 +97,51 @@ struct Shelf: Codable, Identifiable, Equatable {
 
 /// The boards of the cabinet, from the top.
 enum ShelfRow: Hashable {
-    case all, favorites, own(UUID)
+    case all, favorites, status(GameStatus), own(UUID)
+}
+
+/// How far the player is with a game, if they say so.
+enum GameStatus: Int, Codable, CaseIterable, Identifiable {
+    case playing = 1, later = 2, finished = 3
+    var id: Int { rawValue }
+    var name: String {
+        switch self {
+        case .playing: return "Playing now"
+        case .later: return "Play later"
+        case .finished: return "Finished"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .playing: return "gamecontroller"
+        case .later: return "bookmark"
+        case .finished: return "checkmark.seal"
+        }
+    }
+}
+
+/// The order of the boxes.
+enum ShelfSort: String, CaseIterable, Identifiable {
+    case recent, name, time, added, size
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .recent: return "Recent"
+        case .name: return "Name"
+        case .time: return "Most played"
+        case .added: return "Newest on the shelf"
+        case .size: return "Size"
+        }
+    }
+    func sorted(_ games: [EmulatorModel.Game]) -> [EmulatorModel.Game] {
+        switch self {
+        case .recent: return games.sorted { ($0.lastPlayed ?? $0.added) > ($1.lastPlayed ?? $1.added) }
+        case .name: return games                        // (as the library is)
+        case .time: return games.sorted { ($0.secondsPlayed ?? 0) > ($1.secondsPlayed ?? 0) }
+        case .added: return games.sorted { $0.added > $1.added }
+        case .size: return games.sorted { $0.size > $1.size }
+        }
+    }
 }
 
 /// How a disc goes in when a game is started.

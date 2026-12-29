@@ -13,6 +13,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic) uint32_t buttons;
 /// Analog sticks: bytes right X, right Y, left X, left Y (0x80 = centre). Safe to set from any thread.
 @property (atomic) uint32_t analog;
+/// The same for a controller in the console's second port, and whether there is one.
+@property (atomic) uint32_t buttons2;
+@property (atomic) uint32_t analog2;
+@property (atomic) BOOL secondPad;
+/// How hard a button (its bit's number in PadButtons.swift) is pressed, 1-255; 0: not known, all the way. Any thread.
+- (void)setPressure:(uint8_t)pressure ofButton:(int)bit port:(int)port;
+/// Called on the emulator's thread when the game changes what a controller's motors do: the big one's speed
+/// (0-255) and whether the small one runs. Both are off once the game is halted.
+@property (nonatomic, copy, nullable) void (^motorHandler)(int port, int big, BOOL small);
 /// Run VIF1/VU1 and the GS front end on a thread of their own (applied between frames).
 @property (atomic) BOOL multithreadedVU;
 /// EE cycles per instruction (1.0 accurate, 2.0 = half the EE work per frame), applied between frames.

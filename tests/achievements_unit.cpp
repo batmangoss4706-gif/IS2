@@ -45,7 +45,7 @@ struct Site {
         }
         if (kind == "achievementsets") {
             if (!has(kNumber) && !has("g=77")) { *status = 404; return "{\"Success\":false,\"Error\":\"Unknown game\",\"Code\":\"not_found\",\"Status\":404}"; }
-            return "{\"Success\":true,\"GameId\":77,\"Title\":\"A Game\",\"ConsoleId\":21,\"ImageIconUrl\":\"http://server/Images/77.png\",\"RichPresenceGameId\":77,\"RichPresencePatch\":\"\",\"Sets\":["
+            return "{\"Success\":true,\"GameId\":77,\"Title\":\"A Game\",\"ConsoleId\":21,\"ImageIconUrl\":\"http://server/Images/77.png\",\"RichPresenceGameId\":77,\"RichPresencePatch\":\"Format:Number\\r\\nFormatType=VALUE\\r\\n\\r\\nDisplay:\\r\\nIn town @Number(0xH00100000)\",\"Sets\":["
                    "{\"AchievementSetId\":1,\"GameId\":77,\"Title\":null,\"Type\":\"core\",\"ImageIconUrl\":\"http://server/Images/77.png\",\"Achievements\":["
                    + ach(1, "0xH00100000=7") + ","                          // a byte in memory
                    + ach(2, "0xH02000010=9", ",\"Type\":\"win_condition\"") + ","      // in the scratchpad
@@ -123,6 +123,8 @@ int main(int argc, char** argv) {
         ram[0x100000] = 7; p.frames(*sys, 3);
         check(p.count(TrophyEvent::Unlocked) == 1 && p.events.back().trophy.id == 1, "a byte in memory");
         check(site.lastUnlock.find("&a=1&h=0&m=" + std::string(kNumber)) != std::string::npos, "sent as casual");
+        p.frames(*sys, 125);
+        check(p.a.where() == "In town 7", "where the player is");
         sys->bus().scratch[0x10] = 9; p.frames(*sys, 3);
         check(p.count(TrophyEvent::Unlocked) == 2 && p.events.back().trophy.id == 2, "a byte in the scratchpad");
         check(!written(), "nothing is waiting");
@@ -146,6 +148,7 @@ int main(int argc, char** argv) {
         p.a.running(&g); check(g.unlocked() == 4, "all of them");
         p.a.stop();
         check(!p.a.running(&g), "the game is out");
+        check(p.a.where().empty(), "and nobody is anywhere");
         clear();
     }
     {   // no connection when it happens; the app is closed; the next time it is sent

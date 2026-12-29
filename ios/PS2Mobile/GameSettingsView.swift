@@ -16,6 +16,13 @@ struct ShelfButtons: View {
             }
             Button { model.namingShelf = EmulatorModel.NewShelf(game: game) } label: { Label("New shelf", systemImage: "plus") }
         } label: { Label("Put on a shelf", systemImage: "books.vertical") }
+        Menu {
+            Picker("Status", selection: Binding(get: { model.status(of: game) }, set: { model.setStatus($0, for: game) })) {
+                Text("None").tag(GameStatus?.none)
+                ForEach(GameStatus.allCases) { Label($0.name, systemImage: $0.symbol).tag(GameStatus?.some($0)) }
+            }
+        } label: { Label("How far you are", systemImage: model.status(of: game)?.symbol ?? "flag") }
+        Button { model.showingHistory = game } label: { Label("Play history", systemImage: "chart.bar") }
     }
 }
 
@@ -61,6 +68,10 @@ private struct ShelfEditor: View {
     }
 }
 
+enum SettingsText {
+    static let vibration: [(String, Double)] = [("Full", 1.0), ("Light", 0.55), ("Off", 0.0)]
+}
+
 /// What is different for one game alone.
 struct GameSettingsView: View {
     @ObservedObject var model: EmulatorModel
@@ -82,7 +93,19 @@ struct GameSettingsView: View {
                     if let look = own.retroLook, look != 0 {
                         row("Filter strength", \.retroAmount, [("Light", 0.4), ("Medium", 0.7), ("Full", 1.0)], general.retroAmount)
                     }
-                } header: { Text("Picture") }
+                    row("Shape of the picture", \.screenShape, ScreenShape.allCases.map { ($0.name, $0.rawValue) }, general.screenShape)
+                } header: { Text("Picture") } footer: {
+                    Text("Most games draw for 4:3 and look stretched in widescreen. Choose it for a game that has a widescreen option of its own, once that is on.")
+                }
+                Section {
+                    row("Vibration", \.vibration, SettingsText.vibration, general.vibration)
+                    NavigationLink { ControlsView(model: model, game: game) } label: {
+                        HStack(spacing: 8) {
+                            if own.controls != nil { Circle().fill(ThemeStore.accent).frame(width: 8, height: 8).accessibilityLabel("Changed") }
+                            Text("Controller buttons")
+                        }
+                    }
+                } header: { Text("Controller") }
                 Section {
                     row("Original disc speed", \.originalDiscSpeed, Self.onOff, general.originalDiscSpeed)
                     row("The game's own controller driver", \.ownPadDriver, Self.onOff, general.ownPadDriver)
@@ -100,7 +123,7 @@ struct GameSettingsView: View {
         .tint(ThemeStore.accent)
     }
 
-    private static let onOff = [("On", true), ("Off", false)]
+    private static let onOff: [(String, Bool)] = [("On", true), ("Off", false)]
 
     /// One setting: as in the Settings tab (and what that is now), or one of its values.
     private func row<T: Hashable>(_ title: String, _ path: WritableKeyPath<GameSettings, T?>, _ values: [(String, T)], _ general: T) -> some View {

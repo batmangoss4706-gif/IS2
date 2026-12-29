@@ -321,8 +321,11 @@ struct TubePicture: View {
     let away: Bool
     /// Shown for a moment when it changes, with some snow; nil: there is only one.
     let channel: Int?
+    /// More pictures of the same game: the TV goes through them after a while.
+    var slides: [UIImage] = []
     @Environment(\.themeVersion) private var themeVersion
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var slide = 0
     @State private var snow = 0.0
     @State private var numbered = false
     @State private var hiding: Task<Void, Never>?
@@ -332,6 +335,9 @@ struct TubePicture: View {
         ZStack {
             if let shot {
                 Image(uiImage: shot).resizable()
+                if slide > 0, slides.indices.contains(slide - 1) {
+                    Image(uiImage: slides[slide - 1]).resizable().id(slide).transition(.opacity)
+                }
                 TubeLines()
                 // The tube is thick: less light comes out towards its edge.
                 GeometryReader { g in
@@ -378,6 +384,15 @@ struct TubePicture: View {
         .compositingGroup()
         .mask {
             if let mask = GameArt.bundled(maskName) { Image(uiImage: mask).resizable() } else { Color.black }
+        }
+        .task(id: slides.count) {
+            slide = 0
+            guard !slides.isEmpty else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                if Task.isCancelled { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 1.1)) { slide = (slide + 1) % (slides.count + 1) }
+            }
         }
         .onChange(of: channel) { _, now in
             guard now != nil else { numbered = false; return }
@@ -463,8 +478,7 @@ private struct HomeScreen: View {
         var list = searching ? model.library : model.games(on: row)
         let q = query.trimmingCharacters(in: .whitespaces)
         if searching && !q.isEmpty { list = list.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.gameID.localizedCaseInsensitiveContains(q) } }
-        if sort == "recent" { list.sort { ($0.lastPlayed ?? $0.added) > ($1.lastPlayed ?? $1.added) } }
-        return list
+        return (ShelfSort(rawValue: sort) ?? .recent).sorted(list)
     }
 
     private var stage: some View {
@@ -662,6 +676,26 @@ private struct HomeScreen: View {
         if games.indices.contains(to) { withAnimation(.easeOut(duration: 0.12)) { selected = to } } else if first { MenuSounds.play(.end) }
     }
 
+    /// Runs along the shelf and stops at a game, rather one that hasn't been played for long.
+    private func surprise() {
+        let all = games
+        guard all.count > 2 else { return }
+        let old = all.indices.filter { $0 != selected && (all[$0].lastPlayed ?? .distantPast) < Date().addingTimeInterval(-7 * 86400) }
+        guard let goal = (old.isEmpty ? all.indices.filter { $0 != selected } : old).randomElement() else { return }
+        let steps = min(16, max(6, all.count)), from = selected
+        Task { @MainActor in
+            for i in 1...steps {
+                let part = Double(i) / Double(steps)
+                // There and a little past it in quick steps, then slower and slower.
+                let at = i == steps ? goal : (from + Int(Double(all.count + goal - from) * part)) % all.count
+                withAnimation(.easeOut(duration: 0.12)) { selected = at }
+                try? await Task.sleep(nanoseconds: UInt64(60_000_000 + 190_000_000 * part * part))
+            }
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            MenuSounds.play(.pull)
+        }
+    }
+
     private func star(_ game: EmulatorModel.Game) {
         let on = !model.isFavorite(game)
         model.setFavorite(game, on)
@@ -732,9 +766,9 @@ private struct HomeScreen: View {
                 Spacer(minLength: 0)
                 Menu {
                     Picker("Sort", selection: $sort) {
-                        Text("Recent").tag("recent")
-                        Text("Name").tag("name")
+                        ForEach(ShelfSort.allCases) { Text($0.title).tag($0.rawValue) }
                     }
+                    if games.count > 2 { Button { surprise() } label: { Label("Surprise me", systemImage: "dice") } }
                     Picker("Shelf", selection: $style) {
                         Label("Side by side", systemImage: "books.vertical").tag("spines")
                         Label("Covers", systemImage: "square.grid.2x2").tag("covers")
@@ -805,6 +839,7 @@ private struct HomeScreen: View {
                 .lineLimit(2).minimumScaleFactor(0.65)
                 .padding(.top, 6)
             Text(featured.playedText).font(.system(size: 15)).opacity(0.7).padding(.top, 7)
+            if let place = featured.place, !place.isEmpty { Text(place).font(.system(size: 14, weight: .medium)).opacity(0.85).lineLimit(1).padding(.top, 3) }
             if model.recent.count > 1 { channels.padding(.top, wide ? 2 : 6) }
             HStack(spacing: 10) {
                 PlayButton(title: goesOn ? "Continue" : "Play", height: wide ? 46 : 52) { playTuned() }
@@ -926,8 +961,12 @@ private struct SettingsScreen: View {
     @AppStorage("gpuRenderer") private var gpuRenderer = true
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
+    @AppStorage("vibration") private var vibration = 1.0
+    @AppStorage(EmulatorModel.pauseKey) private var pauseButtons = true
+    @AppStorage(ScreenShape.key) private var screenShape = 0
     @AppStorage("shelfStyle") private var shelfStyle = "spines"
     @AppStorage(MenuSounds.key) private var menuSounds = true
+    @AppStorage(MenuSounds.volumeKey) private var menuVolume = 1.0
     @AppStorage(DiscMotion.key) private var discMotion = 0
     @AppStorage(EmulatorModel.autoSaveKey) private var autoSave = true
     @AppStorage(CoverFinder.key) private var coverAddress = ""
@@ -950,6 +989,14 @@ private struct SettingsScreen: View {
                 } footer: { Text("\(ConsoleTheme.all.count - 1) more colors for the console, the controller and their lights.") }
                 Section("Menu") {
                     Toggle("Menu sounds", isOn: $menuSounds)
+                    if menuSounds {
+                        HStack(spacing: 12) {
+                            Image(systemName: "speaker.wave.1").foregroundStyle(.secondary)
+                            Slider(value: $menuVolume, in: 0.1...1) { moving in if !moving { MenuSounds.play(.pull) } }
+                            Image(systemName: "speaker.wave.3").foregroundStyle(.secondary)
+                        }
+                        .accessibilityElement(children: .contain)
+                    }
                     Picker("Disc animation", selection: $discMotion) {
                         ForEach(DiscMotion.allCases) { Text($0.name).tag($0.rawValue) }
                     }
@@ -962,6 +1009,9 @@ private struct SettingsScreen: View {
                 RetroSection()
                 Section("Picture") {
                     Toggle("Smooth picture", isOn: $smoothPicture)
+                    Picker("Shape", selection: $screenShape) {
+                        ForEach(ScreenShape.allCases) { Text($0.name).tag($0.rawValue) }
+                    }
                     Toggle("Show FPS", isOn: $showStats)
                 }
                 Section {
@@ -981,9 +1031,15 @@ private struct SettingsScreen: View {
                     Text("Loading takes as long as on the console. Try it for a game that freezes while loading.")
                 }
                 Section {
+                    Picker("Vibration", selection: $vibration) {
+                        ForEach(SettingsText.vibration.indices, id: \.self) { i in Text(SettingsText.vibration[i].0).tag(SettingsText.vibration[i].1) }
+                    }
+                    NavigationLink("Controller buttons") { ControlsView(model: model, game: nil) }
+                    if model.padCount > 0 { PlayersRow(model: model) }
+                    Toggle("Start and Select pause", isOn: $pauseButtons)
                     Toggle("Use the game's own driver", isOn: $ownPadDriver)
                 } header: { Text("Controller") } footer: {
-                    Text("Try it for a game that doesn't see the controller. Start the game again afterwards.")
+                    Text("A controller that can't vibrate leaves it to the iPhone. Hold Start and Select together in a game for the pause screen. The game's own driver is for a game that doesn't see the controller; start the game again afterwards.")
                 }
                 Section {
                     Toggle("Draw with the graphics chip", isOn: $gpuRenderer)
@@ -1019,6 +1075,7 @@ private struct SettingsScreen: View {
         .tint(accent)
         .onChange(of: [smoothPicture, autoSkip, coolWhenHot, originalDiscSpeed, ownPadDriver]) { _, _ in model.applySettings() }
         .onChange(of: eeCycleRate) { _, _ in model.applySettings() }
+        .onChange(of: vibration) { _, _ in model.applySettings(); Rumble.shared.knock() }
         .onChange(of: autoSave) { _, _ in model.refreshKept() }
         .onChange(of: gpuRenderer) { _, on in model.setGpuRenderer(on) }
         .onChange(of: gpuRaster) { _, on in model.setGpuRaster(on) }
@@ -1110,6 +1167,14 @@ private struct LicensesScreen: View {
 private struct ProfileScreen: View {
     @ObservedObject var model: EmulatorModel
     @AppStorage("playerName") private var playerName = ""
+    @State private var month = false
+    private var finished: Int { model.library.filter { $0.status == .finished }.count }
+    @ViewBuilder private var streak: some View {
+        let run = model.log.streak
+        if run.best > 1 {
+            LabeledContent("Days in a row", value: run.now == run.best ? "\(run.now), your best" : "\(run.now), best \(run.best)")
+        }
+    }
 
     private var total: Double { model.library.reduce(0) { $0 + ($1.secondsPlayed ?? 0) } }
     private var most: [EmulatorModel.Game] {
@@ -1122,16 +1187,29 @@ private struct ProfileScreen: View {
                 Section {
                     TextField("Your name", text: $playerName).submitLabel(.done)
                 } footer: { Text("Only kept on this iPhone.") }
+                Section(month ? "The last 30 days" : "This week") {
+                    PlayBars(days: model.log.last(month ? 30 : 7))
+                    Picker("Days", selection: $month) {
+                        Text("Week").tag(false)
+                        Text("Month").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    streak
+                }
                 Section("Playing") {
                     LabeledContent("Time played", value: EmulatorModel.timeText(total))
                     LabeledContent("Games", value: "\(model.library.count)")
+                    if finished > 0 { LabeledContent("Finished", value: "\(finished)") }
                     LabeledContent("Memory cards", value: "\(model.memoryCards.count)")
                     LabeledContent("Controller", value: model.controllerName ?? "Touch")
                 }
                 if !most.isEmpty {
                     Section("Most played") {
                         ForEach(most) { game in
-                            LabeledContent(game.name, value: EmulatorModel.timeText(game.secondsPlayed ?? 0))
+                            Button { model.showingHistory = game } label: {
+                                LabeledContent(game.name, value: EmulatorModel.timeText(game.secondsPlayed ?? 0)).contentShape(Rectangle())
+                            }
+                            .foregroundStyle(.primary)
                         }
                     }
                 }

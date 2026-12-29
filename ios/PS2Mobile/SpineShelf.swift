@@ -545,7 +545,8 @@ struct SpineShelf: View {
                 fact("Last played", game.lastPlayed.map { $0.formatted(.relative(presentation: .named)) } ?? "Not yet")
                 fact("Time played", (game.secondsPlayed ?? 0) >= 60 ? EmulatorModel.timeText(game.secondsPlayed ?? 0) : "None yet")
                 fact("Game ID", game.gameID.isEmpty ? "Unknown" : game.gameID)
-                fact("Size", ByteCountFormatter.string(fromByteCount: game.size, countStyle: .file))
+                if let status = model.status(of: game) { fact("Status", status.name) }
+                else { fact("Size", ByteCountFormatter.string(fromByteCount: game.size, countStyle: .file)) }
             }
             .padding(.top, m.wide ? 12 : 18)
             HStack(spacing: 10) {

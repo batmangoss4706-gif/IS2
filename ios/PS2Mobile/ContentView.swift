@@ -38,6 +38,7 @@ struct ContentView: View {
         }
         .sheet(item: $model.report) { ShareSheet(file: $0.file).presentationDetents([.medium, .large]) }
         .sheet(item: $model.showingSettings) { GameSettingsView(model: model, game: $0).preferredColorScheme(.dark) }
+        .sheet(item: $model.showingHistory) { HistoryView(model: model, game: $0).preferredColorScheme(.dark) }
         .sheet(item: $model.showingMods) { ModsView(model: model, game: $0).preferredColorScheme(.dark) }
         .sheet(item: $model.showingStates, onDismiss: { model.closeStates() }) { StatesView(model: model, game: $0).preferredColorScheme(.dark) }
         .sheet(item: $model.showingTrophies, onDismiss: { model.goOnAfterSheet() }) { TrophySheet(trophies: model.trophies, game: $0).preferredColorScheme(.dark) }
@@ -88,7 +89,7 @@ struct ContentView: View {
 
     /// The controller outside a game: first for what lies over the menu, otherwise for the menu.
     private func pressed(_ press: MenuPad.Press) {
-        guard !model.inGame else { return }
+        guard !model.inGame || model.pausing else { return }
         let first = !press.held, yes = first && press.key == .select, no = first && press.key == .back
         if let game = model.askingToContinue {
             if yes { model.askingToContinue = nil; MenuSounds.play(.start); model.resume(game) }
@@ -97,7 +98,7 @@ struct ContentView: View {
             if yes || no { model.alertMessage = nil; model.alertOffersReport = false }
         } else if model.unpacking != nil || model.makingReport || model.report != nil || showImporter || model.namingShelf != nil {
             return
-        } else if showCards || model.editingShelves || model.showingMods != nil || model.showingStates != nil || model.showingTrophies != nil || model.showingSettings != nil {
+        } else if showCards || model.editingShelves || model.showingMods != nil || model.showingStates != nil || model.showingTrophies != nil || model.showingSettings != nil || model.showingHistory != nil {
             // (The save states can be gone through; everything else only scrolls.)
             MenuPad.shared.sheet.send(press)
             if press.isTaken { return }
@@ -109,11 +110,11 @@ struct ContentView: View {
                 MenuSounds.play(.put)
                 showCards = false
                 model.editingShelves = false
-                model.showingMods = nil; model.showingStates = nil; model.showingTrophies = nil; model.showingSettings = nil
+                model.showingMods = nil; model.showingStates = nil; model.showingTrophies = nil; model.showingSettings = nil; model.showingHistory = nil
             default: break
             }
         } else {
-            MenuPad.shared.menu.send(press)
+            if model.pausing { MenuPad.shared.pause.send(press) } else { MenuPad.shared.menu.send(press) }
         }
     }
 
@@ -156,7 +157,7 @@ struct ContentView: View {
                     LinearGradient(colors: [Color(red: 0.073, green: 0.096, blue: 0.133), Color(red: 0.026, green: 0.034, blue: 0.047)],
                                    startPoint: .top, endPoint: .bottom).ignoresSafeArea()
                 }
-                screen
+                screen(wide: wide)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: wide ? .center : .top)
                     .padding(.top, wide ? 0 : geo.safeAreaInsets.top + 44)
                     .ignoresSafeArea()
@@ -174,6 +175,7 @@ struct ContentView: View {
                     if showLog { logView.background(.black.opacity(0.75)).padding(.horizontal, 8) }
                 }
                 TrophyBanners(trophies: model.trophies).padding(.top, showBar ? 52 : 10)
+                if model.pausing { PauseView(model: model, showCards: $showCards).transition(.opacity) }
             }
         }
         .background(Color.black.ignoresSafeArea())
@@ -187,8 +189,9 @@ struct ContentView: View {
             if !Task.isCancelled && !showLog && !showCards { showBar = false }
         }
         // A real controller takes over from the touch controls (the Touch button brings them back).
-        .onAppear { showControls = model.controllerName == nil }
-        .onChange(of: model.controllerName) { _, name in showControls = name == nil }
+        .onAppear { showControls = model.controllerName == nil || model.touchFirst }
+        .onChange(of: model.controllerName) { _, name in showControls = name == nil || model.touchFirst }
+        .onChange(of: model.touchFirst) { _, on in showControls = on || model.controllerName == nil }
     }
 
     private var topBar: some View {
@@ -196,6 +199,7 @@ struct ContentView: View {
         return HStack(spacing: 14) {
             Button { model.goHome() } label: { Label("Menu", systemImage: "house") }
             if model.canSaveStates {
+                Button { model.pause() } label: { Label("Pause", systemImage: "pause.fill") }
                 Button { model.openStates() } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
                 Button { model.openTrophies() } label: { Label("Achievements", systemImage: "trophy") }
             }
@@ -278,10 +282,11 @@ struct ContentView: View {
         .padding(.top, 4)
     }
 
-    @ViewBuilder private var screen: some View {
+    @ViewBuilder private func screen(wide: Bool) -> some View {
+        let shape = ScreenShape(rawValue: model.playSettings.screenShape) ?? .tv
         if model.hasPicture {
             GameScreen(display: model.display)
-                .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                .modifier(Shaped(ratio: wide ? shape.ratio : 4.0 / 3))
                 .overlay(alignment: .top) { if showStats { statsBadge } }
         } else {
             VStack(spacing: 14) {
@@ -324,66 +329,19 @@ struct ContentView: View {
     }
 }
 
+/// Keeps the picture's shape, or lets it have all the room there is.
+private struct Shaped: ViewModifier {
+    let ratio: CGFloat?
+    func body(content: Content) -> some View {
+        if let ratio { content.aspectRatio(ratio, contentMode: .fit) } else { content }
+    }
+}
+
 /// The emulator's own Metal view inside SwiftUI. It draws by itself; nothing here runs per frame.
 struct GameScreen: UIViewRepresentable {
     let display: GameDisplay
     func makeUIView(context: Context) -> GameDisplay { display }
     func updateUIView(_ view: GameDisplay, context: Context) {}
-}
-
-/// Memory card manager: which card is in each slot, plus create / rename / delete.
-/// Cards are plain folders, so they can also be copied in and out with the Files app.
-struct MemoryCardsView: View {
-    @ObservedObject var model: EmulatorModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var renaming: String?
-    @State private var newName = ""
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    ForEach(0..<2, id: \.self) { slot in
-                        Picker("Slot \(slot + 1)", selection: Binding(
-                            get: { model.slotCards[slot] },
-                            set: { model.insert($0, slot: slot) })) {
-                            Text("Empty").tag("")
-                            ForEach(model.memoryCards, id: \.self) { Text($0).tag($0) }
-                        }
-                    }
-                } header: { Text("Inserted") } footer: {
-                    Text("Changes take effect right away; the game sees the card being swapped.")
-                }
-                Section {
-                    ForEach(model.memoryCards, id: \.self) { card in
-                        HStack {
-                            Image(systemName: "sdcard")
-                            Text(card)
-                            Spacer()
-                            if let slot = model.slotCards.firstIndex(of: card) {
-                                Text("Slot \(slot + 1)").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        .swipeActions {
-                            Button(role: .destructive) { model.deleteMemoryCard(card) } label: { Label("Delete", systemImage: "trash") }
-                            Button { renaming = card; newName = card } label: { Label("Rename", systemImage: "pencil") }
-                        }
-                    }
-                    Button { model.createMemoryCard() } label: { Label("New memory card", systemImage: "plus") }
-                } header: { Text("All cards") } footer: {
-                    Text("Each card is a folder in Files › On My iPhone › IS2 › memcards. Copy a folder to back up or share a card; drop one in to add it. Swipe a card to rename or delete it.")
-                }
-            }
-            .navigationTitle("Memory Cards")
-            .toolbar { Button("Done") { dismiss() } }
-            .onAppear { model.refreshMemoryCards() }
-            .alert("Rename card", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-                TextField("Name", text: $newName)
-                Button("Rename") { if let r = renaming { model.renameMemoryCard(r, to: newName) }; renaming = nil }
-                Button("Cancel", role: .cancel) { renaming = nil }
-            }
-        }
-    }
 }
 
 /// A game's mods: codes to switch on and off, and patches to add.
@@ -445,7 +403,7 @@ struct ModsView: View {
 }
 
 /// iOS's own sheet for sending a file.
-private struct ShareSheet: UIViewControllerRepresentable {
+struct ShareSheet: UIViewControllerRepresentable {
     let file: URL
     func makeUIViewController(context: Context) -> UIActivityViewController {
         UIActivityViewController(activityItems: [file], applicationActivities: nil)

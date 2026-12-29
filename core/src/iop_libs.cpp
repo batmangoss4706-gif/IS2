@@ -414,7 +414,7 @@ void IopKernel::libIntrman(int fn) {
         const int irq = static_cast<int>(arg(0));
         if (arg(0) >= 64) { ret(static_cast<uint32_t>(-101)); break; }           // KE_ILLEGAL_INTRCODE
         if (const auto it = handlers_.find(irq); it != handlers_.end() && it->second.func) { ret(static_cast<uint32_t>(-104)); break; }   // KE_FOUND_HANDLER
-        if ((irq == 0 || irq == 11) && !nextVblank_) nextVblank_ = (cycles_ / 614400 + 1) * 614400;     // the picture's start and end
+        if ((irq == 0 || irq == 11) && !nextVblank_) nextVblank_ = (cycles_ / fieldCycles_ + 1) * fieldCycles_;     // the picture's start and end
         handlers_[irq] = Handler{arg(2), arg(3), cpu.gpr[28], static_cast<int>(arg(1)), false};
         ret(KE_OK); break; }
     case 5: {                                                   // ReleaseIntrHandler(irq)
@@ -1108,17 +1108,17 @@ void IopKernel::libTimrman(int fn) {
 
 void IopKernel::libVblank(int fn) {
     switch (fn) {
-    case 4: case 5: case 6: case 7: {                           // WaitVblank*: until the next 1/60 s
+    case 4: case 5: case 6: case 7: {                           // WaitVblank*: until the next picture
         Thread* c = cur();
         ret(0);
         if (!c) break;
-        const uint64_t frame = 614400;
+        const uint64_t frame = fieldCycles_;
         c->wakeAt = (cycles_ / frame + 1) * frame;
         block(Wait::Delay, 0);
         break; }
     case 8:                                                     // RegisterVblankHandler(start/end, priority, handler, arg)
         vblankHandlers_.push_back({arg(0), arg(2), arg(3), cpu.gpr[28]});
-        if (!nextVblank_) nextVblank_ = (cycles_ / 614400 + 1) * 614400;
+        if (!nextVblank_) nextVblank_ = (cycles_ / fieldCycles_ + 1) * fieldCycles_;
         ret(KE_OK); break;
     case 9: {                                                   // ReleaseVblankHandler(start/end, handler)
         const uint32_t e = arg(0), f = arg(1);
@@ -1424,7 +1424,7 @@ bool IopKernel::timedCalls() {
         return true;
     }
     if (wantsVblank() && cycles_ >= nextVblank_) {
-        nextVblank_ = (cycles_ / 614400 + 1) * 614400;
+        nextVblank_ = (cycles_ / fieldCycles_ + 1) * fieldCycles_;
         raiseIrq(0); raiseIrq(11);
         for (const VblankHandler& h : vblankHandlers_)
             defer(h.func, h.arg, 0, 0, h.gp);

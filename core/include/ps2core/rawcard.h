@@ -23,6 +23,7 @@ public:
     // A command (command[0] = 0x81) and as many bytes back. False: nothing there.
     bool packet(const uint8_t* command, size_t size, uint8_t* reply, size_t replySize);
     void swapped() { term_ = 0x55; }            // the driver will take it for a card that has just been put in
+    void renew() { image_.clear(); written_ = false; swapped(); }     // its file was changed from outside: read it again
     void snapshot(Snap& s);
     std::string error;                          // the file couldn't be written
 

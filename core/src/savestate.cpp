@@ -220,7 +220,8 @@ bool System::loadSnapshot(const std::vector<uint8_t>& in, std::string* error) {
     if (vu0Micro_) { cpu_.vu0LiveVf = vu0Micro_->vf; cpu_.vu0LiveVi = vu0Micro_->vi; }
     else cpu_.vu0Live = false;
     if (threads_.size() < 2 || currentThread_ >= threads_.size()) s.fail();
-    if (iopk_) iopk_->drive.likeConsole = drive_.likeConsole;
+    if (iopk_) { iopk_->drive.likeConsole = drive_.likeConsole; iopk_->setFieldCycles(static_cast<uint32_t>(cyclesPerFrame() / 8)); }
+    stopMotors();
     vqIntc_.store(0); vqCsr_.store(0);
     {   // pictures on their way were of the moment left behind
         std::lock_guard<std::mutex> lk(fbMutex_);
