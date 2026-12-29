@@ -2,11 +2,14 @@
 // Counting in the alpha with every pixel its own texel (shadows in Jak and Daxter and Ratchet & Clank), one colour made
 // from others of the same picture through an 8-bit texture (Hulk), and things that only look like either.
 // Usage: own_unit [gpu]   (gpu: with the drawing kernel, where there is one: tools/gpu_emu)
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <random>
 #include <string>
+#include <vector>
 #include "ps2core/gs.h"
 
 using ps2::GS;

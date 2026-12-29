@@ -269,6 +269,12 @@ StopReason System::runFrame() {
             dbgSlice_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tm).count();
         }
 
+        // A program that has lost its way (a damaged disc, say) can end up calling itself without end. Stop it before it
+        // takes all the memory there is and iOS closes the app.
+        if (userCalls_.size() > 4096 && r != StopReason::Error) {
+            cpu_.errorMessage = "the game has gone astray (calls without end)";
+            r = StopReason::Error;
+        }
         if (r == StopReason::Error || r == StopReason::Exit || r == StopReason::Breakpoint) {
             halted_ = true;
             if (!lineBuf_.empty()) { emit(lineBuf_ + "\n"); lineBuf_.clear(); }

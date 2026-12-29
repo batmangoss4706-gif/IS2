@@ -500,7 +500,8 @@ much of the time it was.
 ## Pictures drawn from themselves (29 Dec)
 
 A shape textured with what the shapes before it have drawn has to wait for them: the run ends, pages are copied, a new
-one begins. Three games did that for every shape of their shadows or colours, at about a millisecond of an iPhone's GPU each:
+one begins. Three games did that for every shape of their shadows or colours. Each cost an iPhone 16's GPU about 25
+microseconds: Hulk's 500 a field took 12 to 14 of the 16.7 ms there are (log of 28 Dec).
 
 | Scene (15 fields) | runs before | now |
 |---|---|---|
