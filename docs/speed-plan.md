@@ -466,6 +466,21 @@ stayed there after the hint was switched off. No log from before it has a single
   file name unless the player chose one. `KeepStills.webp` has all of them small, for the list.
 - **Settings for one game**: `GameSettings` holds only what differs; `PlaySettings.general.with(own)` is what is used.
 
+## The console's outside: controllers, cards, discs (29 Dec, later)
+
+- **Motors** (`padMotors`): libpad's "set actuators" (0x07, with the assignment from 0x08) and bytes 3 to 8 of a poll on
+  the wire. `Rumble.swift` hands them to the controller, or to the iPhone for one without motors.
+- **Second port** (`pad2State`, `pad2Connected`), and how hard buttons are pressed (`padPressure`; triggers tell).
+- **European picture**: SetGsCrt mode 3 makes a field last 1/50 s for the EE, the IOP and the app's clock. Such games ran
+  a fifth too fast before.
+- **Cards** (`cardfiles.cpp`): names (icon.sys, Shift-JIS), 3D icons (drawn in software, checked against the icon of a real
+  game), .psu, whole cards of 8 MB and up. An icon's frame is { shape, keys, then for each key its time and value }: texts
+  about the format count one key less and a longer head. `CardBackups.swift` copies a card before a game when it has changed.
+- **Door of the drive** (`DiscTray`, `System::changeDisc`): open 1.5 s, looking 0.6 s, then ready; both libraries tell
+  the game. Save states (version 3) know the label of the disc they were made with.
+- **Where the player is**: the rich presence of an achievement set, for the TV and the history.
+- **Pause screen** (`PauseView`): `pausing` keeps the game halted while sheets come and go over it.
+
 ## Shared faults from the user's game reports (28 Dec)
 
 - **Mipmaps** (`GS::mipLevel`): the smaller copies of a texture were never used, so games that stream textures in small

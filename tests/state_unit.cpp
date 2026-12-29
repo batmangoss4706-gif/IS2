@@ -84,18 +84,22 @@ static void program(const std::string& path) {
         check(a->sys.bus().ram == b->sys.bus().ram && a->sys.bus().iopRam == b->sys.bus().iopRam, "and have the same in their memory");
         check(a->sys.gsVram() == b->sys.gsVram() && a->sys.instructionCount() == b->sys.instructionCount() && a->sys.halted() == b->sys.halted(), "and draw the same");
         // Version 1 ended before the places of the smaller textures and what follows (56 bytes): it still loads.
-        std::vector<uint8_t> first(state.begin(), state.end() - 56);
+        // Version 2 ended before the name of the disc (here: none, only its length).
+        const size_t name = 8;
+        std::vector<uint8_t> first(state.begin(), state.end() - 56 - name), second(state.begin(), state.end() - name);
         auto d = std::make_unique<Machine>(elf);
         StateInfo old = a->sys.stateInfo(); old.version = 1;
         check(d->sys.fitsGame(old, &why) && d->sys.loadSnapshot(first, &why), "a state of the first version can still be loaded");
+        auto e = std::make_unique<Machine>(elf);
+        check(e->sys.loadSnapshot(second, &why) && e->sys.wantsDisc().empty(), "and one of the second");
         // What doesn't fit is refused, not half used without a word.
         std::vector<uint8_t> cut(state.begin(), state.end() - 100);
         auto c = std::make_unique<Machine>(elf);
         check(!c->sys.loadSnapshot(cut, &why) && c->sys.halted(), "a state that ends too early stops the machine");
         StateInfo i = a->sys.stateInfo();
         check(c->sys.fitsGame(i, &why), "a state of this program fits");
-        i.version ^= 1; check(!c->sys.fitsGame(i, &why), "one of another version doesn't");
-        i.version ^= 1; i.game = "SLES-1"; check(!c->sys.fitsGame(i, &why), "nor one of another game");
+        i.version += 1; check(!c->sys.fitsGame(i, &why), "one of another version doesn't");
+        i.version -= 1; i.game = "SLES-1"; check(!c->sys.fitsGame(i, &why), "nor one of another game");
     }
 }
 

@@ -17,11 +17,11 @@ struct ShelfButtons: View {
             Button { model.namingShelf = EmulatorModel.NewShelf(game: game) } label: { Label("New shelf", systemImage: "plus") }
         } label: { Label("Put on a shelf", systemImage: "books.vertical") }
         Menu {
-            Picker("Status", selection: Binding(get: { model.status(of: game) }, set: { model.setStatus($0, for: game) })) {
+            Picker("Status", selection: Binding(get: { model.gameStatus(of: game) }, set: { model.setStatus($0, for: game) })) {
                 Text("None").tag(GameStatus?.none)
                 ForEach(GameStatus.allCases) { Label($0.name, systemImage: $0.symbol).tag(GameStatus?.some($0)) }
             }
-        } label: { Label("How far you are", systemImage: model.status(of: game)?.symbol ?? "flag") }
+        } label: { Label("How far you are", systemImage: model.gameStatus(of: game)?.symbol ?? "flag") }
         Button { model.showingHistory = game } label: { Label("Play history", systemImage: "chart.bar") }
     }
 }

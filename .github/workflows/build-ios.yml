@@ -33,6 +33,8 @@ jobs:
           ./build/mip_unit
           ./build/achievements_unit plain.iso ef00a7755f87f36dacf013fa30c51c08
           ./build/cardfiles_unit
+          python3 tests/make_test_iso.py other.iso --nested tests/bin/disctest.elf
+          ./build/disc_unit plain.iso other.iso
           ./build/pad_unit tests/bin/fliptest.elf
           ./build/state_unit tests/bin/hwtest.elf tests/bin/threadtest.elf tests/bin/kerneltest.elf tests/bin/gstest.elf tests/bin/fliptest.elf
           ./build/ipu_unit tests/data/ipu_a.m2v tests/data/ipu_a.rgb 96 64

@@ -118,11 +118,8 @@ bool System::bootDisc(const std::string& path, std::string* error) {
     disc_ = std::move(disc);
     iso_ = std::move(iso);
     bootInfo_ = info;
-    if (iopk_) {
-        iopk_->dualLayer = iso_->dualLayer();
-        iopk_->layer1Start = iso_->layer1Start();
-        iopk_->discType = disc_->isDvd() ? 0x14 : 0x12;
-    }
+    tray_ = DiscTray{}; nextDisc_.reset(); nextIso_.reset(); wantsDisc_.clear();
+    discIn();
     char buf[200];
     std::snprintf(buf, sizeof buf, "Disc: %s (%s), %s, %u sectors%s%s%s\n", info.gameId.c_str(),
                   iso_->volumeId().c_str(), disc_->isDvd() ? "DVD" : "CD", disc_->sectorCount(),
@@ -134,6 +131,56 @@ bool System::bootDisc(const std::string& path, std::string* error) {
         writeCodes(true); writeCodes(false);
     }
     return true;
+}
+
+// The disc in the drive is another one: what the IOP's side knows of it.
+void System::discIn() {
+    if (!iopk_ || !disc_ || !iso_) return;
+    iopk_->dualLayer = iso_->dualLayer();
+    iopk_->layer1Start = iso_->layer1Start();
+    iopk_->discType = disc_->isDvd() ? 0x14 : 0x12;
+}
+
+std::string System::discLabel() const {
+    return disc_ && iso_ ? iso_->volumeId() + "/" + std::to_string(disc_->sectorCount()) : std::string();
+}
+
+bool System::changeDisc(const std::string& path, bool quietly, std::string* error) {
+    auto bad = [&](const std::string& why) { if (error) *error = why; return false; };
+    if (!loaded_ || halted_) return bad("no game is running");
+    auto disc = std::make_unique<Disc>();
+    std::string why;
+    if (!disc->open(path, &why)) return bad(why);
+    auto iso = std::make_unique<Iso9660>(*disc);
+    if (!iso->mount(&why)) return bad(why);
+    nextDisc_ = std::move(disc); nextIso_ = std::move(iso);
+    wantsDisc_.clear();
+    if (quietly) {
+        iso_ = std::move(nextIso_); disc_ = std::move(nextDisc_);
+        tray_ = DiscTray{};
+        discIn();
+        emit("[cd] the disc is " + discLabel() + " now\n");
+        return true;
+    }
+    iso_.reset(); disc_.reset();                          // the door opens
+    tray_.state = DiscTray::Open; tray_.opened = true;
+    trayAt_ = now() + static_cast<uint64_t>(1.5 * 294912000);
+    tray_.secondsLeft = 2.1;
+    emit("[cd] the door is open\n");
+    return true;
+}
+
+void System::trayTick() {
+    const double left = trayAt_ > now() ? static_cast<double>(trayAt_ - now()) / 294912000 : 0;
+    tray_.secondsLeft = left + (tray_.state == DiscTray::Open ? 0.6 : 0);
+    if (now() < trayAt_) return;
+    if (tray_.state == DiscTray::Open) {
+        iso_ = std::move(nextIso_); disc_ = std::move(nextDisc_);
+        discIn();
+        tray_.state = DiscTray::Looking;
+        trayAt_ = now() + static_cast<uint64_t>(0.6 * 294912000);
+        emit("[cd] a disc was put in: " + discLabel() + "\n");
+    } else { tray_.state = DiscTray::Ready; tray_.secondsLeft = 0; emit("[cd] the drive is ready\n"); }
 }
 
 void System::writeCodes(bool start) {

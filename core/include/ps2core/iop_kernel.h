@@ -52,6 +52,8 @@ public:
     std::function<bool(uint32_t lsn, uint32_t bytes, uint8_t* out)> readSectorAs;       // one sector in another layout (CDs)
     std::function<std::vector<uint8_t>()> tableOfContents;
     DriveTiming drive;
+    DiscTray* tray = nullptr;          // the drive's door, if there is somebody to open it
+    bool driveReady() const { return !tray || tray->state == DiscTray::Ready; }
     std::function<bool(const std::string& path, uint32_t& lsn, uint32_t& size)> findFile;
     bool dualLayer = false; uint32_t layer1Start = 0;    // disc layout, for sceCdReadDvdDualInfo
     int admaLogged_ = 0;

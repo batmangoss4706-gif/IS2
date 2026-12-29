@@ -359,6 +359,18 @@ static std::string TextOfFile(NSString *path) {
     return YES;
 }
 
+- (BOOL)changeDiscToPath:(NSString *)path quietly:(BOOL)quietly error:(NSError **)error {
+    std::string why = "the game is running";
+    if (!self.running && _sys && _booted && _sys->changeDisc(path.fileSystemRepresentation, quietly == YES, &why)) {
+        CrashLogAppend(("[app] another disc: " + std::string(path.lastPathComponent.UTF8String ?: "") + "\n").c_str());
+        return YES;
+    }
+    if (error) *error = [NSError errorWithDomain:@"PS2Mobile" code:7 userInfo:@{NSLocalizedDescriptionKey: ToNSString(why)}];
+    return NO;
+}
+- (NSString *)discLabel { return _sys ? ToNSString(_sys->discLabel()) : @""; }
+- (NSString *)wantsDisc { return _sys ? ToNSString(_sys->wantsDisc()) : @""; }
+
 - (nullable NSData *)memoryImage {
     if (!_sys || !_booted) return nil;
     const BOOL was = self.running;

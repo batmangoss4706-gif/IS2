@@ -195,6 +195,10 @@ void System::snapshotFields(Snap& s) {
         iopk_->sio2.cards[i].snapshot(s);
         if (s.loading() && memcards.changedSince[i]) iopk_->sio2.cards[i].swapped();
     }
+    const std::string mine = discLabel();
+    std::string label = mine;
+    if (!s.loading() || !s.atEnd()) s.io(label);                 // (version 2 ended here)
+    if (s.loading()) wantsDisc_ = label == mine ? "" : label;
 }
 
 bool System::saveSnapshot(std::vector<uint8_t>& out) {
@@ -211,6 +215,10 @@ bool System::loadSnapshot(const std::vector<uint8_t>& in, std::string* error) {
     if (!loaded_) { if (error) *error = "no game is running"; return false; }
     vuSync();
     gs_.finishDrawing();
+    if (tray_.state != DiscTray::Ready) {                        // a disc was just being changed: it is in at once
+        if (nextDisc_) { iso_ = std::move(nextIso_); disc_ = std::move(nextDisc_); discIn(); }
+        tray_ = DiscTray{};
+    }
     Snap s(in.data(), in.size());
     snapshotFields(s);
     // What was translated from the memory before.

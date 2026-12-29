@@ -228,6 +228,7 @@ double System::cdCommandSeconds(uint32_t sid, uint32_t fn) {
     const std::vector<uint8_t>& in = lastRpcPayload_;
     auto arg = [&](size_t i) { return i * 4 + 4 <= in.size() ? rd32(&in[i * 4]) : 0u; };
     const bool dvd = !disc_ || disc_->isDvd();
+    if ((sid == 0x8000059A || sid == 0x8000059C) && arg(0) == 0 && tray_.state != DiscTray::Ready) return tray_.secondsLeft + 0.05;   // until the new disc is there
     if (sid == 0x80000595) {
         switch (fn) {
         case 1: case 2: case 3: case 13: case 19: return drive_.seconds(arg(0), std::min(arg(1), 0x8000u), dvd);
@@ -265,7 +266,7 @@ bool System::cdService(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvSi
         reply(0, 1);
         return true;
     case 0x8000059A: case 0x8000059C:                   // is the drive ready? { 0: wait for it, 1: just ask } -> 2: yes, 6: no
-        reply(0, arg(0) && !cdJobs_.empty() ? 6 : 2);
+        reply(0, arg(0) && (!cdJobs_.empty() || tray_.state != DiscTray::Ready) ? 6 : 2);
         return true;
     case 0x80000597: {                                  // search file: { sceCdlFILE, [attributes], name[256], address, [layer] }
         const size_t at = in.size() >= 0x128 ? 36 : 32; // (the attributes came with later libraries)
@@ -303,10 +304,10 @@ bool System::cdService(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvSi
                 reply(8, bcd(c->tm_mday) << 8 | bcd(c->tm_mon + 1) << 16 | bcd(c->tm_year % 100) << 24);
             }
             return true; }
-        case 3: reply(0, disc_ && disc_->isDvd() ? 0x14 : 0x12); return true;   // disc type: PS2 DVD / PS2 CD
+        case 3: reply(0, tray_.type(disc_ && disc_->isDvd())); return true;   // disc type: PS2 DVD / PS2 CD, or none yet
         case 4: reply(0, cdLastError_); return true;
-        case 5: reply(0, 1); reply(4, 0); return true;  // tray: closed, not opened since
-        case 12: reply(0, cdJobs_.empty() ? 0x0A : 0x06); return true;   // drive status: turning and ready, or reading
+        case 5: reply(0, 1); reply(4, tray_.asked() ? 1 : 0); return true;    // tray: was it opened since the last time?
+        case 12: reply(0, tray_.status(!cdJobs_.empty())); return true;   // drive status: turning and ready, or reading
         case 22:                                        // stop what it is doing
             if (!cdJobs_.empty()) { cdJobs_.front().due = now(); cdJobs_.front().aborted = true; }
             reply(0, 1);
@@ -328,7 +329,7 @@ bool System::cdService(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvSi
             if (fn == 1 && ok && arg(5)) bus_.write32(arg(5), count * size);       // sceCdGetReadPos
             // We write straight into EE memory, so the "unaligned edges" block reports nothing left over.
             if (edges) for (uint32_t k = 0; k < 16; k += 4) bus_.write32(edges + k, 0);
-            cdLastError_ = ok ? 0 : 0x30;                          // 0x30: read error
+            cdLastError_ = ok ? 0 : disc_ ? 0x30 : 0x13;           // read error, or not ready: the door is open
             ++cdReads_;
             if (rpcTracing() || cdReads_ <= 8 || !ok) {
                 char b[128];
@@ -372,7 +373,7 @@ bool System::cdService(uint32_t sid, uint32_t fn, uint32_t recv, uint32_t recvSi
             const bool ok = disc_ && dest + bytes <= bus_.iopRam.size() && disc_->readSectors(lsn, count, &bus_.iopRam[dest]);
             cdLastError_ = ok ? 0 : 0x30;
             return true; }
-        case 14: reply(0, 2); return true;              // ready
+        case 14: reply(0, tray_.state == DiscTray::Ready ? 2 : 6); return true;
         case 15: {                                      // several reads: { lsn, sectors, address (bit 0: IOP) }[64], then the mode
             const uint32_t size = sectorBytes(arg(65 * 3));
             uint32_t bytes = 0;

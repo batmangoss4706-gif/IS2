@@ -405,7 +405,7 @@ final class EmulatorModel: ObservableObject {
         library[i].favorite = on ? true : nil
         saveLibrary()
     }
-    func status(of game: Game) -> GameStatus? { library.first { $0.id == game.id }?.status }
+    func gameStatus(of game: Game) -> GameStatus? { library.first { $0.id == game.id }?.status }
     func setStatus(_ status: GameStatus?, for game: Game) {
         guard let i = library.firstIndex(where: { $0.id == game.id }) else { return }
         library[i].status = status
@@ -791,6 +791,7 @@ final class EmulatorModel: ObservableObject {
     private func leavingApp() {
         guard inGame, playing != nil else { return }
         if emulator.isRunning { emulator.stop(); haltedForBackground = true }
+        if let disc = waitingToNote { waitingToNote = nil; noteDisc(disc) }
         keepMoment(wait: true)
     }
 
@@ -870,6 +871,7 @@ final class EmulatorModel: ObservableObject {
             emulator.stop()
             haltedForSheet = true
         }
+        if let disc = waitingToNote { waitingToNote = nil; noteDisc(disc) }
         return game
     }
 
@@ -935,6 +937,7 @@ final class EmulatorModel: ObservableObject {
             DispatchQueue.main.async { [self] in
                 stateBusy = false
                 if let trouble { stateNote = "Couldn't load it: \(trouble)."; return }
+                putWantedDisc()
                 let fromList = showingStates != nil
                 pausing = false
                 showingStates = nil                             // closeStates() lets the game go on
@@ -1210,6 +1213,8 @@ final class EmulatorModel: ObservableObject {
         if inGame {
             playing = game.id; playingSince = Date(); marksRunning(true)
             sessionSeconds = 0; log.begin(game.id)
+            waitingToNote = nil
+            if state == nil { noteDisc(game) }
             if state == nil { setAside(game) }
             trophies.begin(game, disc: url.path(percentEncoded: false))
         }
@@ -1223,6 +1228,7 @@ final class EmulatorModel: ObservableObject {
         guard playing != nil, emulator.isRunning || haltedForSheet && !emulator.halted else { pausing = false; haltedForSheet = false; backToLibrary(); return }
         emulator.stop()                                            // only halts it; start() goes on from here
         haltedForSheet = false
+        if let disc = waitingToNote { waitingToNote = nil; noteDisc(disc) }
         noteSession()
         playingSince = nil
         paused = playing
@@ -1306,6 +1312,7 @@ final class EmulatorModel: ObservableObject {
                 }
             }
             if scoped { discURL = url }
+            if state != nil { putWantedDisc() }
             emulator.start()
             inGame = true
             GameArt.forgetScenes()
@@ -1315,6 +1322,45 @@ final class EmulatorModel: ObservableObject {
             status = "Couldn't boot \(url.lastPathComponent)"
             alertMessage = "Couldn't boot \(url.lastPathComponent):\n\(error.localizedDescription)"
         }
+    }
+
+    // MARK: Changing the disc
+
+    private static let discsKey = "discs"
+    /// Which game's disc is which, by the emulator's label for it: a save state only knows that.
+    private func noteDisc(_ game: Game) {
+        let label = emulator.discLabel
+        guard !label.isEmpty else { return }
+        var all = UserDefaults.standard.dictionary(forKey: Self.discsKey) as? [String: String] ?? [:]
+        guard all[label] != game.id.uuidString else { return }
+        all[label] = game.id.uuidString
+        UserDefaults.standard.set(all, forKey: Self.discsKey)
+    }
+
+    /// Puts another game's disc into the drive of the one that is on (and halted). Returns why that didn't work.
+    @discardableResult func changeDisc(to game: Game, quietly: Bool = false) -> String? {
+        guard let disc = openFile(of: game) else { return "Couldn't find \(game.fileName). It may have been moved or deleted." }
+        do { try emulator.changeDisc(toPath: disc.url.path(percentEncoded: false), quietly: quietly) } catch {
+            if disc.scoped { disc.url.stopAccessingSecurityScopedResource() }
+            return "\(game.name) can't be put in: \(error.localizedDescription)."
+        }
+        discURL?.stopAccessingSecurityScopedResource()
+        discURL = disc.scoped ? disc.url : nil
+        if quietly { noteDisc(game) } else {
+            // (The label is only there once the door has closed; it is noted when the game halts the next time.)
+            waitingToNote = game
+        }
+        return nil
+    }
+    private var waitingToNote: Game?
+
+    /// A state was made with another disc in the drive than the one that is there now.
+    private func putWantedDisc() {
+        let label = emulator.wantsDisc
+        guard !label.isEmpty else { return }
+        let all = UserDefaults.standard.dictionary(forKey: Self.discsKey) as? [String: String] ?? [:]
+        if let id = all[label], let game = library.first(where: { $0.id.uuidString == id }), changeDisc(to: game, quietly: true) == nil { return }
+        alertMessage = "This save was made with another disc in the drive. Hold Start and Select, or tap the screen and then the pause button, and choose Change disc."
     }
 
     private func releaseDisc() {

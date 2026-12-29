@@ -69,6 +69,13 @@ public:
     std::vector<ModCode> modCodes;
     uint32_t programCrc() const { return programCrc_; }     // of the disc's boot program, as PCSX2 counts it
     bool bootDisc(const std::string& imagePath, std::string* error);
+    // Another disc instead of the one in the drive, for games that come on several or ask for an earlier one's. The game
+    // sees the door open, stay open for a moment, and close (`quietly`: it sees nothing, as after loading a save state).
+    // Between frames. False: it can't be used, and nothing has changed.
+    bool changeDisc(const std::string& imagePath, bool quietly, std::string* error);
+    std::string discLabel() const;                         // tells discs apart: name and size
+    // After loading a save state: the label of the disc it was made with, if that isn't the one in the drive.
+    const std::string& wantsDisc() const { return wantsDisc_; }
     // Not empty: the next disc that is booted is recorded there (Disc::startRecording), at most 112 MB in parts of 28.
     std::string recordTo;
     std::function<void(const std::string&)> onConsole;      // what the program prints
@@ -137,10 +144,11 @@ public:
     // (snapshotReady; it passes within a few frames). loadSnapshot goes into a running game of the same disc; if
     // it fails after it has begun, the machine is halted.
     // Raise kSnapshotVersion whenever something is added (at the end, so that older states can still be read:
-    // 2 brought where the smaller versions of textures are).
-    static constexpr uint32_t kSnapshotVersion = 2;
+    // 2 brought where the smaller versions of textures are),
+    // 3 which disc was in the drive.
+    static constexpr uint32_t kSnapshotVersion = 3;
     std::string alongside;                                     // whatever the app wants kept with a state (achievements' progress)
-    bool snapshotReady() const { return loaded_ && !halted_ && iopk_->quiet() && gfxRecPath_.empty(); }
+    bool snapshotReady() const { return loaded_ && !halted_ && tray_.state == DiscTray::Ready && iopk_->quiet() && gfxRecPath_.empty(); }
     bool saveSnapshot(std::vector<uint8_t>& out);
     bool loadSnapshot(const std::vector<uint8_t>& in, std::string* error);
     // Is there a state in this file that belongs to the game running? If not, why.
@@ -292,6 +300,13 @@ private:
     uint32_t stackBase_ = 0;
     std::unique_ptr<Disc> disc_;
     std::unique_ptr<Iso9660> iso_;
+    DiscTray tray_;
+    uint64_t trayAt_ = 0;
+    std::unique_ptr<Disc> nextDisc_;
+    std::unique_ptr<Iso9660> nextIso_;
+    std::string wantsDisc_;
+    void discIn();
+    void trayTick();
     BootInfo bootInfo_;
     std::vector<std::string> bootArgs_;
     std::vector<int32_t> reportedSyscalls_;

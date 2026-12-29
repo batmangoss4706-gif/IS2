@@ -84,6 +84,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// read on demand, so the app must keep access to it while the game runs.
 - (BOOL)bootDiscAtPath:(NSString *)path error:(NSError **)error;
 
+/// Another disc instead of the one in the drive, for games that come on several or ask for an earlier one's. Only while
+/// the game is halted. It sees the drive's door open and close; `quietly`: it sees nothing (after loading a state).
+- (BOOL)changeDiscToPath:(NSString *)path quietly:(BOOL)quietly error:(NSError **)error NS_SWIFT_NAME(changeDisc(toPath:quietly:));
+/// Tells the discs apart: the name and size of the one in the drive.
+@property (nonatomic, readonly) NSString *discLabel;
+/// After loading a state: the label of the disc it was made with, if that isn't the one in the drive; else "".
+@property (nonatomic, readonly) NSString *wantsDisc;
+
 /// Looks at a disc image without booting it: game ID from SYSTEM.CNF (e.g. "SLUS-21355")
 /// and the disc's volume name. Returns nil (with the reason) if it isn't a PS2/PS1 disc.
 + (nullable NSDictionary<NSString *, NSString *> *)inspectDiscAtPath:(NSString *)path error:(NSError **)error;

@@ -774,7 +774,7 @@ void IopKernel::libCdvdman(int fn) {
         ret(1);
         if (!cdReason_) cdStart(3, 0.0002);
         break; }
-    case 14: if (arg(1)) cpu.write32(arg(1), 0); ret(1); break; // sceCdTrayReq
+    case 14: { const bool was = tray && tray->asked(); if (arg(1)) cpu.write32(arg(1), was ? 1 : 0); ret(1); break; }   // sceCdTrayReq(what, *opened since)
     case 16: {                                                  // sceCdPosToInt(minute, second, sector as decimal digits)
         auto dec = [&](uint32_t a) { const uint32_t v = cpu.read8(a); return (v >> 4) * 10 + (v & 15); };
         ret((dec(arg(0)) * 60 + dec(arg(0) + 1)) * 75 + dec(arg(0) + 2) - 150); break; }
@@ -820,13 +820,18 @@ void IopKernel::libCdvdman(int fn) {
         cur()->wakeAt = cdBusyUntil_ + 200;                     // the callback comes first
         block(Wait::Delay, 0);
         ret(0); break;
-    case 12: ret(discType); break;                              // sceCdGetDiskType
+    case 12: ret(tray ? tray->type(discType == 0x14) : discType); break;           // sceCdGetDiskType
     case 13:                                                    // sceCdDiskReady(0: wait, 1: ask, 8: the drive's own bits)
-        if (arg(0) == 8) { ret(cdReason_ ? 0 : 0x40); break; }
+        if (arg(0) == 8) { ret(cdReason_ || !driveReady() ? 0 : 0x40); break; }
+        if (!driveReady()) {                                    // the player is changing the disc
+            ret(arg(0) == 0 && !inInterrupt_ && cur() ? 2 : 6);
+            if (arg(0) == 0 && !inInterrupt_ && cur()) { cur()->wakeAt = cycles_ + static_cast<uint64_t>((tray->secondsLeft + 0.05) * 36864000); block(Wait::Delay, 0); }
+            break;
+        }
         if (!cdReason_ || arg(0) == 0) { ret(2); break; }
         ret(6); break;
     case 21: ret(cdReason_ ? 0 : 1); break;                     // sceCdCheckCmd: is the drive free?
-    case 28: ret(cdReason_ == 1 ? 0x06 : 0x0A); break;          // sceCdStatus: reading, or spinning and ready
+    case 28: ret(tray ? tray->status(cdReason_ == 1) : cdReason_ == 1 ? 0x06 : 0x0A); break;          // sceCdStatus: reading, or spinning and ready
     case 37: { const uint32_t old = cdCallback_; cdCallback_ = arg(0); cdCallbackGp_ = cpu.gpr[28]; ret(old); break; }   // sceCdCallback
     case 75: ret(1); break;                                     // sceCdMmode
     case 83: {                                                  // sceCdReadDvdDualInfo(int* on_dual, u32* layer1_start)
@@ -867,7 +872,7 @@ void IopKernel::libCdvdman(int fn) {
         break; }
     case 73: case 78: ret(0); break;                            // power-off callbacks: none before
     case 20: ret(0); break;                                     // video discs: can't be read
-    case 90: ret(0x0A); break;                                  // sceCdStatus2
+    case 90: ret(tray ? tray->status(false) : 0x0A); break;                                  // sceCdStatus2
     // Settings, tray, power and drive tricks: done. (Drivers try again until these say so.)
     case 22: case 23: case 25: case 26: case 27: case 29: case 30: case 31: case 32: case 33: case 34: case 41: case 43:
     case 35: case 36: case 42: case 53: case 70: case 109: case 110: case 112: case 115: case 116: case 120: case 125:
@@ -1373,7 +1378,7 @@ bool IopKernel::cdRead(uint32_t lsn, uint32_t n, uint32_t buf, uint32_t mode) {
             for (uint32_t k = 0; k < bytes && ok; ++k) cpu.write8(buf + i * bytes + k, one[k]);
         }
     } else if (n) ok = readDisc(lsn, n, buf);
-    cdError_ = ok ? 0 : 0x30;
+    cdError_ = ok ? 0 : driveReady() ? 0x30 : 0x13;              // (not ready)
     cdReadBytes_ = ok ? n * 2048 : 0;
     cdStart(1, drive.seconds(lsn, std::min(n, 0x8000u), discType == 0x14));
     return true;

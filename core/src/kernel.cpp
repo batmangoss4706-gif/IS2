@@ -1008,6 +1008,7 @@ void System::iopReboot(const std::string& image) {
 }
 
 void System::iopTick() {
+    if (tray_.state != DiscTray::Ready) trayTick();
     if (iopRebootDoneAt_ && now() >= iopRebootDoneAt_) {
         iopRebootDoneAt_ = 0;
         sifSmflg_ |= 0x10000 | 0x20000 | 0x40000;      // SIFINIT | CMDINIT | BOOTEND
@@ -1074,6 +1075,7 @@ void System::setupIopKernel() {
         return disc_ ? disc_->tableOfContents(iso_ && iso_->dualLayer(), iso_ ? iso_->layer1Start() : 0) : std::vector<uint8_t>();
     };
     iopk_->discType = disc_ && !disc_->isDvd() ? 0x12 : 0x14;
+    iopk_->tray = &tray_;
     if (const char* real = std::getenv("PS2_DISC_REAL"); real && *real == '1') drive_.likeConsole = true;    // for tests
     if (const char* own = std::getenv("PS2_REAL_PADMAN"); own && *own == '1') padDriver_ = 1;            // for tests
     iopk_->drive.likeConsole = drive_.likeConsole;

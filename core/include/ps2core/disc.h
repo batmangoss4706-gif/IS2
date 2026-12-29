@@ -95,6 +95,17 @@ struct DriveTiming {
     }
 };
 
+// The drive's door, while the player changes the disc: open with nothing in it, then shut and looking at the new one.
+struct DiscTray {
+    enum State { Ready, Open, Looking } state = Ready;
+    bool opened = false;                          // since the program last asked (sceCdTrayReq)
+    bool asked() { const bool was = opened; opened = false; return was; }
+    double secondsLeft = 0;                       // until it is ready again
+    // As the drive library numbers them.
+    uint32_t type(bool dvd) const { return state == Open ? 0x00 : state == Looking ? 0x01 : dvd ? 0x14 : 0x12; }
+    uint32_t status(bool reading) const { return state == Open ? 0x01 : state == Looking ? 0x02 : reading ? 0x06 : 0x0A; }
+};
+
 struct DiscFile {
     std::string name;   // as stored on disc, without the ";1" version suffix
     uint32_t lba = 0;
