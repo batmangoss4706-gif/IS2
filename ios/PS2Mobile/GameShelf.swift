@@ -222,11 +222,12 @@ private struct ShelfBox: View {
     let isNew: Bool
     let isPaused: Bool
     let isOut: Bool
+    let isChosen: Bool
     let open: (CGRect) -> Void
     @State private var landed: Bool
 
-    init(game: EmulatorModel.Game, width: CGFloat, isNew: Bool, isPaused: Bool, isOut: Bool, open: @escaping (CGRect) -> Void) {
-        self.game = game; self.width = width; self.isNew = isNew; self.isPaused = isPaused; self.isOut = isOut; self.open = open
+    init(game: EmulatorModel.Game, width: CGFloat, isNew: Bool, isPaused: Bool, isOut: Bool, isChosen: Bool, open: @escaping (CGRect) -> Void) {
+        self.game = game; self.width = width; self.isNew = isNew; self.isPaused = isPaused; self.isOut = isOut; self.isChosen = isChosen; self.open = open
         _landed = State(initialValue: !isNew)
     }
 
@@ -253,8 +254,12 @@ private struct ShelfBox: View {
                         }
                         .overlay(alignment: .bottom) { if isPaused { pausedTag } }
                         .contentShape(Rectangle())
+                        .modifier(PadRing(on: isChosen, shape: RoundedRectangle(cornerRadius: width * 0.03)))
                 }
                 .buttonStyle(PullOut())
+                .onReceive(MenuPad.shared.menu) { press in
+                    if isChosen, press.key == .select, !press.held, press.take() { open(g.frame(in: .global)) }
+                }
             }
             .frame(width: width, height: height)
             .opacity(landed && !isOut ? 1 : 0)
@@ -269,7 +274,7 @@ private struct ShelfBox: View {
             guard !landed else { return }
             // After the camera has come down to the shelf.
             withAnimation(.spring(response: 0.42, dampingFraction: 0.6).delay(1.55)) { landed = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.78) { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.78) { UIImpactFeedbackGenerator(style: .medium).impactOccurred(); MenuSounds.play(.put) }
         }
     }
 
@@ -278,6 +283,28 @@ private struct ShelfBox: View {
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(ThemeStore.shared.current == .original ? Color(red: 0.48, green: 0.27, blue: 0.95) : ThemeStore.badge, in: Capsule())
             .padding(.bottom, 8)
+    }
+}
+
+/// The player has a real controller in hand: the one on the table is gone, only its stand is left. A piece of the
+/// room without it, laid over the room; its edges are the same as what is under them.
+struct EmptyStand: View {
+    let stand: SceneInfo.Stand
+    /// Of the whole room.
+    let width: CGFloat, height: CGFloat
+    let away: Bool
+    static let fade = Animation.easeInOut(duration: 0.55)
+    @Environment(\.themeVersion) private var themeVersion
+    var body: some View {
+        let _ = themeVersion
+        if let image = GameArt.bundled(stand.picture, matching: stand.room) {
+            Image(uiImage: image).resizable()
+                .frame(width: stand.part.width * width, height: stand.part.height * height)
+                .offset(x: stand.part.minX * width, y: stand.part.minY * height)
+                .opacity(away ? 1 : 0)
+                .animation(Self.fade, value: away)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -293,6 +320,8 @@ struct RoomView: View {
     let topInset: CGFloat
     /// Only the picture, without boxes and scrolling (behind the other kind of shelf).
     var still = false
+    /// The box the controller is at.
+    var chosen: Int?
     let open: (EmulatorModel.Game, CGRect) -> Void
     let chooseCover: (EmulatorModel.Game) -> Void
     let remove: (EmulatorModel.Game) -> Void
@@ -334,6 +363,10 @@ struct RoomView: View {
                 .padding(.bottom, shelf ? -drop : 0)
             }
             .scrollDisabled(!shelf)
+            .onChange(of: chosen) { _, i in
+                guard shelf, let i else { return }
+                MenuPad.scroll(to: CGFloat(max(0, i / side.columns - (wide ? 0 : 1))) * rowHeight)
+            }
             .onChange(of: shelf) { _, on in
                 if !on { withAnimation(Self.pan) { proxy.scrollTo("room", anchor: .top) } }
             }
@@ -344,13 +377,19 @@ struct RoomView: View {
     private var room: some View {
         let w = side.roomSize.width * roomScale, h = side.roomSize.height * roomScale
         let tv = wide ? SceneInfo.tvWide : SceneInfo.tvTall
+        let stand = wide ? SceneInfo.standWide : SceneInfo.standTall, away = model.controllerName != nil
         return ZStack(alignment: .topLeading) {
             if let image = GameArt.bundled(side.room) { Image(uiImage: image).resizable().frame(width: w, height: h) }
+            EmptyStand(stand: stand, width: w, height: h, away: away)
             // What the TV throws on its frame, the table and the console, in the picture's own colours.
             if let light = GameArt.bundled(wide ? "TubeLightWide.jpg" : "TubeLight.jpg") {
                 let reach = w * light.size.height / light.size.width
                 ZStack {
                     Image(uiImage: light).resizable()
+                    // (Without the controller in its way.)
+                    if let free = GameArt.bundled(wide ? "TubeLightWideOut.jpg" : "TubeLightOut.jpg") {
+                        Image(uiImage: free).resizable().opacity(away ? 1 : 0).animation(EmptyStand.fade, value: away)
+                    }
                     Group {
                         if let colours = GameArt.screenLight(featured.id, tube: tv, lit: reach / h) {
                             Image(uiImage: colours).resizable().interpolation(.high)
@@ -364,7 +403,7 @@ struct RoomView: View {
                 .frame(width: w, height: reach)
                 .blendMode(.plusLighter)
             }
-            TubePicture(shot: GameArt.shot(featured.id), maskName: wide ? "TubeWide.png" : "Tube.png", room: GameArt.bundled(side.room), tube: tv)
+            TubePicture(shot: GameArt.shot(featured.id), maskName: wide ? "TubeWide.png" : "Tube.png", room: GameArt.bundled(side.room), tube: tv, stand: stand, away: away)
                 .frame(width: tv.width * w, height: tv.height * h)
                 .offset(x: tv.minX * w, y: tv.minY * h)
         }
@@ -395,7 +434,7 @@ struct RoomView: View {
                         .opacity(shelf ? 1 : 0)
                         .accessibilityHidden(true)
                     ShelfBox(game: game, width: w, isNew: model.arrived.contains(game.id), isPaused: model.paused == game.id,
-                             isOut: out == game.id, open: { open(game, $0) })
+                             isOut: out == game.id, isChosen: chosen == i, open: { open(game, $0) })
                         .contextMenu {
                             Button { open(game, .zero) } label: { Label("Play", systemImage: "play") }
                             Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
@@ -444,16 +483,24 @@ struct DiscShow: View {
         }
         .contentShape(Rectangle())
         .onTapGesture { finish() }
+        .onReceive(MenuPad.shared.menu) { press in
+            if press.key == .select || press.key == .back, !press.held, press.take() { finish() }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Starting \(game.name)")
         .task {
             let tap = UIImpactFeedbackGenerator(style: .light), click = UIImpactFeedbackGenerator(style: .rigid)
             tap.prepare()
+            MenuSounds.play(.start)
             try? await Task.sleep(nanoseconds: 520_000_000)
             if Task.isCancelled { return }
             tap.impactOccurred()
             click.prepare()
-            try? await Task.sleep(nanoseconds: UInt64((Self.discIn - 0.52) * 1_000_000_000))
+            // The sound of the slot: the disc slides for a while, then it is caught.
+            try? await Task.sleep(nanoseconds: UInt64((Self.discIn - 0.52 - 0.6) * 1_000_000_000))
+            if Task.isCancelled { return }
+            MenuSounds.play(.disc)
+            try? await Task.sleep(nanoseconds: 600_000_000)
             if Task.isCancelled { return }
             click.impactOccurred()
             try? await Task.sleep(nanoseconds: UInt64((Self.length - Self.discIn) * 1_000_000_000))

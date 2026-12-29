@@ -61,7 +61,7 @@ NSData *file(std::vector<uint8_t> &px, int w, int h, bool png) {
 }
 
 /// Which layers a picture is made of, and where the console's part of them starts.
-struct Room { const char *name, *layers; bool studio; int x, y, rows; float devices; };
+struct Room { const char *name, *layers; bool studio; int x, y, rows; float devices; int logo; };
 constexpr Room kRooms[] = {
 #include "ThemeRooms.h"
 };
@@ -95,7 +95,7 @@ constexpr Room kRooms[] = {
     theme::Scene scene;
     scene.base = base; scene.devices = devices; scene.wallLeft = left; scene.wallRight = right;
     scene.plain = plain; scene.metal = metal; scene.clear = clear;
-    scene.x = room.x; scene.y = room.y; scene.deviceLight = room.devices;
+    scene.x = room.x; scene.y = room.y; scene.deviceLight = room.devices; scene.logo = room.logo;
     std::vector<uint8_t> out((size_t)base.w * (size_t)base.h * 4, 0);
     uint8_t *px = out.data();
     const int rows = room.rows > 0 ? MIN(room.rows, base.h) : base.h, bands = 16;

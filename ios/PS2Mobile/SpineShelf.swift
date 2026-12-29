@@ -301,6 +301,10 @@ struct SpineShelf: View {
     @State private var turning: CGFloat = 0
     /// How far round the box is when it stands on the shelf: 90, or whole turns more or less, so that it doesn't unwind.
     @State private var home: CGFloat = 90
+    /// What the controller is at while a box is out.
+    private enum Spot { case play, putBack, trophies }
+    @State private var spot = Spot.play
+    private var padded: Bool { model.controllerName != nil }
 
     private var m: SpineMetrics { SpineMetrics(size: size, topInset: topInset) }
     private var at: CGFloat { min(max(CGFloat(selected) + drag, -0.45), CGFloat(max(games.count, 1)) - 0.55) }
@@ -336,9 +340,12 @@ struct SpineShelf: View {
             landed = 0
             // After the camera has come down.
             withAnimation(.spring(response: 0.42, dampingFraction: 0.62).delay(1.55)) { landed = 1 }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.78) { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.78) { UIImpactFeedbackGenerator(style: .medium).impactOccurred(); MenuSounds.play(.put) }
         }
         .onChange(of: shelf) { _, on in if !on { picked = nil; pulled = false } }
+        .onChange(of: Int(at.rounded())) { _, _ in if shelf && picked == nil { MenuSounds.play(.move) } }
+        .onReceive(MenuPad.shared.menu) { pressed($0) }
+        .onReceive(MenuPad.shared.spin) { if picked != nil && pulled { turn += $0 } }
         .onChange(of: games.count) { _, n in if selected >= n { selected = max(0, n - 1) } }
     }
 
@@ -356,6 +363,47 @@ struct SpineShelf: View {
             }
     }
 
+    /// The controller: along the row, and what can be done with the box that is out.
+    private func pressed(_ press: MenuPad.Press) {
+        guard shelf, playing == nil, !games.isEmpty else { return }
+        let first = !press.held
+        guard let game = picked else {
+            switch press.key {
+            case .left, .right:
+                guard press.take() else { return }
+                let to = selected + (press.key == .right ? 1 : -1)
+                guard games.indices.contains(to) else { if first { MenuSounds.play(.end) }; return }
+                UISelectionFeedbackGenerator().selectionChanged()
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { selected = to }
+            case .select: if first, press.take() { pull(min(max(selected, 0), games.count - 1)) }
+            default: break
+            }
+            return
+        }
+        guard pulled, first else { return }
+        func go(_ to: Spot) { MenuSounds.play(to == spot ? .end : .move); spot = to }
+        switch press.key {
+        case .left: if press.take() { go(.play) }
+        case .right: if press.take() { go(.putBack) }
+        case .down: if press.take() { go(.trophies) }
+        case .up: if press.take() { go(.play) }
+        case .turn: if press.take() { turnOver() }
+        case .back: if press.take() { putBack() }
+        case .select:
+            guard press.take() else { return }
+            switch spot {
+            case .play: start(game)
+            case .putBack: putBack()
+            case .trophies: model.showingTrophies = game
+            }
+        default: break
+        }
+    }
+
+    private func start(_ game: EmulatorModel.Game) {
+        if model.paused == game.id { MenuSounds.play(.start); model.continuePaused() } else { play(game, shown, facing) }
+    }
+
     private func place(_ i: Int) -> CGFloat { m.x(i, at: at, count: games.count) }
 
     private func tapped(_ p: CGPoint) {
@@ -371,8 +419,9 @@ struct SpineShelf: View {
         guard picked == nil, games.indices.contains(i) else { return }
         pulledFrom = place(i)
         pulled = false
-        turn = 0; turning = 0; home = 90
+        turn = 0; turning = 0; home = 90; spot = .play
         picked = games[i]
+        MenuSounds.play(.pull)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { selected = i; drag = 0 }
         DispatchQueue.main.async { withAnimation(.spring(response: 0.62, dampingFraction: 0.8)) { pulled = true } }
@@ -380,6 +429,7 @@ struct SpineShelf: View {
     private func putBack() {
         pulledFrom = place(selected)
         home = 90 + 360 * ((yaw - 90) / 360).rounded()
+        MenuSounds.play(.put)
         withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) { pulled = false }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { if !pulled { picked = nil } }
     }
@@ -400,6 +450,7 @@ struct SpineShelf: View {
         let goal: CGFloat = abs(facing) < 90 ? 156 : 24
         var way = goal - facing
         way -= 360 * (way / 360).rounded()
+        MenuSounds.play(.turn)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.spring(response: 0.75, dampingFraction: 0.82)) { turn += way }
     }
@@ -426,6 +477,7 @@ struct SpineShelf: View {
                     .onChanged { turning = $0.translation.width * 0.8 }
                     .onEnded { value in
                         let on = min(max((value.predictedEndTranslation.width - value.translation.width) * 0.8, -220), 220)
+                        if abs(on) > 45 { MenuSounds.play(.turn) }
                         withAnimation(.spring(response: 0.8, dampingFraction: 0.95)) { turn += turning + on; turning = 0 }
                     })
                 .accessibilityElement()
@@ -457,9 +509,8 @@ struct SpineShelf: View {
             }
             .padding(.top, m.wide ? 12 : 18)
             HStack(spacing: 10) {
-                PlayButton(title: waiting ? "Continue" : "Play", height: m.wide ? 46 : 52) {
-                    if waiting { model.continuePaused() } else { play(game, shown, facing) }
-                }
+                PlayButton(title: waiting ? "Continue" : "Play", height: m.wide ? 46 : 52) { start(game) }
+                    .modifier(PadRing(on: padded && spot == .play, shape: Capsule()))
                 Button(action: putBack) {
                     Text("Put back").font(.system(size: 17, weight: .semibold))
                         .frame(width: m.wide ? 104 : 116, height: m.wide ? 46 : 52)
@@ -467,6 +518,7 @@ struct SpineShelf: View {
                         .modifier(Glass(shape: Capsule()))
                 }
                 .buttonStyle(.plain)
+                .modifier(PadRing(on: padded && spot == .putBack, shape: Capsule()))
                 Menu {
                     if waiting { Button { play(game, shown, facing) } label: { Label("Start over", systemImage: "arrow.counterclockwise") } }
                     Button { model.showingStates = game } label: { Label("Save states", systemImage: "clock.arrow.circlepath") }
@@ -485,6 +537,7 @@ struct SpineShelf: View {
             }
             .padding(.top, m.wide ? 16 : 24)
             TrophyLine(trophies: model.trophies, game: game, height: m.wide ? 42 : 50) { model.showingTrophies = game }
+                .modifier(PadRing(on: padded && spot == .trophies, shape: Capsule()))
                 .padding(.top, 10)
         }
         .foregroundStyle(.white)

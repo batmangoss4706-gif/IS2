@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -31,6 +32,8 @@ struct ContentView: View {
                 MenuView(model: model, showImporter: $showImporter, showCards: $showCards)
             }
         }
+        .overlay(alignment: .top) { ControllerBubble(notice: model.controllerNotice) }
+        .onReceive(MenuPad.shared.presses) { pressed($0) }
         .overlay { if let job = model.unpacking { unpackingView(job) } }
         .overlay {
             if model.makingReport {
@@ -76,6 +79,33 @@ struct ContentView: View {
         .onAppear { model.setVuThread(vuThread); model.setEeCycleRate(eeCycleRate); model.setAutoSkip(autoSkip); model.setCoolWhenHot(coolWhenHot); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setSmoothPicture(smoothPicture); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.setOriginalDiscSpeed(originalDiscSpeed); model.setOwnPadDriver(ownPadDriver); model.setRetroFilter(retroLook, amount: retroAmount) }
         .onChange(of: retroLook) { _, look in model.setRetroFilter(look, amount: retroAmount) }
         .onChange(of: retroAmount) { _, amount in model.setRetroFilter(retroLook, amount: amount) }
+    }
+
+    /// The controller outside a game: first for what lies over the menu, otherwise for the menu.
+    private func pressed(_ press: MenuPad.Press) {
+        guard !model.inGame else { return }
+        let first = !press.held, yes = first && press.key == .select, no = first && press.key == .back
+        if model.askingToContinue != nil {
+            if yes { model.askingToContinue = nil; MenuSounds.play(.start); model.continuePaused() }
+            if no { model.askingToContinue = nil }
+        } else if model.alertMessage != nil {
+            if yes || no { model.alertMessage = nil; model.alertOffersReport = false }
+        } else if model.unpacking != nil || model.makingReport || model.report != nil || showImporter {
+            return
+        } else if showCards || model.showingMods != nil || model.showingStates != nil || model.showingTrophies != nil {
+            switch press.key {
+            case .up, .down:
+                if MenuPad.scroll(by: press.key == .up ? -190 : 190) { MenuSounds.play(.move) } else if first { MenuSounds.play(.end) }
+            case .back:
+                guard first, !model.stateBusy else { return }
+                MenuSounds.play(.put)
+                showCards = false
+                model.showingMods = nil; model.showingStates = nil; model.showingTrophies = nil
+            default: break
+            }
+        } else {
+            MenuPad.shared.menu.send(press)
+        }
     }
 
     /// Shown over the menu while a compressed game is unpacked.

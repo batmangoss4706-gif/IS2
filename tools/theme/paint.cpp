@@ -8,9 +8,9 @@ static theme::Look look(const Lk *l) {
     theme::Look o; o.shell = l->shell; o.light = l->light; o.wallLeft = l->left; o.wallRight = l->right; o.ink = l->ink;
     o.plain = l->plain; o.metal = l->metal; o.clear = l->clear; o.pale = l->pale != 0; return o;
 }
-void paint_room(const Pic *l, int x, int y, float devices, const Lk *k, Pic film, uint8_t *out, int rows) {
+void paint_room(const Pic *l, int x, int y, float devices, const Lk *k, Pic film, uint8_t *out, int rows, int logo) {
     theme::Scene s; s.base = p(l[0]); s.devices = p(l[1]); s.wallLeft = p(l[2]); s.wallRight = p(l[3]); s.plain = p(l[4]); s.metal = p(l[5]); s.clear = p(l[6]);
-    s.x = x; s.y = y; s.deviceLight = devices;
+    s.x = x; s.y = y; s.deviceLight = devices; s.logo = logo;
     theme::paint(s, look(k), theme::Film(p(film)), out, 0, rows);
 }
 void paint_pad(const Pic *l, const Lk *k, Pic film, uint8_t *out) {

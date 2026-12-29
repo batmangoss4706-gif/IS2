@@ -11,6 +11,11 @@ final class EmulatorModel: ObservableObject {
     @Published var logLines: [String] = []
     @Published var status = ""
     @Published var controllerName: String?
+    /// A controller has just come or gone: shown at the top for a moment.
+    struct ControllerNotice: Identifiable, Equatable { let id = UUID(); let name: String; let on: Bool }
+    @Published private(set) var controllerNotice: ControllerNotice?
+    private var attached: Set<ObjectIdentifier> = []
+    private var fromMenu: PadButtons = []
     /// On-screen performance readout: game frames per second, speed vs a real PS2, MIPS.
     @Published var fps: Double = 0
     @Published var speedPercent: Double = 0
@@ -63,12 +68,11 @@ final class EmulatorModel: ObservableObject {
         NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] note in
             if let c = note.object as? GCController { self?.attach(c) }
         }
-        NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
-            self?.controllerName = nil
-            self?.controllerButtons = []
-            self?.controllerAnalog = 0x80808080
+        NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] note in
+            if let c = note.object as? GCController { self?.detach(c) }
         }
-        GCController.controllers().forEach(attach)
+        // (One that is there already is told about once the menu is.)
+        GCController.controllers().forEach { attach($0, tellAfter: 1.1) }
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -304,7 +308,7 @@ final class EmulatorModel: ObservableObject {
     /// Games added just now, until the menu has put them on the shelf.
     @Published var arrived: Set<UUID> = []
     /// True while a game is on screen; false shows the game menu.
-    @Published var inGame = false
+    @Published var inGame = false { didSet { MenuPad.shared.awake = !inGame } }
 
     private var libraryFile: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -1022,11 +1026,53 @@ final class EmulatorModel: ObservableObject {
         emulator.analog = both
     }
 
-    private func attach(_ controller: GCController) {
+    /// The button that chose the game in the menu isn't for the game: it counts there once it has been let go.
+    private func pressed(_ now: PadButtons) {
+        if inGame { fromMenu.formIntersection(now) } else { fromMenu = now }
+        controllerButtons = now.subtracting(fromMenu)
+    }
+
+    /// What to call it: "Backbone One", "DualSense Controller", "Xbox Controller".
+    private static func name(of controller: GCController) -> String {
+        let plain = ["", "controller", "gamepad", "unknown", "mfi"]
+        for name in [controller.vendorName ?? "", controller.productCategory] {
+            let short = name.replacingOccurrences(of: "Wireless Controller", with: "Controller").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !plain.contains(short.lowercased()) { return short }
+        }
+        return "Controller"
+    }
+
+    private func tell(_ name: String, on: Bool, after wait: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self else { return }
+            let notice = ControllerNotice(name: name, on: on)
+            self.controllerNotice = notice
+            if !self.inGame { MenuSounds.play(on ? .plug : .unplug) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.4) { if self.controllerNotice == notice { self.controllerNotice = nil } }
+        }
+    }
+
+    private func detach(_ controller: GCController) {
+        guard attached.remove(ObjectIdentifier(controller)) != nil else { return }
+        controllerButtons = []
+        controllerAnalog = 0x80808080
+        MenuPad.shared.unplugged()
+        tell(Self.name(of: controller), on: false, after: 0.25)
+        // Another one that is still there takes over.
+        controllerName = nil
+        if let other = GCController.controllers().first(where: { $0 !== controller && $0.extendedGamepad != nil }) { attach(other) }
+    }
+
+    private func attach(_ controller: GCController) { attach(controller, tellAfter: 0.25) }
+    /// (`tellAfter`: plugging one in often switches the sound to it as well; the chime waits for that.)
+    private func attach(_ controller: GCController, tellAfter wait: TimeInterval) {
         guard let pad = controller.extendedGamepad else { return }
-        controllerName = controller.vendorName ?? "Controller"
+        controllerName = Self.name(of: controller)
+        MenuPad.shared.learn(pad)
+        if attached.insert(ObjectIdentifier(controller)).inserted { tell(Self.name(of: controller), on: true, after: wait) }
         pad.valueChangedHandler = { [weak self] gamepad, _ in
-            self?.controllerButtons = PadButtons(gamepad: gamepad)
+            self?.pressed(PadButtons(gamepad: gamepad))          // (first: the menu may start the game right away)
+            MenuPad.shared.update(gamepad)
             let left = gamepad.leftThumbstick, right = gamepad.rightThumbstick
             self?.controllerAnalog = Self.stick(CGFloat(right.xAxis.value), CGFloat(right.yAxis.value))
                 | (Self.stick(CGFloat(left.xAxis.value), CGFloat(left.yAxis.value)) << 16)

@@ -442,6 +442,15 @@ that way (Crash 100 % to 27 %, Ratchet to 20 %, Colossus' cutscenes to 30 %: "pr
 stayed there after the hint was switched off. No log from before it has a single such second. Fixed priorities
 (`promoteThread`) don't have that problem.
 
+## A controller in the menu (29 Dec)
+
+- `MenuPad` turns a controller into a few keys. `ContentView` gets every press first (alerts, sheets) and passes the rest
+  on to `menu`; whoever is on the screen `take`s it. A game never sees a press that was made in the menu.
+- The room without its controller is a patch (`Out*.jpg`, `EmptyStand`) with layers of its own, so that themes paint it
+  like the rest. Its edges run into the old layers, and it reaches up into the TV's glass, where the controller is
+  reflected. `TubeLight*Out.jpg` is the TV's light without the controller in its way.
+- The sounds come out of `tools/sounds/make.py`; nothing is sampled.
+
 ## Shared faults from the user's game reports (28 Dec)
 
 - **Mipmaps** (`GS::mipLevel`): the smaller copies of a texture were never used, so games that stream textures in small

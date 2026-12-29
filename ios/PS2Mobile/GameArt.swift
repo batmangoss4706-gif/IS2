@@ -71,6 +71,12 @@ enum GameArt {
         return image
     }
 
+    /// A picture that is laid over part of `room`, in the same colours as that is now; nil while only one of them is painted.
+    static func bundled(_ name: String, matching room: String) -> UIImage? {
+        func painted(_ name: String) -> Bool { ThemeStore.place(of: name).file.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
+        return painted(room) == painted(name) ? bundled(name) : nil
+    }
+
     /// The light a game's last picture gives off, over the part of the room that is `lit` (from the
     /// top): next to the tube the colours that are near its edge. A few pixels, to be drawn large.
     static func screenLight(_ id: UUID, tube: CGRect, lit: CGFloat) -> UIImage? {
@@ -228,4 +234,11 @@ enum SceneInfo {
     static let wide = CGSize(width: 1704, height: 786)
     static let tvTall = CGRect(x: 0.29208, y: 0.23403, width: 0.59196, height: 0.19513)
     static let tvWide = CGRect(x: 0.56464, y: 0.16364, width: 0.25608, height: 0.39286)
+
+    /// The part of a room with the controller's stand, without the controller (0...1).
+    struct Stand { let picture: String, room: String, part: CGRect }
+    static let standTall = Stand(picture: "OutLiving.jpg", room: "SceneLiving.jpg", part: CGRect(x: 0.261238, y: 0.375587, width: 0.597116, height: 0.172144))
+    static let standWide = Stand(picture: "OutLivingWide.jpg", room: "SceneLivingWide.jpg", part: CGRect(x: 0.548709, y: 0.432570, width: 0.296362, height: 0.371501))
+    static let studioTall = Stand(picture: "OutStudio.jpg", room: "SceneStudio.jpg", part: CGRect(x: 0.118745, y: 0.430360, width: 0.695505, height: 0.179969))
+    static let studioWide = Stand(picture: "OutStudioWide.jpg", room: "SceneStudioWide.jpg", part: CGRect(x: 0.516432, y: 0.489822, width: 0.272887, height: 0.305344))
 }

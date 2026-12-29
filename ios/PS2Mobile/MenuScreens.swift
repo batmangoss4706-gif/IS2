@@ -9,7 +9,7 @@ struct MenuView: View {
     @Binding var showImporter: Bool
     @Binding var showCards: Bool
 
-    enum Tab { case games, trophies, settings, profile }
+    enum Tab: CaseIterable { case games, trophies, settings, profile }
     @State private var tab = Tab.games
     /// The camera is down at the shelf (all games) instead of at the TV (the last game).
     @State private var shelf = false
@@ -57,7 +57,11 @@ struct MenuView: View {
             Task { await useCover(item, for: game) }
         }
         .onChange(of: model.arrived) { _, new in if !new.isEmpty { showArrivals() } }
+        .onChange(of: tab) { _, _ in MenuSounds.play(.tab) }
+        .onChange(of: shelf) { _, down in MenuSounds.play(down ? .down : .up) }
+        .onReceive(MenuPad.shared.menu) { pressed($0) }
         .onAppear {
+            MenuSounds.getReady()
             if !model.arrived.isEmpty { showArrivals() }
             let owner = model, games = model.library.map(\.id)
             DispatchQueue.global(qos: .utility).async {
@@ -84,6 +88,26 @@ struct MenuView: View {
             } else {
                 StudioScreen(model: model, wide: wide, showImporter: $showImporter, showCards: $showCards)
             }
+        }
+    }
+
+    /// The controller's buttons, as far as they aren't for what the Games tab shows.
+    private func pressed(_ press: MenuPad.Press) {
+        guard opening == nil else { return }
+        switch press.key {
+        case .tabLeft, .tabRight:
+            guard !press.held, press.take(), let i = Tab.allCases.firstIndex(of: tab) else { return }
+            let to = i + (press.key == .tabLeft ? -1 : 1)
+            if Tab.allCases.indices.contains(to) { tab = Tab.allCases[to] } else { MenuSounds.play(.end) }
+        case .up, .down:
+            guard tab != .games, press.take() else { return }
+            let went = MenuPad.scroll(by: press.key == .up ? -190 : 190)
+            if went { MenuSounds.play(.move) } else if !press.held { MenuSounds.play(.end) }
+        case .back:
+            if tab != .games, !press.held, press.take() { tab = .games }
+        case .select:
+            if tab == .games, model.library.isEmpty, !press.held, press.take() { showImporter = true }
+        default: break
         }
     }
 
@@ -257,6 +281,8 @@ private struct MenuTabBar: View {
 private struct SceneImage: View {
     let name: String
     let size: CGSize
+    let stand: SceneInfo.Stand
+    let away: Bool
     @Environment(\.themeVersion) private var themeVersion
 
     var body: some View {
@@ -269,6 +295,7 @@ private struct SceneImage: View {
                 if let image = GameArt.bundled(name) {
                     Image(uiImage: image).resizable().frame(width: w, height: h)
                 }
+                EmptyStand(stand: stand, width: w, height: h, away: away)
             }
             .frame(width: w, height: h, alignment: .topLeading)
             .offset(x: x)
@@ -286,6 +313,9 @@ struct TubePicture: View {
     let room: UIImage?
     /// Where the tube is in the room (0...1).
     let tube: CGRect
+    /// The controller shows in the glass too, as long as it is there.
+    let stand: SceneInfo.Stand
+    let away: Bool
     @Environment(\.themeVersion) private var themeVersion
 
     var body: some View {
@@ -311,7 +341,11 @@ struct TubePicture: View {
             if let room {
                 GeometryReader { g in
                     let w = g.size.width / tube.width, h = g.size.height / tube.height
-                    Image(uiImage: room).resizable().frame(width: w, height: h)
+                    ZStack(alignment: .topLeading) {
+                        Image(uiImage: room).resizable().frame(width: w, height: h)
+                        EmptyStand(stand: stand, width: w, height: h, away: away)
+                    }
+                        .frame(width: w, height: h, alignment: .topLeading)
                         .offset(x: -tube.minX * w, y: -tube.minY * h)
                         .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
                         .clipped()
@@ -362,6 +396,10 @@ private struct HomeScreen: View {
     @State private var query = ""
     @State private var removing: EmulatorModel.Game?
     @FocusState private var typing: Bool
+    /// At the TV, what the controller is at: Play or All games.
+    @State private var onAll = false
+    @ObservedObject var pad = MenuPad.shared
+    private var padded: Bool { model.controllerName != nil }
 
     private var games: [EmulatorModel.Game] {
         var list = model.library
@@ -379,7 +417,7 @@ private struct HomeScreen: View {
                     SpineShelf(model: model, games: games, featured: featured, shelf: shelf, playing: out, size: full.size, topInset: topInset,
                                selected: $selected, picked: $picked, play: start, chooseCover: chooseCover, remove: { removing = $0 })
                 } else {
-                    RoomView(model: model, games: games, featured: featured, shelf: shelf, out: out, size: full.size, topInset: topInset,
+                    RoomView(model: model, games: games, featured: featured, shelf: shelf, out: out, size: full.size, topInset: topInset, chosen: padded && shelf && !searching ? selected : nil,
                              open: open, chooseCover: chooseCover, remove: { removing = $0 })
                 }
             }
@@ -424,8 +462,11 @@ private struct HomeScreen: View {
                 Spacer(minLength: 0)
             }
             if style == "spines" && !games.isEmpty { browser }
+            if wide && padded && !searching { hints }
         }
         .foregroundStyle(.white)
+        .onReceive(pad.menu) { pressed($0) }
+        .onChange(of: selected) { _, _ in if style != "spines", shelf { MenuSounds.play(.move) } }
         .onChange(of: sort) { _, _ in selected = 0 }
         .onChange(of: query) { _, _ in selected = 0 }
         .confirmationDialog("Remove this game?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -465,6 +506,71 @@ private struct HomeScreen: View {
     }
 
     private func goToShelf() { withAnimation(RoomView.pan) { shelf = true } }
+    private func leaveShelf() {
+        typing = false
+        query = ""
+        onAll = false
+        back()
+    }
+
+    /// The controller, at the TV and in front of the shelf. (SpineShelf has the row of boxes and the one that is out.)
+    private func pressed(_ press: MenuPad.Press) {
+        guard out == nil else { return }
+        let first = !press.held
+        guard shelf else {
+            switch press.key {
+            case .left, .right:
+                guard first, press.take() else { return }
+                let to = press.key == .right
+                MenuSounds.play(to == onAll ? .end : .move)
+                onAll = to
+            case .down: if first, press.take() { goToShelf() }
+            case .select:
+                guard first, press.take() else { return }
+                if onAll { goToShelf() } else { open(featured, .zero) }
+            default: break
+            }
+            return
+        }
+        guard picked == nil else { return }
+        if press.key == .back { if first, press.take() { leaveShelf() }; return }
+        guard style != "spines" else {
+            if press.key == .up, first, press.take() { leaveShelf() }
+            return
+        }
+        let across = (wide ? ShelfInfo.wide : ShelfInfo.tall).columns, by: Int
+        switch press.key {
+        case .left: by = -1
+        case .right: by = 1
+        case .up: by = -across
+        case .down: by = across
+        default: return
+        }
+        guard !games.isEmpty, press.take() else { return }
+        if by == -across, selected < across { if first { leaveShelf() }; return }
+        // (Down from the last full row: to the last box, if there is one further down at all.)
+        let last = games.count - 1, to = by == across && selected / across < last / across ? min(selected + by, last) : selected + by
+        if games.indices.contains(to) { withAnimation(.easeOut(duration: 0.12)) { selected = to } } else if first { MenuSounds.play(.end) }
+    }
+
+    private var hintList: [PadHints.Hint] {
+        let s = pad.signs
+        func hint(_ text: String, _ signs: String...) -> PadHints.Hint { PadHints.Hint(signs: signs, text: text) }
+        if !shelf { return [hint("Select", s.select), hint("Tabs", s.tabLeft, s.tabRight)] }
+        if picked != nil { return [hint("Select", s.select), hint("Turn over", s.turn), hint("Spin", s.stick), hint("Put back", s.back)] }
+        return [hint(style == "spines" ? "Take out" : "Play", s.select), hint("TV", s.back), hint("Tabs", s.tabLeft, s.tabRight)]
+    }
+
+    private var hints: some View {
+        return VStack(spacing: 0) {
+            PadHints(hints: hintList).padding(.top, 20)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity)
+        .opacity(model.controllerNotice == nil && out == nil ? 1 : 0)
+        .animation(.easeOut(duration: 0.2), value: model.controllerNotice == nil)
+        .allowsHitTesting(false)
+    }
 
     @ViewBuilder private var shade: some View {
         if wide {
@@ -492,11 +598,7 @@ private struct HomeScreen: View {
 
     private var shelfHeader: some View {
         HStack(spacing: 10) {
-            Button {
-                typing = false
-                query = ""
-                back()
-            } label: { RoundIcon(symbol: "chevron.up") }
+            Button(action: leaveShelf) { RoundIcon(symbol: "chevron.up") }
             .buttonStyle(.plain).accessibilityLabel("Back to the TV")
             if searching {
                 TextField("Search games", text: $query)
@@ -543,6 +645,7 @@ private struct HomeScreen: View {
             Text(featured.playedText).font(.system(size: 15)).opacity(0.7).padding(.top, 7)
             HStack(spacing: 10) {
                 PlayButton(height: wide ? 46 : 52) { open(featured, .zero) }
+                    .modifier(PadRing(on: padded && !onAll, shape: Capsule()))
                 Button(action: goToShelf) {
                     Text("All games").font(.system(size: 17, weight: .semibold))
                         .frame(width: 132, height: wide ? 46 : 52)
@@ -550,6 +653,7 @@ private struct HomeScreen: View {
                         .modifier(Glass(shape: Capsule()))
                 }
                 .buttonStyle(.plain)
+                .modifier(PadRing(on: padded && onAll, shape: Capsule()))
             }
             .padding(.top, wide ? 14 : 20)
         }
@@ -599,7 +703,8 @@ private struct StudioScreen: View {
     var body: some View {
         ZStack {
             Color(red: 0.84, green: 0.80, blue: 0.76).ignoresSafeArea()
-            SceneImage(name: wide ? "SceneStudioWide.jpg" : "SceneStudio.jpg", size: wide ? SceneInfo.wide : SceneInfo.tall)
+            SceneImage(name: wide ? "SceneStudioWide.jpg" : "SceneStudio.jpg", size: wide ? SceneInfo.wide : SceneInfo.tall,
+                       stand: wide ? SceneInfo.studioWide : SceneInfo.studioTall, away: model.controllerName != nil)
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     ISMark().fill(ink).frame(width: 25, height: 27).accessibilityHidden(true)
@@ -624,6 +729,7 @@ private struct StudioScreen: View {
                         .background(ink, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .modifier(PadRing(on: model.controllerName != nil, shape: Capsule()))
                     .padding(.top, wide ? 14 : 20)
                 }
                 .foregroundStyle(ink)
@@ -655,6 +761,7 @@ private struct SettingsScreen: View {
     @AppStorage("gpuRaster") private var gpuRaster = true
     @AppStorage("smoothPicture") private var smoothPicture = true
     @AppStorage("shelfStyle") private var shelfStyle = "spines"
+    @AppStorage(MenuSounds.key) private var menuSounds = true
     @AppStorage(CoverFinder.key) private var coverAddress = ""
     @FocusState private var typingAddress: Bool
     @ObservedObject var theme = ThemeStore.shared
@@ -673,8 +780,9 @@ private struct SettingsScreen: View {
                         }
                     }
                 } footer: { Text("\(ConsoleTheme.all.count - 1) more colors for the console, the controller and their lights.") }
-                Section("Game shelf") {
-                    Picker("Boxes", selection: $shelfStyle) {
+                Section("Menu") {
+                    Toggle("Menu sounds", isOn: $menuSounds)
+                    Picker("Boxes on the shelf", selection: $shelfStyle) {
                         Text("Side by side").tag("spines")
                         Text("Covers to the front").tag("covers")
                     }
@@ -746,6 +854,7 @@ private struct SettingsScreen: View {
         .onChange(of: ownPadDriver) { _, on in model.setOwnPadDriver(on) }
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }
+        .onChange(of: menuSounds) { _, on in if on { MenuSounds.play(.start) } }
     }
 
     /// For a game that doesn't run: the parts of the disc it read, to try it out away from the phone.

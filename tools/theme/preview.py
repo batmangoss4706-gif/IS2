@@ -11,7 +11,7 @@ def library():
     so = '/tmp/is2_theme.so'
     subprocess.run(['clang++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-shared', '-fPIC', os.path.join(HERE, 'paint.cpp'), '-o', so], check=True)
     lib = C.CDLL(so)
-    lib.paint_room.argtypes = [C.POINTER(Pic), C.c_int, C.c_int, C.c_float, C.POINTER(Look), Pic, C.c_void_p, C.c_int]
+    lib.paint_room.argtypes = [C.POINTER(Pic), C.c_int, C.c_int, C.c_float, C.POINTER(Look), Pic, C.c_void_p, C.c_int, C.c_int]
     lib.paint_pad.argtypes = [C.POINTER(Pic), C.POINTER(Look), Pic, C.c_void_p]; lib.paint_tint.argtypes = [C.c_void_p, C.c_int, C.POINTER(Look)]
     return lib
 LIB = library(); KEEP = {}
@@ -31,7 +31,7 @@ def pic(name):
     a = KEEP[name]
     return Pic(a.ctypes.data, a.shape[1], a.shape[0]) if a is not None else Pic(None, 0, 0)
 def rooms():
-    return {m[0]: (m[1], m[2] == 'true', int(m[3]), int(m[4]), int(m[5]), float(m[6].rstrip('f'))) for m in re.findall(r'\{"([^"]+)", "([^"]+)", (true|false), (\d+), (\d+), (\d+), ([\d.]+f?)\}', open(APP + 'ThemeRooms.h').read())}
+    return {m[0]: (m[1], m[2] == 'true', int(m[3]), int(m[4]), int(m[5]), float(m[6].rstrip('f')), int(m[7])) for m in re.findall(r'\{"([^"]+)", "([^"]+)", (true|false), (\d+), (\d+), (\d+), ([\d.]+f?), (-?\d+)\}', open(APP + 'ThemeRooms.h').read())}
 def paint(name, look):
     """BGR, or BGRA with colours times alpha for the controller"""
     if name == 'PadGlass.png':
@@ -40,7 +40,7 @@ def paint(name, look):
     r = rooms().get(name)
     if r:
         L = (Pic * 7)(*[pic(f'Lay{r[0]}{n}.jpg') for n in ('Base', 'Devices', 'Left', 'Right', 'Plain', 'Metal', 'Clear')]); o = np.zeros((L[0].h, L[0].w, 4), np.uint8)
-        LIB.paint_room(L, r[2], r[3], r[5], C.byref(look), pic('FilmStudio.png' if r[1] else 'FilmRoom.png'), o.ctypes.data, r[4] or L[0].h); return cv2.cvtColor(o, cv2.COLOR_RGBA2BGR)
+        LIB.paint_room(L, r[2], r[3], r[5], C.byref(look), pic('FilmStudio.png' if r[1] else 'FilmRoom.png'), o.ctypes.data, r[4] or L[0].h, r[6]); return cv2.cvtColor(o, cv2.COLOR_RGBA2BGR)
     a = cv2.imread(APP + name, cv2.IMREAD_UNCHANGED); f = a.astype(np.float32); f[..., :3] *= f[..., 3:] / 255; o = np.ascontiguousarray(cv2.cvtColor(f.astype(np.uint8), cv2.COLOR_BGRA2RGBA))
     LIB.paint_tint(o.ctypes.data, o.shape[0] * o.shape[1], C.byref(look)); return cv2.cvtColor(o, cv2.COLOR_RGBA2BGRA)
 if __name__ == '__main__':

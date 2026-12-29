@@ -89,6 +89,7 @@ struct Scene {
     Picture base, devices, wallLeft, wallRight, plain, metal, clear;
     int x = 0, y = 0;
     float deviceLight = 1;                  // the console's lights: less until a disc is in it
+    int logo = -1;                          // rows of `plain` that may have the logo in them (-1: the upper 70 percent)
 };
 
 /// Rows `from` to `to` into `out` (RGBA, as large as the base layer).
@@ -96,6 +97,7 @@ inline void paint(const Scene &s, const Look &look, const Film &film, uint8_t *o
     static const Decode decode;
     const Rgb shell = linear(look.shell), light = linear(look.light), left = linear(look.wallLeft), right = linear(look.wallRight);
     // Inside a see-through shell: its own colour, and more of the light the paler it is.
+    const int logo = s.logo >= 0 ? s.logo : s.plain.h * 7 / 10;
     const Rgb inner = shell * 0.9f + light * (0.08f + 0.85f * std::max(shell.r, std::max(shell.g, shell.b)));
     for (int y = from; y < to; ++y) {
         uint8_t *o = out + size_t(y) * size_t(s.base.w) * 4;
@@ -105,7 +107,7 @@ inline void paint(const Scene &s, const Look &look, const Film &film, uint8_t *o
                 const Rgb d = decode(s.devices.at(x, y));
                 // On a pale shell the logo is dark with the light on it, or it could not be told apart.
                 // (The logo is in the upper part of what the console covers, clear of the lights on the table.)
-                if (look.pale && x >= s.x && x < s.x + s.plain.w && y >= s.y && y - s.y < s.plain.h * 7 / 10) c = c * (1 - 0.88f * std::min(1.0f, d.g / 0.12f));
+                if (look.pale && x >= s.x && x < s.x + s.plain.w && y >= s.y && y - s.y < logo) c = c * (1 - 0.88f * std::min(1.0f, d.g / 0.12f));
                 c = c + d * light * s.deviceLight;
             }
             if (s.wallLeft) c = c + decode(s.wallLeft.at(x, y)) * left;

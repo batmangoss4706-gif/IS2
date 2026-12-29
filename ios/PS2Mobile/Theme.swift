@@ -142,7 +142,8 @@ final class ThemeStore: ObservableObject {
 
     /// Every picture with something of the theme in it, those that are seen first at the front.
     private static func names(wide: Bool) -> [String] {
-        let tall = ["SceneLiving.jpg", "SceneStudio.jpg"], broad = ["SceneLivingWide.jpg", "SceneStudioWide.jpg"]
+        let tall = ["SceneLiving.jpg", "OutLiving.jpg", "SceneStudio.jpg", "OutStudio.jpg"]
+        let broad = ["SceneLivingWide.jpg", "OutLivingWide.jpg", "SceneStudioWide.jpg", "OutStudioWide.jpg"]
         return (wide ? broad + tall : tall + broad) + ["ShelfClose.jpg", "PadGlass.png", "SceneConsole.jpg", "SceneConsoleLit.jpg", "SceneConsoleWide.jpg", "SceneConsoleWideLit.jpg",
                 "ShelfRow.jpg", "ShelfRowWide.jpg", "GameSpine.png", "GameBox.png", "BoxInside.png"]
     }
