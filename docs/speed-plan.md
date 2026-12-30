@@ -626,3 +626,9 @@ after)". Settings, "Use less power when possible", turns the last two off.
 Checked: 120 fields of five games with the threads of the phone, old and new, CPU and `gpu_emu` (jobs held back,
 groups in random order, small rings): graphics memory the same to the bit. `easing_unit` runs the controller on a
 made-up phone: light, busy, spiky, and one that saves nothing.
+
+**A freeze found on the way.** The Mac that builds the app stood still for five hours in `own_unit`. The helpers that share
+the processor's drawing (`WorkPool`) could take a piece of the next job when they came late to the last one; the
+piece was lost and everybody waited. It is much older than this version. Pieces now carry the number of their job.
+`pool_unit` got stuck within seconds before, and runs 400,000 jobs now; the workflow runs `own_unit` with helpers too, and
+gives up on the tests after 20 minutes.

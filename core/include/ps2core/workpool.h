@@ -9,6 +9,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <condition_variable>
 #include <functional>
@@ -81,13 +82,15 @@ public:
 
     void run(int n, const std::function<void(int)>& job) {
         if (n <= 1 || workers_.empty()) { for (int i = 0; i < n; ++i) job(i); return; }
+        uint64_t mine;
         {
             std::lock_guard<std::mutex> lock(m_);
-            job_ = &job; count_ = n; next_.store(0); pending_ = n;
-            ++generation_;
+            job_ = &job; count_ = n; pending_ = n;
+            mine = ++generation_;
+            next_.store(mine << 32);
         }
         cv_.notify_all();
-        work();                                                  // the caller helps too
+        work(&job, n, mine);                                     // the caller helps too
         std::unique_lock<std::mutex> lock(m_);
         done_.wait(lock, [&] { return pending_ == 0; });
         job_ = nullptr;
@@ -107,13 +110,16 @@ private:
         if (const char* env = std::getenv("PS2_WORKERS")) n = std::max(0, std::atoi(env));   // testing override
         for (int i = 0; i < n; ++i) workers_.emplace_back([this] { loop(); });
     }
-    void work() {
+    // Takes pieces of run `gen`, and of no other: next_ holds the run's number above the next piece's. (A worker that
+    // came late used to take one of the run after it. That piece was lost or done twice, and run() waited for ever.)
+    void work(const std::function<void(int)>* job, int count, uint64_t gen) {
         int done = 0;
-        for (;;) {
-            const int i = next_.fetch_add(1);
-            if (i >= count_) break;
-            (*job_)(i);
+        for (uint64_t at = next_.load();;) {
+            if ((at >> 32) != (gen & 0xFFFFFFFFu) || static_cast<int>(at & 0xFFFFFFFFu) >= count) break;
+            if (!next_.compare_exchange_weak(at, at + 1)) continue;
+            (*job)(static_cast<int>(at & 0xFFFFFFFFu));
             ++done;
+            at = next_.load();
         }
         if (done) {
             std::lock_guard<std::mutex> lock(m_);
@@ -125,14 +131,16 @@ private:
         promoteThread();
         uint64_t seen = 0;
         for (;;) {
+            const std::function<void(int)>* job; int count;
             {
                 std::unique_lock<std::mutex> lock(m_);
                 cv_.wait(lock, [&] { return generation_ != seen; });
                 seen = generation_;
                 if (quit_) return;
                 if (!job_) continue;
+                job = job_; count = count_;
             }
-            work();
+            work(job, count, seen);
         }
     }
     std::vector<std::thread> workers_;
@@ -140,7 +148,7 @@ private:
     std::condition_variable cv_, done_;
     const std::function<void(int)>* job_ = nullptr;
     int count_ = 0, pending_ = 0;
-    std::atomic<int> next_{0};
+    std::atomic<uint64_t> next_{0};
     uint64_t generation_ = 0;
     bool quit_ = false;
 };

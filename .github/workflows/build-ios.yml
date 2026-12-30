@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Test the emulator core
+        timeout-minutes: 20
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j4
@@ -38,7 +39,9 @@ jobs:
           python3 tests/make_test_iso.py other.iso --nested tests/bin/disctest.elf
           ./build/disc_unit plain.iso other.iso
           ./build/poll_unit
+          ./build/pool_unit
           ./build/own_unit
+          PS2_WORKERS=3 ./build/own_unit
           ./build/optics_unit
           ./build/manual_unit
           ./build/pad_unit tests/bin/fliptest.elf
