@@ -362,7 +362,6 @@ struct ModsView: View {
     let game: EmulatorModel.Game
     @Environment(\.dismiss) private var dismiss
     @State private var files: [EmulatorModel.CodeFile] = []
-    @State private var choosing = false
     @State private var typing = false
     @State private var note: String?
 
@@ -370,7 +369,7 @@ struct ModsView: View {
         NavigationStack {
             List {
                 Section {
-                    Button { choosing = true } label: { Label("Add a mod", systemImage: "plus") }
+                    Button { choose() } label: { Label("Add a mod", systemImage: "plus") }
                     Button { typing = true } label: { Label("Type or paste codes", systemImage: "keyboard") }
                 } footer: {
                     Text("A patch (xdelta, PPF or IPS) makes a new game next to this one; your own copy stays as it is. Codes (.pnach files) change this game while it runs. A mod that comes as a whole disc image is added like any other game.")
@@ -399,15 +398,6 @@ struct ModsView: View {
             .toolbar { Button("Done") { dismiss() } }
             .onAppear(perform: refresh)
             .sheet(isPresented: $typing, onDismiss: refresh) { CodeEditor(model: model, game: game).preferredColorScheme(.dark) }
-            .fileImporter(isPresented: $choosing, allowedContentTypes: [.item]) { result in
-                switch result {
-                case .success(let url):
-                    note = model.addMod(url, to: game)
-                    refresh()
-                    if note == nil && model.unpacking != nil { dismiss() }     // the work shows over the menu
-                case .failure(let error): note = "Couldn't open that file: \(error.localizedDescription)"
-                }
-            }
             .alert("Mods", isPresented: Binding(get: { note != nil }, set: { if !$0 { note = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(note ?? "") }
@@ -415,6 +405,14 @@ struct ModsView: View {
     }
 
     private func refresh() { files = model.codeFiles(for: game) }
+
+    @MainActor private func choose() {
+        FilePicker.shared.choose([.item], copy: false, trouble: { note = $0 }) { url in
+            note = model.addMod(url, to: game)
+            refresh()
+            if note == nil && model.unpacking != nil { dismiss() }             // the work shows over the menu
+        }
+    }
 }
 
 /// Codes typed in or pasted: raw ones (two groups of eight digits a line) or lines of a .pnach file.

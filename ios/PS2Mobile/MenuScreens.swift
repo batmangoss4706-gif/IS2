@@ -160,13 +160,11 @@ private struct PictureChooser: ViewModifier {
     @ObservedObject var model: EmulatorModel
     @State private var wish: EmulatorModel.PictureWish?
     @State private var pickingPhoto = false
-    @State private var pickingFile = false
     @State private var photo: PhotosPickerItem?
 
     func body(content: Content) -> some View {
         content
             .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .images)
-            .background { Color.clear.fileImporter(isPresented: $pickingFile, allowedContentTypes: [.image]) { use($0) } }
             .onChange(of: photo) { _, item in
                 guard let item, let wish else { return }
                 Task { await use(item, for: wish) }
@@ -176,9 +174,12 @@ private struct PictureChooser: ViewModifier {
                 wish = new
                 photo = nil
                 // (The menu it was chosen from is still closing.)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
                     model.pictureWish = nil
-                    if new.files { pickingFile = true } else { pickingPhoto = true }
+                    if new.files {
+                        FilePicker.shared.choose([.image], copy: true, trouble: { model.alertMessage = $0 }) { use($0, for: new) }
+                    } else { pickingPhoto = true }
                 }
             }
     }
@@ -189,8 +190,7 @@ private struct PictureChooser: ViewModifier {
         model.fit(data, for: wish.game, disc: wish.disc)
     }
 
-    private func use(_ result: Result<URL, Error>) {
-        guard let wish, case .success(let url) = result else { return }
+    @MainActor private func use(_ url: URL, for wish: EmulatorModel.PictureWish) {
         let open = url.startAccessingSecurityScopedResource()
         defer { if open { url.stopAccessingSecurityScopedResource() } }
         model.fit(try? Data(contentsOf: url), for: wish.game, disc: wish.disc)

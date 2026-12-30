@@ -325,27 +325,23 @@ struct ManualButtons: View {
 /// Everything about manuals that comes up over the menu: the file picker, the choice, how far a download is.
 struct ManualDialogs: ViewModifier {
     @ObservedObject var manuals = Manuals.shared
-    @State private var picking = false
-    @State private var game: EmulatorModel.Game?
 
     func body(content: Content) -> some View {
         content
             .overlay(alignment: .top) { bubble }
-            .background { Color.clear.fileImporter(isPresented: $picking, allowedContentTypes: [.pdf]) { picked($0) } }
             .background { chooser }
             .onChange(of: manuals.wish) { _, new in
                 guard let new else { return }
-                game = new
                 // (The menu it was chosen from is still closing.)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { manuals.wish = nil; picking = true }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    manuals.wish = nil
+                    FilePicker.shared.choose([.pdf], copy: true, trouble: { manuals.trouble = $0 }) { manuals.use($0, for: new) }
+                }
             }
             .alert("Manual", isPresented: Binding(get: { manuals.trouble != nil }, set: { if !$0 { manuals.trouble = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(manuals.trouble ?? "") }
-    }
-
-    private func picked(_ result: Result<URL, Error>) {
-        if let game, case .success(let url) = result { manuals.use(url, for: game) }
     }
 
     private var chooser: some View {

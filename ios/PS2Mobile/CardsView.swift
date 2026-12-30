@@ -109,7 +109,6 @@ struct CardView: View {
     @State private var chosen: CardSaveInfo?
     @State private var turning: [UIImage] = []
     @State private var deleting = false
-    @State private var importing = false
     @State private var waiting: Import?
     @State private var note: String?
     @State private var sharing: Shared?
@@ -129,12 +128,6 @@ struct CardView: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear(perform: look)
             .sheet(item: $sharing) { ShareSheet(file: $0.file).presentationDetents([.medium, .large]) }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
-                switch result {
-                case .success(let url): read(url)
-                case .failure(let error): note = "Couldn't open that file: \(error.localizedDescription)"
-                }
-            }
             .alert("Memory card", isPresented: Binding(get: { note != nil }, set: { if !$0 { note = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(note ?? "") }
@@ -180,7 +173,7 @@ struct CardView: View {
                 }
             } footer: { if saves.contains(where: { $0.locked }) { Text("Saves with a lock belong to a game that handles the card itself. You can copy and share them, but only the game can change them.") } }
             Section {
-                Button { importing = true } label: { Label("Add saves from a file", systemImage: "square.and.arrow.down") }
+                Button { FilePicker.shared.choose([.item], copy: false, trouble: { note = $0 }) { read($0) } } label: { Label("Add saves from a file", systemImage: "square.and.arrow.down") }
             } footer: { Text("A single save (.psu), or a whole PS2 memory card (.ps2) from another emulator.") }
             if !backups.isEmpty {
                 Section {
