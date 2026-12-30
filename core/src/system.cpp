@@ -34,6 +34,7 @@ System::System() : cpu_(bus_) {
     bus_.onVuCode = [this](int unit) { if (!unit) vu0Seen_.clear(); VU* v = unit ? vu1_.get() : vu0Micro_.get(); if (v) v->codeChanged(); };
     if (const char* c = std::getenv("PS2_EE_CPI")) cpu_.cycleRate8 = static_cast<uint32_t>(std::max(8.0, std::atof(c) * 8));
     if (const char* fs = std::getenv("PS2_FRAMESKIP")) frameSkip_ = fs[0] == '1';
+    if (const char* cm = std::getenv("PS2_CALM")) setCalm(cm[0] == '1');
     if (const char* bh = std::getenv("PS2_BEHIND")) setBehind(bh[0] == '1');            // test: always skip every second frame
     if (const char* eb = std::getenv("PS2_EE_BLOCKS")) cpu_.blockEngine = eb[0] == '1';
     if (const char* vl = std::getenv("PS2_VU_LAG")) { const int n = std::atoi(vl); vuLag_ = n > 0; vuLagDepth_ = static_cast<uint64_t>(std::max(1, n)); }

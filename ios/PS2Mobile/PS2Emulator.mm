@@ -10,6 +10,7 @@
 #include "ps2core/system.h"
 #include "ps2core/audio_ring.h"
 #include "ps2core/workpool.h"
+#include "ps2core/easing.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -45,7 +46,7 @@ static int CurrentPriority(void) {
 // What each of the app's threads used of a core since the last call, the busiest first: "drawing 41 ee 23...".
 // (The rest of the status line only knows the emulator's own clocks. What cost the most in Budokai
 // Tenkaichi 3 was a thread that none of them looked at.)
-static std::string ThreadLoads(double secs) {
+static std::string ThreadLoads(double secs, double *drawing) {
     static std::unordered_map<uint64_t, double> before;
     std::unordered_map<uint64_t, double> now;
     std::vector<std::pair<double, std::string>> loads;
@@ -70,6 +71,8 @@ static std::string ThreadLoads(double secs) {
     }
     vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof(thread_act_t));
     before.swap(now);
+    *drawing = 0;
+    for (const auto &l : loads) if (l.second == "drawing") *drawing = l.first;
     std::sort(loads.begin(), loads.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
     std::string s;
     for (size_t k = 0; k < loads.size() && k < 9; ++k) { char b[60]; snprintf(b, sizeof b, " %s %.0f", loads[k].second.c_str(), loads[k].first); s += b; }
@@ -131,6 +134,7 @@ using ps2::AudioRing;
         self.vuLag = YES;
         self.autoSkip = YES;
         self.coolWhenHot = YES;
+        self.smallCores = YES;
         // iOS says memory runs short (and closes the app if it goes on): what holds it, for the log.
         __weak PS2Emulator *weakSelf = self;
         [[NSNotificationCenter defaultCenter] addObserverForName:@"UIApplicationDidReceiveMemoryWarningNotification" object:nil queue:nil usingBlock:^(NSNotification *note) {
@@ -575,7 +579,15 @@ static BOOL StateError(NSError **error, const std::string &why) {
     int coolGood = 0, coolNeed = 4;                    // seconds at 60 in a row, and how many it takes (more each time it didn't last)
     // The GPU's share of the time, twice a second: skipping frames only helps if that is the limit.
     double gpuShare = 0, gsShare = 0, gsBusy0 = _sys->hostTimes().gs, gpuBusy0 = _sys->gpuBusySeconds(), filter0 = _display.gpuSeconds; auto gpuTime = Clock::now();
+    double drawShare = 0; uint64_t starts0 = 0;
     uint64_t energy0 = 0; double filterStat = filter0, all0 = 0, fast0 = 0;
+    ps2::Easing ease;                                  // which threads run on the small cores
+    int calmBad = 0;                                   // seconds until the GPU may take its time again
+    auto easeNow = [&] {
+        ps2::easeThreads(ease.level());
+        if (const char *s = ease.news()) CrashLogAppend(s);
+    };
+    ps2::easeThreads(0);
     int coolFor = 0;                                   // seconds since the phone was last hot
     uint32_t tapBits[2] = {}; int tapLeft[2] = {};     // short presses being held a little longer
     double mhzLow = 0, mhzHigh = 0;                    // this thread's core, measured a few times a second
@@ -589,12 +601,12 @@ static BOOL StateError(NSError **error, const std::string &why) {
             }
             {
                 // Record each settings change in the session log.
-                char cfg[400];
-                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | pad driver %s | picture %s%s | filter %d%s\n",
+                char cfg[520];
+                snprintf(cfg, sizeof cfg, "[settings] VU thread %s | EE %.1fx | frame skip %s | EE blocks %s | GPU %s%s | frame overlap %s | disc %s | pad driver %s | picture %s%s | filter %d%s%s\n",
                          self.multithreadedVU ? "on" : "off", self.eeCycleRate, self.autoSkip ? "auto" : "off",
                          self.eeBlocks ? "on" : "off", self.gpuRenderer ? "on" : "off", self.gpuRaster ? " (3D hardware)" : "", self.vuLag ? "on" : "off",
                          self.originalDiscSpeed ? "as on the console" : "quick", self.ownPadDriver ? "from the disc" : "built in",
-                         _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "", _display.filter, self.saver ? " | battery saver" : "");
+                         _display.smooth ? "smooth" : "pixels", _display.economy >= 2 ? " (light, phone is hot)" : _display.economy ? " (lighter, phone is warm)" : "", _display.filter, self.saver ? " | battery saver" : "", self.smallCores ? "" : " | small cores off");
                 if (lastCfg != cfg) { lastCfg = cfg; CrashLogAppend(cfg); }
             }
             if (_sys->vuThreadOn() != (bool)self.multithreadedVU) _sys->setVuThread(self.multithreadedVU);
@@ -737,6 +749,16 @@ static BOOL StateError(NSError **error, const std::string &why) {
                 const double filter = _display.gpuSeconds;
                 int even = 0, total = 0, longest = 0;
                 [_display takePaceEven:&even total:&total longest:&longest];
+                {
+                    ps2::Easing::Second s;
+                    s.speed = _speed; s.ee = _pEe.load() + _pIop.load(); s.vu = _pVu.load(); s.gs = _pGs.load(); s.draw = drawShare;
+                    s.watts = watts; s.even = total > 10 ? double(even) / total : -1;
+                    s.allowed = self.smallCores && !behind && relief == 0;
+                    if (ease.second(s)) easeNow(); else if (const char *n = ease.news()) CrashLogAppend(n);
+                    // The GPU gets its work in few big portions while it has less to do than it could.
+                    if (calmBad > 0) --calmBad;
+                    _sys->setCalm(self.smallCores && !behind && calmBad == 0 && _speed > 97 && gpuShare < 0.65);
+                }
                 char mem[460]; snprintf(mem, sizeof mem, " | memory %.0f MB | heat %d%s | core %.0f-%.0f MHz | cpu %.2f W, fast cores %.0f%% | gpu %.0f%% + filter %.1f%% | screen shown=%llu dropped=%llu | pace %d of %d pictures on time, longest %d ms (wanted %.0f) | priority %d",
                                                footMb, heat, NSProcessInfo.processInfo.lowPowerModeEnabled ? " LOW POWER MODE" : "", mhzLow, mhzHigh, watts, fast,
                                                100 * gpuShare, 100 * (filter - filterStat) / secs,
@@ -744,7 +766,10 @@ static BOOL StateError(NSError **error, const std::string &why) {
                                                even, total, longest, _display.frameTime * 1000, CurrentPriority());
                 filterStat = filter; mhzLow = mhzHigh = 0;
                 std::string full = std::string(status) + "\nstate: " + dbg + mem;
-                full += " | threads" + ThreadLoads(secs);
+                char eased[40]; snprintf(eased, sizeof eased, " | small cores %d | gpu starts %.0f", ease.level(), (double)(int64_t)(_sys->gpuStarts() - starts0) / secs);
+                starts0 = _sys->gpuStarts();
+                full += eased;
+                full += " | threads" + ThreadLoads(secs, &drawShare);
                 CrashLogSetStatus(full.c_str());
                 std::string line = "[status] " + std::string(status) + "\n[status] state: " + full.substr(full.find("\nstate: ") + 8) + "\n";
                 CrashLogAppend(line.c_str());
@@ -752,7 +777,7 @@ static BOOL StateError(NSError **error, const std::string &why) {
                     CrashLogAppend(stuck.c_str());
                     if (_sys->stuckSeconds() == 15) [self keepMemory];
                 }
-                if (++sessionTick % 2 == 0) CrashLogWriteSession();
+                if (++sessionTick % 4 == 0) CrashLogWriteSession();
             }
 
             // Keep to real time: pace on the program's own frames if it presents them,
@@ -770,6 +795,8 @@ static BOOL StateError(NSError **error, const std::string &why) {
                 drawWait += ((ht.wait + ht.disp - lastWait) - drawWait) * 0.15;
                 lastWait = ht.wait + ht.disp;
                 const double late = std::chrono::duration<double>(now - nextFrame).count();
+                if (ease.vblank(-late, _vblanksPerPicture > 1.6)) easeNow();
+                if (late > 0.004 && calmBad == 0) { calmBad = 5; _sys->setCalm(false); }
                 const double gt = std::chrono::duration<double>(now - gpuTime).count();
                 if (gt >= 0.5) {
                     const double busy = _sys->gpuBusySeconds(), filter = _display.gpuSeconds;

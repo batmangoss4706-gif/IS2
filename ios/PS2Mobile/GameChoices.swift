@@ -29,6 +29,7 @@ struct PlaySettings: Equatable {
     var eeCycleRate = 2.0
     var autoSkip = true
     var coolWhenHot = true
+    var usePowerCarefully = true
     var smoothPicture = true
     var retroLook = 0
     var retroAmount = 1.0
@@ -46,6 +47,7 @@ struct PlaySettings: Equatable {
         s.eeCycleRate = store.object(forKey: "eeCycleRate") as? Double ?? s.eeCycleRate
         s.autoSkip = store.object(forKey: "autoSkip") as? Bool ?? s.autoSkip
         s.coolWhenHot = store.object(forKey: "coolWhenHot") as? Bool ?? s.coolWhenHot
+        s.usePowerCarefully = store.object(forKey: "usePowerCarefully") as? Bool ?? s.usePowerCarefully
         s.smoothPicture = store.object(forKey: "smoothPicture") as? Bool ?? s.smoothPicture
         s.retroLook = store.object(forKey: RetroLook.key) as? Int ?? s.retroLook
         s.retroAmount = store.object(forKey: RetroLook.amountKey) as? Double ?? s.retroAmount

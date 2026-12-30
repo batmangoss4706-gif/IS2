@@ -558,6 +558,8 @@ public:
     void setGpuRaster(bool on) { gs_.gpuRaster.store(on, std::memory_order_relaxed); }
     double gpuBusySeconds() const { return gs_.gpuBusySeconds(); }
     void setBehind(bool on) { gs_.behind.store(on, std::memory_order_relaxed); }
+    uint64_t gpuStarts() const { return gs_.gpuStarts(); }
+    void setCalm(bool on) { gs_.calm.store(on, std::memory_order_relaxed); }     // see GS::calm
     // EE block engine (decoded blocks instead of instruction-by-instruction); same results.
     bool pollSkipping = true;                       // leave out the time a thread spends asking again and again
     uint64_t pollSkips = 0, pollSkipped = 0;        // slices and cycles left out so

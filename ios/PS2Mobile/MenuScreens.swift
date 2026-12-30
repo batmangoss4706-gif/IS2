@@ -994,6 +994,7 @@ private struct SettingsScreen: View {
     @AppStorage("eeCycleRate") private var eeCycleRate = 2.0
     @AppStorage("autoSkip") private var autoSkip = true
     @AppStorage("coolWhenHot") private var coolWhenHot = true
+    @AppStorage("usePowerCarefully") private var usePowerCarefully = true
     @AppStorage("eeFast") private var eeBlocks = true
     @AppStorage("originalDiscSpeed") private var originalDiscSpeed = false
     @AppStorage("ownPadDriver") private var ownPadDriver = false
@@ -1059,7 +1060,7 @@ private struct SettingsScreen: View {
             .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 76) }
         }
         .tint(accent)
-        .onChange(of: [smoothPicture, autoSkip, coolWhenHot, originalDiscSpeed, ownPadDriver]) { _, _ in model.applySettings() }
+        .onChange(of: [smoothPicture, autoSkip, coolWhenHot, usePowerCarefully, originalDiscSpeed, ownPadDriver]) { _, _ in model.applySettings() }
         .onChange(of: eeCycleRate) { _, _ in model.applySettings() }
         .onChange(of: saver) { _, _ in model.applySettings() }
         .onChange(of: vibration) { _, _ in model.applySettings(); Rumble.shared.knock() }
@@ -1075,6 +1076,7 @@ private struct SettingsScreen: View {
     @ViewBuilder private var speedPart: some View {
         Section {
             Toggle("Skip frames when needed", isOn: $autoSkip)
+            Toggle("Use less power when possible", isOn: $usePowerCarefully)
             Toggle("Cool down when hot", isOn: $coolWhenHot)
             Picker("Battery saver", selection: $saver) { ForEach(BatterySaver.allCases) { Text($0.name).tag($0.rawValue) } }
             Picker("Game speed or accuracy", selection: $eeCycleRate) {
@@ -1083,7 +1085,7 @@ private struct SettingsScreen: View {
                 Text("Most accurate").tag(1.0)
             }
         } header: { Text("Speed") } footer: {
-            Text("Frames are only skipped when the iPhone can't keep up. When it is hot, games that run at 60 pictures a second are shown at 30 until it has cooled down. The battery saver does the same whatever the temperature.")
+            Text("Frames are only skipped when the iPhone can't keep up. Using less power moves work to the iPhone's small, cool cores while there is time to spare; the pictures stay the same. When it is hot, games that run at 60 pictures a second are shown at 30 until it has cooled down. The battery saver does the same whatever the temperature.")
         }
         Section {
             Toggle("Original disc speed", isOn: $originalDiscSpeed)

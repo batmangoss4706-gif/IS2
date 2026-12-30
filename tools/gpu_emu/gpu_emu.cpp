@@ -18,9 +18,19 @@ namespace {
 class EmuRenderer : public GpuRenderer {
     struct Saved { GpuRun run; uint64_t seq = 0; std::vector<GpuState> states; std::vector<GpuPrim> prims; std::vector<uint32_t> pals, texels, words; std::vector<uint16_t> snap; std::vector<uint32_t> blocks; };
 public:
-    explicit EmuRenderer(uint32_t* vram) : vram_(vram) {}
+    explicit EmuRenderer(uint32_t* vram) : vram_(vram) {
+        // PS2_GPU_EMU_RING=words: how much a segment holds (small ones are used over again often).
+        const char* e = std::getenv("PS2_GPU_EMU_RING");
+        const uint32_t words = e ? static_cast<uint32_t>(std::max(1 << 20, std::atoi(e))) : 3u << 20;
+        texMem_.resize(static_cast<size_t>(words) * GpuRing::kSegments); primMem_.resize(static_cast<size_t>(words) * GpuRing::kSegments);
+        if (!std::getenv("PS2_GPU_EMU_NORING")) { texRing_.init(texMem_.data(), words); primRing_.init(primMem_.data(), words); }
+    }
+    GpuRing* textures() override { return texRing_.ready() ? &texRing_ : nullptr; }
+    GpuRing* primitives() override { return primRing_.ready() ? &primRing_ : nullptr; }
     bool draw(const GpuRun& run) override {
         if (!run.nPrims || run.right <= run.left || run.bottom <= run.top) return true;
+        pals_.resize(run.nPals * 256ull);
+        for (uint32_t k = 0; k < run.nPals; ++k) std::memcpy(&pals_[k * 256ull], run.pals[k], 1024);
         if (raster()) { if (rasterDraw(run)) return true; closePass(); }
         gpuemu::kFeatures = gpuFeatures(run);              // as the slimmed-down kernels
         const int left = run.left & ~7, top = run.top & ~7;
@@ -59,7 +69,7 @@ public:
                 for (int i = 0; i < 64; ++i) {
                     const int x = bx + (i & 7), y = by + (i >> 3);
                     gpuemu::Pix q{0xFFFFFFFFu, 0, 0, 0, 0, 0, 0, false, false, false};
-                    for (uint32_t k : hit) gpuemu::drawPrim(q, vram_, vram_, snap_.data(), st, run.pals, run.texels, pr[k], x, y);
+                    for (uint32_t k : hit) gpuemu::drawPrim(q, vram_, vram_, snap_.data(), st, pals_.data(), run.texels, pr[k], x, y);
                     gpuemu::pixStore(q, vram_, vram_, uint32_t(x), uint32_t(y));
                 }
             }
@@ -70,6 +80,11 @@ public:
     // still busy. Any CPU use of VRAM the caller forgets to wait for then shows up as a
     // difference in the pictures.
     bool submit(const GpuRun& run) override {
+        const bool ok = queue(run);
+        texRing_.sent(seq_); primRing_.sent(seq_);
+        return ok;
+    }
+    bool queue(const GpuRun& run) {
         static const bool defer = std::getenv("PS2_GPU_EMU_DEFER") != nullptr;
         ++seq_;
         if (model()) {                                     // timing only, see below
@@ -82,9 +97,11 @@ public:
         }
         if (!defer) { const bool ok = draw(run); closePass(); return ok; }
         Saved sv;
-        sv.states.assign(run.states, run.states + run.nStates); sv.prims.assign(run.prims, run.prims + run.nPrims);
-        sv.pals.assign(run.pals, run.pals + std::max<uint32_t>(1, run.nPals) * 256);
-        sv.texels.assign(run.texels, run.texels + run.nTexels);
+        sv.states.assign(run.states, run.states + run.nStates);
+        for (uint32_t k = 0; k < run.nPals; ++k) sv.pals.insert(sv.pals.end(), run.pals[k], run.pals[k] + 256);
+        // (What lies in the rings stays there, as with a real GPU: whoever writes over it too early shows.)
+        if (!primRing_.ready()) sv.prims.assign(run.prims, run.prims + run.nPrims);
+        if (!texRing_.ready()) sv.texels.assign(run.texels, run.texels + run.nTexels);
         sv.snap.assign(run.snapPages, run.snapPages + run.nSnap);
         sv.run = run; sv.seq = seq_;
         queue_.push_back(std::move(sv));
@@ -116,7 +133,11 @@ public:
             ++n;
             if (!sv.blocks.empty()) { closePass(); place(sv); continue; }
             GpuRun r = sv.run;
-            r.states = sv.states.data(); r.prims = sv.prims.data(); r.pals = sv.pals.data(); r.texels = sv.texels.data(); r.snapPages = sv.snap.data();
+            std::vector<const uint32_t*> pals;
+            for (uint32_t k = 0; k < r.nPals; ++k) pals.push_back(&sv.pals[k * 256ull]);
+            r.states = sv.states.data(); r.pals = pals.data(); r.snapPages = sv.snap.data();
+            if (!primRing_.ready()) r.prims = sv.prims.data();
+            if (!texRing_.ready()) r.texels = sv.texels.data();
             draw(r);
         }
         closePass();
@@ -132,7 +153,7 @@ public:
 public:
     uint64_t passes = 0, rasters = 0, computes = 0, missed = 0, loads = 0, stores = 0, frags = 0, passTiles = 0;
     ~EmuRenderer() override {
-        if (raster()) std::fprintf(stderr, "[raster] %llu runs in %llu passes, %llu left to compute, %llu pixels missed by the hardware; %llu pixels loaded, %llu stored, %llu drawn, %llu tiles\n",
+        if (raster()) std::fprintf(stderr, "[raster] %llu runs in %llu passes, %llu left to compute, %llu pixels missed by the hardware; %llu values loaded, %llu stored, %llu pixels drawn, %llu tiles\n",
             (unsigned long long)rasters, (unsigned long long)passes, (unsigned long long)computes, (unsigned long long)missed, (unsigned long long)loads, (unsigned long long)stores, (unsigned long long)frags, (unsigned long long)passTiles);
     }
     bool setRaster(bool on) override { return on && raster(); }
@@ -151,7 +172,7 @@ private:
             Tile& t = tiles_[static_cast<size_t>(y) * 2048 + x];
             if (t.f & 2) gpuemu::writePixel(vram_, vram_, pass_.zpsm, pass_.zbp, pass_.fbw, x, y, t.z);
             if (t.f & 1) gpuemu::writePixel(vram_, vram_, pass_.fpsm, pass_.fbp, pass_.fbw, x, y, t.c);
-            stores += (t.f & 3) != 0;
+            stores += (t.f & 1) + (t.f >> 1 & 1);
             t.f = 0;
         }
     }
@@ -174,10 +195,9 @@ private:
             gpuemu::kFeatures = oddFormats(pass_);
             for (int y = part.top; y < part.bottom; ++y) for (int x = part.left; x < part.right; ++x) {
                 Tile& t = tiles_[static_cast<size_t>(y) * 2048 + x];
-                if (t.f & 4) continue;
-                t.c = gpuemu::readPixel(vram_, pass_.fpsm, pass_.fbp, pass_.fbw, x, y);
-                t.z = pass_.useZ ? gpuemu::readPixel(vram_, pass_.zpsm, pass_.zbp, pass_.fbw, x, y) : 0;
-                t.f = 4; ++loads;
+                if (!(t.f & 15)) t.c = t.z = 0xDEADBEEF;             // (as good as anything: nobody may look at it)
+                if ((part.want & 1) && !(t.f & 5)) { t.c = gpuemu::readPixel(vram_, pass_.fpsm, pass_.fbp, pass_.fbw, x, y); t.f |= 4; ++loads; }
+                if ((part.want & 2) && !(t.f & 10)) { t.z = gpuemu::readPixel(vram_, pass_.zpsm, pass_.zbp, pass_.fbw, x, y); t.f |= 8; ++loads; }
             }
             gpuemu::kFeatures = gpuFeatures(run) & ~uint32_t(kGsSwitches);
             for (uint32_t i = part.first; i < part.first + part.count; ++i) {
@@ -204,7 +224,7 @@ private:
                     }
                     ++frags;
                     gpuemu::Pix q{0, pass_.fpsm | (pass_.zpsm << 8), pass_.fbp, pass_.fbw, pass_.zbp, t.c, t.z, true, false, false};
-                    gpuemu::drawPrim(q, vram_, vram_, snap_.data(), st, run.pals, run.texels, pr[i], x, y);
+                    gpuemu::drawPrim(q, vram_, vram_, snap_.data(), st, pals_.data(), run.texels, pr[i], x, y);
                     t.c = q.c; t.z = q.z; t.f |= (q.setC ? 1u : 0u) | (q.setZ ? 2u : 0u);
                 }
             }
@@ -224,6 +244,8 @@ private:
     double busy_ = 0;
     uint32_t* vram_;
     std::mt19937 rng_{12345};
+    std::vector<uint32_t> texMem_, primMem_, pals_;
+    GpuRing texRing_, primRing_;
     std::vector<uint32_t> snap_ = std::vector<uint32_t>(1u << 20);
     uint64_t seq_ = 0;
     std::vector<Saved> queue_;

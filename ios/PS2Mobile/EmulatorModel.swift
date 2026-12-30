@@ -45,6 +45,7 @@ final class EmulatorModel: ObservableObject {
         emulator.eeCycleRate = s.eeCycleRate
         emulator.autoSkip = s.autoSkip
         emulator.coolWhenHot = s.coolWhenHot
+        emulator.smallCores = s.usePowerCarefully
         emulator.saver = BatterySaver.isOn(s.saver)
         emulator.originalDiscSpeed = s.originalDiscSpeed
         emulator.ownPadDriver = s.ownPadDriver

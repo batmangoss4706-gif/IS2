@@ -32,6 +32,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// While the phone is hot, a game that draws 60 pictures a second only draws every other one: the
 /// graphics chip then does about half the work, and the game keeps its speed.
 @property (atomic) BOOL coolWhenHot;
+/// Threads with time to spare run on the phone's small cores, and the graphics chip gets its work in fewer, bigger portions.
+@property (atomic) BOOL smallCores;
 /// The same whatever the temperature, and the picture filter at two thirds of the screen's resolution: the battery lasts longer.
 @property (atomic) BOOL saver;
 /// Looks at the game's memory once a frame. Set before a game starts.

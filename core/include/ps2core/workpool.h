@@ -24,6 +24,38 @@ namespace ps2 {
 // threads of the frame's main line therefore get a fixed priority, most needed first: the
 // EE, then VU1, then the GS. They sleep between frames, as fixed priorities require.
 enum ThreadRole { kHelperThread = 0, kGsRenderThread = 42, kGsThread = 44, kVuThread = 45, kEeThread = 46 };
+#if defined(__APPLE__)
+// The threads that have a part of their own, so that their priority can be changed from outside.
+struct RoleThreads {
+    std::mutex m;
+    struct { int role = 0; pthread_t thread{}; } at[4];
+    static RoleThreads& all() { static RoleThreads& r = *new RoleThreads; return r; }   // (outlives every thread)
+    static int slot(int role) { return role == kEeThread ? 0 : role == kVuThread ? 1 : role == kGsThread ? 2 : 3; }
+};
+struct RoleHolder {                                          // takes the thread out again when it ends
+    int role = 0;
+    ~RoleHolder() {
+        if (!role) return;
+        RoleThreads& r = RoleThreads::all(); std::lock_guard<std::mutex> lock(r.m);
+        auto& a = r.at[RoleThreads::slot(role)];
+        if (a.role && pthread_equal(a.thread, pthread_self())) a.role = 0;
+    }
+};
+#endif
+// Which threads can do with the small cores (easing.h: 0 none, 1 drawing and GS, 2 VU1 too, 3 the EE too). iOS puts
+// threads up to priority 20 ("utility") there. Unlike a QoS class, a fixed priority can be changed back at any time.
+inline void easeThreads([[maybe_unused]] int level) {
+#if defined(__APPLE__)
+    RoleThreads& r = RoleThreads::all(); std::lock_guard<std::mutex> lock(r.m);
+    for (auto& a : r.at) {
+        if (!a.role) continue;
+        const int from = a.role == kEeThread ? 3 : a.role == kVuThread ? 2 : 1;
+        sched_param sp{};
+        sp.sched_priority = level >= from ? 20 : a.role;
+        pthread_setschedparam(a.thread, SCHED_RR, &sp);
+    }
+#endif
+}
 inline void promoteThread([[maybe_unused]] ThreadRole role = kHelperThread) {
 #if defined(__APPLE__)
     pthread_setname_np(role == kEeThread ? "ee" : role == kVuThread ? "vu1" : role == kGsThread ? "gs" : role == kGsRenderThread ? "drawing" : "helper");
@@ -32,6 +64,10 @@ inline void promoteThread([[maybe_unused]] ThreadRole role = kHelperThread) {
     sched_param sp{};
     sp.sched_priority = role;
     pthread_setschedparam(pthread_self(), SCHED_RR, &sp);          // on failure the QoS stays
+    static thread_local RoleHolder holder;
+    holder.role = role;
+    RoleThreads& r = RoleThreads::all(); std::lock_guard<std::mutex> lock(r.m);
+    r.at[RoleThreads::slot(role)] = {role, pthread_self()};
 #endif
 }
 

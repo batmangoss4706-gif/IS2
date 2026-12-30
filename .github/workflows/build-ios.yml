@@ -31,6 +31,7 @@ jobs:
           ./build/packed_unit plain.iso packed.zip stored.zip plain.iso.gz
           ./build/mods_unit
           ./build/mask_unit
+          ./build/easing_unit
           ./build/mip_unit
           ./build/achievements_unit plain.iso ef00a7755f87f36dacf013fa30c51c08
           ./build/cardfiles_unit

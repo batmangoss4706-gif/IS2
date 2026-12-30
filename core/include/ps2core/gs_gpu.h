@@ -9,6 +9,7 @@
 // Everything a primitive needs is worked out on the CPU first (edge functions, the
 // attribute planes, fixed-point depth) with the exact float maths the CPU path uses.
 #pragma once
+#include "ps2core/gpu_memory.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -64,8 +65,9 @@ struct GpuPrim {
 struct GpuRun {
     const GpuState* states; uint32_t nStates;
     const GpuPrim* prims; uint32_t nPrims;
-    const uint32_t* pals; uint32_t nPals;         // nPals x 256 colours
-    const uint32_t* texels; uint32_t nTexels;     // decoded textures (colours, or palette indices, four to a word)
+    const uint32_t* const* pals; uint32_t nPals;  // 256 colours each
+    // Decoded textures (colours, or palette indices, four to a word): nTexels words, or textures()->memory().
+    const uint32_t* texels; uint32_t nTexels;
     int32_t left, top, right, bottom;             // pixels covered by the run
     // 8 KB VRAM pages the run samples while it also draws over them: copied before the run
     // starts, and states with kGsTexSnap sample the copy.
@@ -108,6 +110,7 @@ struct RasterPart {
     uint32_t fbp, fbw, fpsm, zbp, zpsm;
     bool useZ;
     int32_t left, top, right, bottom;
+    uint32_t want;                                // what must be known of a pixel before it is drawn: 1 its colour, 2 its depth
     bool sameBuffers(const RasterPart& o) const {
         return fbp == o.fbp && fbw == o.fbw && fpsm == o.fpsm && useZ == o.useZ && (!useZ || (zbp == o.zbp && zpsm == o.zpsm));
     }
@@ -125,15 +128,21 @@ template <class Parts> inline bool rasterParts(const GpuRun& run, Parts& out) {
             if (s.flags & kGsAlias) return false;
             const bool z = (s.flags & kGsZte) && (((s.mode >> 5) & 3) >= 2 || !(s.flags & kGsZmsk));
             const uint32_t fpsm = s.fmt & 255, zpsm = (s.fmt >> 8) & 255;
+            // A pixel that is simply replaced needn't be fetched first.
+            const uint32_t A = (s.mode >> 9) & 3, B = (s.mode >> 11) & 3, C = (s.mode >> 13) & 3, D = (s.mode >> 15) & 3;
+            const uint32_t want = ((s.flags & (kGsDate | kGsTexSelf)) || ((s.flags & kGsAbe) && (A == 1 || B == 1 || C == 1 || D == 1)) ||
+                                   (fpsm == 1 ? s.fbmsk & 0xFFFFFFu : s.fbmsk) || ((s.flags & kGsAte) && ((s.mode >> 3) & 3) == 3) ? 1u : 0u) |
+                                  ((s.flags & kGsZte) && ((s.mode >> 5) & 3) >= 2 ? 2u : 0u);
             bool joins = false;
             if (!out.empty()) {
                 RasterPart& r = out.back();
                 joins = r.fbp == s.fbp && r.fbw == s.fbw && r.fpsm == fpsm && (!z || !r.useZ || (r.zbp == s.zbp && r.zpsm == zpsm));
                 if (joins && z && !r.useZ) { r.useZ = true; r.zbp = s.zbp; r.zpsm = zpsm; }
+                if (joins) r.want |= want;
             }
             if (!joins) {
                 if (out.size() >= 24) return false;
-                out.push_back({i, 0, s.fbp, s.fbw, fpsm, s.zbp, zpsm, z, p.x0, p.y0, p.x1, p.y1});
+                out.push_back({i, 0, s.fbp, s.fbw, fpsm, s.zbp, zpsm, z, p.x0, p.y0, p.x1, p.y1, want});
             }
         }
         RasterPart& r = out.back();
@@ -170,11 +179,17 @@ public:
     // of an entry say which quarters (64 bytes) of the block are written; the rest stays as it is.
     // False if this renderer can't; nothing is queued then.
     virtual bool submitBlocks(const uint32_t* blocks, uint32_t n, const uint32_t* image) { (void)blocks; (void)n; (void)image; return false; }
+    // Memory the GPU reads, for a run's textures and primitives (nullptr: it copies them itself). What a run's
+    // primitives and texels point into is kept as it is until that run is done.
+    virtual GpuRing* textures() { return nullptr; }
+    virtual GpuRing* primitives() { return nullptr; }
     // Runs are numbered 1, 2, 3... as they are queued. lastSeq() is the newest one's number;
     // finish(seq) waits until that run and all before it are in VRAM (~0: every run) and
     // returns false if there was nothing to wait for.
     virtual uint64_t lastSeq() const { return 0; }
     virtual bool finish(uint64_t seq = ~0ull) { (void)seq; return false; }
+    // There is time to spare: send the GPU off seldom, with much to do, instead of whenever it is idle.
+    virtual void setCalm(bool on) { (void)on; }
     // Seconds the GPU itself has spent drawing (0 where it can't be told).
     virtual double busySeconds() const { return 0; }
     // How many versions of the kernel are in use (see gpuFeatures).
@@ -182,6 +197,7 @@ public:
     // Use the GPU's own rasterizer where possible (true), or the compute kernel for everything.
     // Returns whether the rasterizer is used from now on. passes(): how many times pixels went into tile memory.
     virtual bool setRaster(bool on) { (void)on; return false; }
+    virtual uint64_t starts() const { return 0; }            // how many times the GPU was sent off
     virtual uint64_t rasterRuns() const { return 0; }
     virtual uint64_t rasterPasses() const { return 0; }
     // The size of the picture a pass needs for a part.

@@ -469,8 +469,8 @@ kernel void drawRun(device uint* vram [[buffer(0)]], device atomic_uint* va [[bu
 // as long as the same buffers are drawn to, instead of going back and forth to VRAM. The
 // pixel rules are drawPrim's. Overlapping primitives reach a pixel in order, as reading the
 // colour attachments ("framebuffer fetch") guarantees.
-struct RasterInfo { uint width, height, fmt, fbp; uint fbw, zbp, useZ, pad; int x0, y0, x1, y1; };
-struct TilePix { uint c [[color(0)]]; uint z [[color(1)]]; uint f [[color(2)]]; };   // f: 1 colour written, 2 depth written, 4 loaded
+struct RasterInfo { uint width, height, fmt, fbp; uint fbw, zbp, useZ, want; int x0, y0, x1, y1; };   // want: 1 colours, 2 depths
+struct TilePix { uint c [[color(0)]]; uint z [[color(1)]]; uint f [[color(2)]]; };   // f: 1 colour written, 2 depth written, 4 colour loaded, 8 depth loaded
 struct RasterVertex { float4 pos [[position]]; uint prim [[flat]]; };
 inline float4 onScreen(float x, float y, constant RasterInfo& r) {
     return float4(x / float(r.width) * 2.0f - 1.0f, 1.0f - y / float(r.height) * 2.0f, 0.0f, 1.0f);
@@ -492,11 +492,9 @@ vertex RasterVertex rectVertex(uint c [[vertex_id]], constant RasterInfo& r [[bu
     return o;
 }
 fragment TilePix loadPixel(RasterVertex in [[stage_in]], TilePix t, device const uint* vram [[buffer(0)]], constant RasterInfo& r [[buffer(2)]]) {
-    if (t.f & 4u) return t;
     const uint x = uint(in.pos.x), y = uint(in.pos.y);
-    t.c = readPixel(vram, r.fmt & 255u, r.fbp, r.fbw, x, y);
-    t.z = r.useZ ? readPixel(vram, (r.fmt >> 8) & 255u, r.zbp, r.fbw, x, y) : 0u;
-    t.f = 4u;
+    if ((r.want & 1u) != 0u && (t.f & 5u) == 0u) { t.c = readPixel(vram, r.fmt & 255u, r.fbp, r.fbw, x, y); t.f |= 4u; }
+    if ((r.want & 2u) != 0u && (t.f & 10u) == 0u) { t.z = readPixel(vram, (r.fmt >> 8) & 255u, r.zbp, r.fbw, x, y); t.f |= 8u; }
     return t;
 }
 fragment TilePix drawPixel(RasterVertex in [[stage_in]], TilePix t, device uint* vram [[buffer(0)]], device atomic_uint* va [[buffer(1)]],

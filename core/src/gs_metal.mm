@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -23,7 +24,7 @@ namespace {
 
 
 struct RunInfo { int32_t left, top; uint32_t tilesX, tilesY; };
-struct RasterInfo { uint32_t width, height, fmt, fbp, fbw, zbp, useZ, pad; int32_t x0, y0, x1, y1; };
+struct RasterInfo { uint32_t width, height, fmt, fbp, fbw, zbp, useZ, want; int32_t x0, y0, x1, y1; };
 constexpr MTLPixelFormat kTileFormats[3] = {MTLPixelFormatR32Uint, MTLPixelFormatR32Uint, MTLPixelFormatR8Uint};
 
 class MetalRenderer : public GpuRenderer {
@@ -55,6 +56,11 @@ public:
         vram_ = [dev_ newBufferWithBytesNoCopy:vram length:bytes options:MTLResourceStorageModeShared deallocator:nil];
         if (!vram_) { if (why) *why = "VRAM can't be shared with the GPU"; return false; }
         queue_ = [dev_ newCommandQueue];
+        // The textures' and shapes' own memory (gpu_memory.h). Without it they travel with each run.
+        texMem_ = [dev_ newBufferWithLength:GpuRing::kSegments * kTexWords * 4ull options:MTLResourceStorageModeShared];
+        primMem_ = [dev_ newBufferWithLength:GpuRing::kSegments * kPrimWords * 4ull options:MTLResourceStorageModeShared];
+        if (texMem_) texRing_.init(static_cast<uint32_t*>(texMem_.contents), kTexWords);
+        if (primMem_) primRing_.init(static_cast<uint32_t*>(primMem_.contents), kPrimWords);
         initRaster();
         return true;
     }
@@ -65,8 +71,16 @@ public:
         return ok && !failed_;
     }
     bool submit(const GpuRun& run) override {
-        @autoreleasepool { return submitRun(run); }      // called on the GS render thread, which has no pool
+        @autoreleasepool {                               // called on the GS render thread, which has no pool
+            const uint64_t before = seq_;
+            const bool ok = submitRun(run);
+            const uint64_t seq = seq_ != before ? seq_ : 0;
+            texRing_.sent(seq); primRing_.sent(seq);
+            return ok;
+        }
     }
+    GpuRing* textures() override { return texRing_.ready() ? &texRing_ : nullptr; }
+    GpuRing* primitives() override { return primRing_.ready() ? &primRing_ : nullptr; }
     uint64_t lastSeq() const override { return seq_; }
     bool finish(uint64_t seq) override {
         @autoreleasepool {
@@ -110,9 +124,8 @@ public:
         // The run's data goes into memory chunks owned by the command buffer being filled;
         // they are reused once it is done.
         Slice states, prims, pals, tileStart, tileList, texels;
-        if (!put(states, run.states, run.nStates * sizeof(GpuState)) || !put(prims, run.prims, run.nPrims * sizeof(GpuPrim)) ||
-            !put(pals, run.pals, std::max<uint32_t>(1, run.nPals) * 256 * 4) || !put(tileStart, counts_.data(), counts_.size() * 4) ||
-            !put(tileList, list_.data(), list_.size() * 4) || !put(texels, run.texels, static_cast<size_t>(run.nTexels) * 4)) return false;
+        if (!putRun(run, states, prims, pals, texels) || !put(tileStart, counts_.data(), counts_.size() * 4) ||
+            !put(tileList, list_.data(), list_.size() * 4)) return false;
         if (!openEncoder()) return false;
         if (run.nSnap && !copySnap(run)) return false;
         [enc_ setComputePipelineState:pipeFor(gpuFeatures(run))];
@@ -146,6 +159,8 @@ public:
         return true;
     }
     double busySeconds() const override { return busy_; }
+    void setCalm(bool on) override { calm_ = on; }
+    uint64_t starts() const override { return starts_; }
     bool setRaster(bool on) override { raster_ = on && rasterOk_; return raster_; }
     uint64_t rasterRuns() const override { return rasterRuns_; }
     uint64_t rasterPasses() const override { return rasterPasses_; }
@@ -158,7 +173,7 @@ private:
         if (open_) return true;
         open_ = [queue_ commandBuffer];
         if (!open_) return false;
-        openFirst_ = seq_ + 1; openRuns_ = 0;
+        openFirst_ = seq_ + 1; openRuns_ = 0; openSince_ = std::chrono::steady_clock::now();
         return true;
     }
     bool openEncoder() {
@@ -273,9 +288,9 @@ private:
         auto wide = [](uint32_t psm) { return psm == 0x00 || psm == 0x01 || psm == 0x30 || psm == 0x31; };
         return tilePipes_[wide(pass_.fpsm) && (!pass_.useZ || wide(pass_.zpsm)) ? 0 : 1];
     }
-    void passInfo(int x0, int y0, int x1, int y1) {
+    void passInfo(int x0, int y0, int x1, int y1, uint32_t want = 0) {
         const RasterInfo r{static_cast<uint32_t>(passW_), static_cast<uint32_t>(passH_), pass_.fpsm | (pass_.zpsm << 8), pass_.fbp, pass_.fbw, pass_.zbp,
-                           pass_.useZ ? 1u : 0u, 0, x0, y0, x1, y1};
+                           pass_.useZ ? 1u : 0u, want, x0, y0, x1, y1};
         [renc_ setVertexBytes:&r length:sizeof r atIndex:2];
         [renc_ setFragmentBytes:&r length:sizeof r atIndex:2];
     }
@@ -292,9 +307,7 @@ private:
         if (!rasterParts(run, parts_)) return false;
         if (run.right > 2048 || run.bottom > 2048) return false;
         Slice states, prims, pals, texels, index;
-        if (!put(states, run.states, run.nStates * sizeof(GpuState)) || !put(prims, run.prims, run.nPrims * sizeof(GpuPrim)) ||
-            !put(pals, run.pals, std::max<uint32_t>(1, run.nPals) * 256 * 4) || !put(texels, run.texels, static_cast<size_t>(run.nTexels) * 4) ||
-            !put(index, nullptr, run.nPrims * 6ull * 4)) return false;
+        if (!putRun(run, states, prims, pals, texels) || !put(index, nullptr, run.nPrims * 6ull * 4)) return false;
         // Textures sampled straight from VRAM may be what an open pass has drawn and not stored yet.
         bool readsVram = run.nSnap != 0;
         for (uint32_t i = 0; i < run.nStates; ++i) readsVram |= (run.states[i].flags & kGsTexVram) != 0;
@@ -305,9 +318,11 @@ private:
         uint32_t n = 0;
         for (const RasterPart& part : parts_) {
             if (!openPass(part)) return false;               // (nothing of this part is queued then)
-            [renc_ setRenderPipelineState:tilePipe().load];
-            passInfo(part.left, part.top, part.right, part.bottom);
-            [renc_ drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            passInfo(part.left, part.top, part.right, part.bottom, part.want);
+            if (part.want) {
+                [renc_ setRenderPipelineState:tilePipe().load];
+                [renc_ drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            }
             const uint32_t from = n;
             for (uint32_t i = part.first; i < part.first + part.count; ++i) {
                 const uint32_t v = i * 4;
@@ -350,14 +365,17 @@ private:
     RasterPart pass_{};                                      // ...its buffers and the pixels it covers so far
     int passW_ = 0, passH_ = 0;
     std::vector<RasterPart> parts_;
-    uint64_t rasterRuns_ = 0, rasterPasses_ = 0;
+    uint64_t rasterRuns_ = 0, rasterPasses_ = 0, starts_ = 0;
 
     void queued() {                                          // one more run in the open command buffer
         ++seq_; ++openRuns_;
         while (!flights_.empty() && flights_.front().cb.status >= MTLCommandBufferStatusCompleted) retire();
         // Send it when the GPU has nothing to do, or enough has piled up.
         // (With the rasterizer a few are worth waiting for: their pixels can stay in tile memory.)
-        if ((flights_.empty() && (!renc_ || openRuns_ >= 4)) || openRuns_ >= 32 || openBytes_ > (24u << 20)) commitOpen();
+        // With time to spare it waits two milliseconds: each time the GPU starts it wakes from its sleep, and
+        // what its tile memory holds has to go out and come back in.
+        const bool go = calm_ ? std::chrono::steady_clock::now() - openSince_ > std::chrono::milliseconds(2) : !renc_ || openRuns_ >= 4;
+        if ((flights_.empty() && go) || openRuns_ >= (calm_ ? 256 : 32) || openBytes_ > (24u << 20)) commitOpen();
         // Keep the memory queued bounded.
         while (flights_.size() > 6) { [flights_.front().cb waitUntilCompleted]; retire(); }
     }
@@ -427,8 +445,24 @@ private:
     id<MTLComputeCommandEncoder> enc_ = nil;
     uint64_t seq_ = 0, openFirst_ = 0;
     int openRuns_ = 0;
+    std::chrono::steady_clock::time_point openSince_{};
+    bool calm_ = false;
     bool failed_ = false;
 
+    static constexpr uint32_t kTexWords = 3u << 20, kPrimWords = 3u << 19;   // a segment: 12 MB of textures, 6 MB of primitives
+    id<MTLBuffer> texMem_ = nil, primMem_ = nil;
+    GpuRing texRing_, primRing_;
+    // What a run brings along: what isn't in the two rings already goes into the open command buffer's memory.
+    bool putRun(const GpuRun& run, Slice& states, Slice& prims, Slice& pals, Slice& texels) {
+        const uint32_t* const p = reinterpret_cast<const uint32_t*>(run.prims);
+        if (!put(states, run.states, run.nStates * sizeof(GpuState)) || !put(pals, nullptr, run.nPals * 1024ull)) return false;
+        for (uint32_t k = 0; k < run.nPals; ++k) std::memcpy(static_cast<uint8_t*>(pals.buf.contents) + pals.off + k * 1024ull, run.pals[k], 1024);
+        if (primRing_.ready() && p >= primRing_.memory() && p < primRing_.memory() + GpuRing::kSegments * size_t(kPrimWords)) { prims.buf = primMem_; prims.off = static_cast<size_t>(p - primRing_.memory()) * 4; }
+        else if (!put(prims, run.prims, run.nPrims * sizeof(GpuPrim))) return false;
+        if (texRing_.ready() && run.texels == texRing_.memory()) { texels.buf = texMem_; texels.off = 0; }
+        else if (!put(texels, run.texels, static_cast<size_t>(run.nTexels) * 4)) return false;
+        return true;
+    }
     bool put(Slice& s, const void* data, size_t bytes) {
         const size_t len = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
         if (openChunks_.empty() || chunkUsed_ + len > openChunks_.back().length) {
@@ -448,6 +482,7 @@ private:
         closePass();
         if (enc_) [enc_ endEncoding];
         [open_ commit];
+        ++starts_;
         Flight f; f.cb = open_; f.first = openFirst_; f.chunks.swap(openChunks_);
         flights_.push_back(std::move(f));
         open_ = nil; enc_ = nil; chunkUsed_ = openBytes_ = 0; openRuns_ = 0;
@@ -456,7 +491,7 @@ private:
         Flight& f = flights_.front();
         if (f.cb.status != MTLCommandBufferStatusCompleted) failed_ = true;
         else busy_ += f.cb.GPUEndTime - f.cb.GPUStartTime;
-        for (id<MTLBuffer> c : f.chunks) if (c.length == kChunk && free_.size() < 12) free_.push_back(c);
+        for (id<MTLBuffer> c : f.chunks) if (c.length == kChunk && free_.size() < 6) free_.push_back(c);
         flights_.pop_front();
     }
     std::vector<uint32_t> counts_, fill_, list_;

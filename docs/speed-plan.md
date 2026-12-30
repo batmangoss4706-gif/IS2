@@ -585,3 +585,44 @@ is part of a save state (`System::alongside`). `achievements_unit` has a stand-i
 
 Casual mode only: hardcore would mean no save states and no codes, and RetroAchievements approves an emulator for it
 only after six months in public. Their server sees "IS2/VERSION (iOS X.Y) rcheevos/12.5"; the version may only go up.
+
+## Less heat (30 Dec)
+
+Where it comes from, in the logs so far: the processor takes 1.0 to 2.7 W, 65 to 80 % of its time on the two big cores;
+the graphics chip is busy 35 to 90 % of the time, the picture filter 3 to 10 % of it. Nothing is known yet from a
+phone with this version. What was changed, the pictures being the same:
+
+- **Fewer jobs for the graphics chip.** Two mistakes made it wait for nothing. Rows were counted that a shape doesn't
+  have (one above, one or two below): copying a screen in strips then seemed to run into the buffer behind it. And a
+  24-bit depth buffer was taken to write whole words, though the upper byte is left alone; Jak keeps its letters there, and
+  every letter was a job. Now `enqueuePrim` counts exactly the pixels of a triangle or sprite, and `vramTexHazard`
+  compares rectangles when pages meet. Jobs for 120 fields, threads as on the phone:
+
+  | | before | now |
+  |---|---|---|
+  | Jak and Daxter | 9,625 | 3,522 |
+  | Crash Twinsanity | 4,234 | 2,419 |
+  | Hulk: Ultimate Destruction | 721 | 421 |
+  | Ratchet: Up Your Arsenal | 3,274 | 2,703 |
+  | Shadow of the Colossus | 4,082 | 3,946 |
+
+- **Shapes without a pixel go nowhere** (`GS::seen`). 5 to 18 % of all triangles are so small that they miss every pixel.
+- **Textures and shapes lie in memory the GPU reads itself** (`gpu_memory.h`). They were copied twice for every job that
+  used them: 1 to 17 MB of textures and 2 to 11 MB of shapes a field. A texture is copied once now, when it is new
+  (`TexEntry::serial`). The drawing thread needs a third less time for Ratchet, all threads together an eighth less.
+- **Pixels aren't fetched if nothing looks at them** (`RasterPart::want`): a tenth to a third of what went into tile memory.
+- **The GPU starts seldom** (`calm`): with time to spare the drawing thread waits up to 2 ms for more before it sends
+  it off, instead of whenever the GPU is idle. A start wakes it up, and a pass cut in two is stored and fetched again. If
+  anybody waits for the drawing it goes at once; if a vblank is late by 4 ms, the old way for 5 s.
+- **Small cores** (`easing.h`, `easeThreads`): threads that need less than 28 % of a big core go to the small ones, first
+  drawing and GS, then VU1, then the EE. Priority 20 is what iOS counts as "utility" (`sched_convert_pri_to_bucket` in
+  its published source); a fixed priority can be changed back at any time, which a QoS class can't. Less than 1.5 ms left
+  of a vblank, or pictures no longer even: everything back at once, the next try after 30 s, then 60, 120... The energy
+  meter of the phone decides whether a step was worth it (8 s before against 8 s after).
+
+In the log: "small cores N" (0 to 3), "gpu starts" a second, and "[app] small cores: drawing, VU1 (N W before, N W
+after)". Settings, "Use less power when possible", turns the last two off.
+
+Checked: 120 fields of five games with the threads of the phone, old and new, CPU and `gpu_emu` (jobs held back,
+groups in random order, small rings): graphics memory the same to the bit. `easing_unit` runs the controller on a
+made-up phone: light, busy, spiky, and one that saves nothing.

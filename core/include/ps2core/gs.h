@@ -98,6 +98,7 @@ public:
     struct Stats {
         uint64_t packets = 0, prims = 0, pixels = 0, uploads = 0, uploadQwords = 0;
         uint64_t primsByType[8] = {};
+        uint64_t unseen = 0;                      // of them: without a single pixel
         uint64_t mipPrims = 0;                    // drawn with a smaller version of their texture
         uint64_t texHits = 0, texBuilds = 0, texelsDecoded = 0, texReuses = 0, texPatches = 0, texVram = 0;
         // Times the emulator thread had to wait for drawing, by reason, and seconds waited.
@@ -134,7 +135,7 @@ public:
     bool gpuOn() const { return useGpu_; }
     uint64_t gpuRuns = 0, cpuRuns = 0;            // runs drawn on each
     // GPU runs: primitives sent, host seconds setting them up, seconds waiting for the GPU.
-    uint64_t gpuPrims = 0, gpuSplits = 0, gpuFinishes = 0;
+    uint64_t gpuPrims = 0, gpuSplits = 0, gpuFinishes = 0, gpuTexelsCopied = 0;
     double gpuSetupSecs = 0, gpuWaitSecs = 0;
     // Waits inside a batch: for the readout of the picture, a palette, an upload, a texture decode.
     double gpuWaitFor[4] = {}; uint64_t gpuWaitCount[4] = {};
@@ -273,6 +274,8 @@ private:
         uint64_t lastUse = 0;
         uint64_t content = 0;                     // hash of the source pages when decoded (0: unknown)
         uint64_t key = 0;
+        uint64_t serial = 0;                      // another one whenever texels change: what the GPU keeps its copy under
+        void renew() { static std::atomic<uint64_t> next{0}; serial = next.fetch_add(1, std::memory_order_relaxed) + 1; }
     };
     std::unordered_map<uint64_t, std::unique_ptr<TexEntry>> texCache_;
     uint32_t pageGen_[512] = {};
@@ -338,10 +341,12 @@ private:
     std::vector<std::unique_ptr<uint32_t[]>> batchPals_;
     uint64_t batchPalKey_ = ~0ull;
     uint64_t batchArea_ = 0;
+    bool batchLooks_ = false;
     uint64_t batchDirty_[8] = {};                 // pages drawn by queued primitives
     bool pagesDirtyInBatch(const std::vector<uint16_t>& pages) const;
     static bool ownPixels(const PixSetup& p, uint32_t type, const Vertex* v, int x0, int y0, int x1, int y1);
     void enqueuePrim(uint32_t type, const Vertex* v);
+    static bool seen(uint32_t type, const Vertex* v, const Ctx& c);
     uint64_t drawJob(const std::vector<DrawState>& states, const PrimJob& j, int ya, int yb);
     // A submitted batch is drawn on a render thread while emulation carries on
     // (VU1 builds the next batch meanwhile). Only one batch is in flight; it keeps
@@ -352,6 +357,7 @@ private:
         std::vector<std::unique_ptr<uint32_t[]>> pals;
         std::vector<std::unique_ptr<TexEntry>> retired;
         uint64_t area = 0;
+        bool looks = false;                       // some of its textures are read straight from VRAM
         uint64_t dirty[8] = {};
         // Textures read from VRAM that queued primitives draw: decoded in order by the
         // render thread once every job before `at` is drawn, instead of stopping here.
@@ -381,6 +387,7 @@ private:
     Batch fly_[kFly];
     uint64_t flyPixelsSlot_[kFly] = {};
     uint64_t submitted_ = 0, reclaimed_ = 0;
+    int waiters_ = 0;                             // threads that wait for the render thread (rm_)
     std::atomic<uint64_t> flyDone_{0};
     uint64_t flyDirty_[8] = {};                   // pages drawn by batches in flight
     int flyClutOps_ = 0;
@@ -401,7 +408,7 @@ private:
     uint64_t renderRangeCpu(const Batch& b, size_t from, size_t to);
     std::unique_ptr<GpuRenderer> gpu_;
     bool useGpu_ = false;
-    std::vector<GpuState> gpuStates_; std::vector<GpuPrim> gpuPrims_; std::vector<uint32_t> gpuPals_, gpuTexels_;
+    std::vector<GpuState> gpuStates_; std::vector<GpuPrim> gpuPrims_; std::vector<uint32_t> gpuTexels_; std::vector<const uint32_t*> gpuPalPtrs_;
     void gpuFinish(uint64_t seq = ~0ull) const;                          // wait for queued GPU runs
     bool gpuQueued_ = false;                         // GPU runs queued and not waited for
     struct Surf { uint32_t psm, bp, bw; int x0, y0, x1, y1; };   // a rectangle of VRAM
@@ -438,9 +445,11 @@ public:
     // Mirrors, maps, damage and other textures a game renders are still drawn, as it may do
     // that only once.
     std::atomic<bool> behind{false};
+    std::atomic<bool> calm{false};                // there is time to spare: the GPU gets its work in few big portions
     std::atomic<bool> gpuRaster{!(std::getenv("PS2_GPU_RASTER") && *std::getenv("PS2_GPU_RASTER") == '0')};   // the GPU's own rasterizer; any thread
     bool gpuRasterOn() const { return gpuRasterOn_; }
     uint64_t gpuRasterRuns() const { return gpu_ ? gpu_->rasterRuns() : 0; }
+    uint64_t gpuStarts() const { return gpu_ ? gpu_->starts() : 0; }
     uint64_t gpuRasterPasses() const { return gpu_ ? gpu_->rasterPasses() : 0; }
 private:
     int gpuRasterAsked_ = -1; bool gpuRasterOn_ = false;
