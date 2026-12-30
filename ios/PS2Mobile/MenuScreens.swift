@@ -1038,40 +1038,10 @@ private struct SettingsScreen: View {
                 covers
                 RetroSection()
                 picturePart
-                Section {
-                    Toggle("Skip frames when needed", isOn: $autoSkip)
-                    Toggle("Cool down when hot", isOn: $coolWhenHot)
-                    Picker("Battery saver", selection: $saver) { ForEach(BatterySaver.allCases) { Text($0.name).tag($0.rawValue) } }
-                    Picker("Game speed or accuracy", selection: $eeCycleRate) {
-                        Text("Fastest").tag(2.0)
-                        Text("Balanced").tag(1.5)
-                        Text("Most accurate").tag(1.0)
-                    }
-                } header: { Text("Speed") } footer: {
-                    Text("Frames are only skipped when the iPhone can't keep up. When it is hot, games that run at 60 pictures a second are shown at 30 until it has cooled down. The battery saver does the same whatever the temperature.")
-                }
-                Section {
-                    Toggle("Original disc speed", isOn: $originalDiscSpeed)
-                } header: { Text("Disc") } footer: {
-                    Text("Loading takes as long as on the console. Try it for a game that freezes while loading.")
-                }
+                speedPart
                 controllerPart
                 touchPart
-                Section {
-                    Toggle("Draw with the graphics chip", isOn: $gpuRenderer)
-                    Toggle("Cool drawing (3D hardware)", isOn: $gpuRaster).disabled(!gpuRenderer)
-                    Toggle("Fast processor engine", isOn: $eeBlocks)
-                    Toggle("Separate graphics thread", isOn: $vuThread)
-                    Toggle("Work ahead", isOn: $vuLag)
-                } header: { Text("Advanced") } footer: {
-                    Text("Keep these on. Turning one off makes games slower, and is only useful for finding out why a game misbehaves.")
-                }
-                Section {
-                    Toggle("Keep my place in games", isOn: $autoSave)
-                    Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
-                } header: { Text("Saves") } footer: {
-                    Text("When you leave a game, IS2 saves the moment, so that Continue works another day too. About 20 MB for each game. Keep saving in the game as well.")
-                }
+                insidePart
                 Group {
                     Section {
                         Button { model.makeReport() } label: { Label("Report a problem", systemImage: "square.and.arrow.up") }.disabled(model.makingReport)
@@ -1100,6 +1070,44 @@ private struct SettingsScreen: View {
         .onChange(of: vuThread) { _, on in model.setVuThread(on) }
         .onChange(of: vuLag) { _, on in model.setVuLag(on) }
         .onChange(of: menuSounds) { _, on in if on { MenuSounds.play(.start) } }
+    }
+
+    @ViewBuilder private var speedPart: some View {
+        Section {
+            Toggle("Skip frames when needed", isOn: $autoSkip)
+            Toggle("Cool down when hot", isOn: $coolWhenHot)
+            Picker("Battery saver", selection: $saver) { ForEach(BatterySaver.allCases) { Text($0.name).tag($0.rawValue) } }
+            Picker("Game speed or accuracy", selection: $eeCycleRate) {
+                Text("Fastest").tag(2.0)
+                Text("Balanced").tag(1.5)
+                Text("Most accurate").tag(1.0)
+            }
+        } header: { Text("Speed") } footer: {
+            Text("Frames are only skipped when the iPhone can't keep up. When it is hot, games that run at 60 pictures a second are shown at 30 until it has cooled down. The battery saver does the same whatever the temperature.")
+        }
+        Section {
+            Toggle("Original disc speed", isOn: $originalDiscSpeed)
+        } header: { Text("Disc") } footer: {
+            Text("Loading takes as long as on the console. Try it for a game that freezes while loading.")
+        }
+    }
+
+    @ViewBuilder private var insidePart: some View {
+        Section {
+            Toggle("Draw with the graphics chip", isOn: $gpuRenderer)
+            Toggle("Cool drawing (3D hardware)", isOn: $gpuRaster).disabled(!gpuRenderer)
+            Toggle("Fast processor engine", isOn: $eeBlocks)
+            Toggle("Separate graphics thread", isOn: $vuThread)
+            Toggle("Work ahead", isOn: $vuLag)
+        } header: { Text("Advanced") } footer: {
+            Text("Keep these on. Turning one off makes games slower, and is only useful for finding out why a game misbehaves.")
+        }
+        Section {
+            Toggle("Keep my place in games", isOn: $autoSave)
+            Button { showCards = true } label: { Label("Memory cards", systemImage: "sdcard") }
+        } header: { Text("Saves") } footer: {
+            Text("When you leave a game, IS2 saves the moment, so that Continue works another day too. About 20 MB for each game. Keep saving in the game as well.")
+        }
     }
 
     private var menuPart: some View {

@@ -46,6 +46,13 @@ int main() {
         const bool paper = std::fabs(b.x0 * c.w - e) < 2 && std::fabs(b.y0 * c.h - e) < 2 && std::fabs(b.x1 * c.w - e - w) < 2 && std::fabs(b.y1 * c.h - e - h) < 2;
         if (!paper || !f.sure || std::fabs(f.from - from) * w > 3 || std::fabs(f.to - to) * w > 3) { ++bad; std::printf("sleeve %d: paper %d, folds %d %.4f %.4f for %.4f %.4f\n", i, paper, f.sure, f.from, f.to, from, to); }
     }
+    // A front whose art stands on plain black is no scan with an edge: it stays whole.
+    {
+        Canvas c(352, 500);
+        for (int v = 0; v < 500; ++v) for (int u = 0; u < 352; ++u) { const bool in = u > 60 && u < 290 && v > 40 && v < 460; c.set(u, v, in ? print(u, v, 0, 5) : 2, in ? print(u, v, 1, 5) : 2, in ? print(u, v, 2, 5) : 2); }
+        const optics::Box b = optics::findPaper({c.px.data(), 352, 500});
+        if (b.x0 != 0 || b.y0 != 0 || b.x1 != 1 || b.y1 != 1) { ++bad; std::puts("cut off a cover's black"); }
+    }
     // One colour all over, or next to nothing: no disc, and nothing breaks.
     const Canvas plain(120, 80), tiny(3, 2);
     if (optics::findDisc({plain.px.data(), 120, 80}).sure || optics::findDisc({tiny.px.data(), 3, 2}).sure || optics::findFolds({plain.px.data(), 120, 80}, {0, 0, 1, 1}).sure) { ++bad; std::puts("saw something in nothing"); }

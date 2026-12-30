@@ -19,6 +19,8 @@ final class Manuals: ObservableObject {
     @Published var choices: Choices?
     /// What went wrong, for an alert.
     @Published var trouble: String?
+    /// An open case without a manual: whether to add one.
+    @Published var asking = false
     /// The game a PDF is to be chosen for from Files.
     @Published var wish: EmulatorModel.Game?
 
@@ -95,7 +97,7 @@ final class Manuals: ObservableObject {
                 defer { if open { file.stopAccessingSecurityScopedResource() } }
                 return Self.keep(file, for: id)
             }.value
-            finish(kept ? nil : "That file couldn't be read. A manual has to be a PDF without a password.", id)
+            finish(kept ? nil : "That file couldn't be read. A manual has to be a PDF without a password.", id, new: kept)
         }
     }
 
@@ -152,7 +154,8 @@ final class Manuals: ObservableObject {
                 add(first, start)
                 for href in ManualFinder.pages(in: first, game: game.name).prefix(2) {
                     guard let url = Self.link(href, on: start), url != start else { continue }
-                    add(try await page(url), url)
+                    // (A letter's page may be missing: what the first one lists is still something.)
+                    do { add(try await page(url), url) } catch where all.isEmpty == false && !Self.stopped(error) {}
                 }
                 try Task.checkCancellation()
                 if all.isEmpty { throw Trouble(text: "There are no PDF manuals on that page.") }
@@ -206,15 +209,16 @@ final class Manuals: ObservableObject {
         try Task.checkCancellation()
         let id = game.id
         let kept = await Task.detached(priority: .userInitiated) { Self.keep(file, for: id) }.value
-        finish(kept ? nil : "What the site sent isn't a PDF that can be read.", id)
+        finish(kept ? nil : "What the site sent isn't a PDF that can be read.", id, new: kept)
     }
 
-    @MainActor private func finish(_ why: String?, _ id: UUID) {
+    /// `new`: there is another manual in the case now.
+    @MainActor private func finish(_ why: String?, _ id: UUID, new: Bool = false) {
         watching = nil; download = nil; search = nil; job = nil
         Self.forget(id)
         version += 1
-        if let why { trouble = why } else if Self.has(id) { MenuSounds.play(.put) }
-        CrashLogAppend("[manual] \(why ?? (Self.has(id) ? "in its case" : "stopped"))\n")
+        if let why { trouble = why } else if new { MenuSounds.play(.put) }
+        CrashLogAppend("[manual] \(why ?? (new ? "in its case" : "stopped"))\n")
     }
 }
 
@@ -333,7 +337,7 @@ struct ManualDialogs: ViewModifier {
                 guard let new else { return }
                 game = new
                 // (The menu it was chosen from is still closing.)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { manuals.wish = nil; picking = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { manuals.wish = nil; picking = true }
             }
             .alert("Manual", isPresented: Binding(get: { manuals.trouble != nil }, set: { if !$0 { manuals.trouble = nil } })) {
                 Button("OK", role: .cancel) {}

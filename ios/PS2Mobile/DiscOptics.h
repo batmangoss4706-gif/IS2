@@ -192,6 +192,10 @@ inline Box findPaper(const Photo& p) {
     while (y1 > p.h * 3 / 4 && plain(y1 - 1, false)) --y1;
     // Dark art on a dark edge: a quarter gone on a side means that it was no edge.
     if (x0 >= p.w / 4 || y0 >= p.h / 4 || x1 <= p.w * 3 / 4 || y1 <= p.h * 3 / 4) return whole;
+    // Without an edge a picture has the shape of the paper: a front or a whole sleeve. Art that is one colour all round
+    // looks like an edge too, but without it the shape is further from both.
+    auto far = [](float shape) { return std::min(std::fabs(std::log(shape / 0.7038f)), std::fabs(std::log(shape / 1.4837f))); };
+    if (far(static_cast<float>(x1 - x0) / (y1 - y0)) > far(static_cast<float>(p.w) / p.h) - 0.004f) return whole;
     return {static_cast<float>(x0) / p.w, static_cast<float>(y0) / p.h, static_cast<float>(x1) / p.w, static_cast<float>(y1) / p.h};
 }
 

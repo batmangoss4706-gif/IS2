@@ -113,7 +113,11 @@ struct ContentView: View {
                 model.showingMods = nil; model.showingStates = nil; model.showingTrophies = nil; model.showingSettings = nil; model.showingHistory = nil
             default: break
             }
-        } else if model.pictureWish != nil || model.readingPicture {
+        } else if Manuals.shared.trouble != nil {
+            if yes || no { Manuals.shared.trouble = nil }
+        } else if Manuals.shared.asking || Manuals.shared.choices != nil {
+            if no { Manuals.shared.asking = false; Manuals.shared.choices = nil }
+        } else if model.pictureWish != nil || model.readingPicture || Manuals.shared.wish != nil || !model.pausing && MenuPad.isCovered {
             return
         } else if !model.pausing, model.looking != nil || model.fitting != nil {
             MenuPad.shared.closeUp.send(press)

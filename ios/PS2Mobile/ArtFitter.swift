@@ -161,12 +161,13 @@ struct ArtFitter: View {
     private var buttons: some View {
         VStack(spacing: 0) {
             HStack {
-                Button("Cancel") { cancel() }.frame(minWidth: 70, minHeight: 44, alignment: .leading)
+                Button { cancel() } label: { Text("Cancel").frame(minWidth: 70, minHeight: 44, alignment: .leading).contentShape(Rectangle()) }
                 Text(title).font(.system(size: 17, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth: .infinity)
-                Group {
-                    if working { ProgressView() } else { Button("Use") { use() }.fontWeight(.bold) }
+                Button { use() } label: {
+                    Text("Use").fontWeight(.bold).opacity(working ? 0 : 1).overlay { if working { ProgressView() } }
+                        .frame(minWidth: 70, minHeight: 44, alignment: .trailing).contentShape(Rectangle())
                 }
-                .frame(minWidth: 70, minHeight: 44, alignment: .trailing)
+                .disabled(working)
             }
             .font(.system(size: 17))
             .padding(.top, insets.top + 8)

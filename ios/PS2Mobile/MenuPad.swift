@@ -120,6 +120,13 @@ final class MenuPad: ObservableObject {
         }
     }
 
+    /// Something of iOS' own lies over the app: a file or photo picker, a question. What is behind it mustn't move.
+    static var isCovered: Bool {
+        let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        guard let over = window?.rootViewController?.presentedViewController else { return false }
+        return !over.isBeingDismissed
+    }
+
     // MARK: Lists
 
     /// The list or page on top of everything, if it is longer than the screen.

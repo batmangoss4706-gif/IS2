@@ -279,18 +279,23 @@ private struct InsideOfLid: View {
             }
     }
 
-    @ViewBuilder private func paper(_ cover: UIImage) -> some View {
-        if manualOut {
-            // Its place is empty.
+    /// As large as its place; one that is wide instead of tall lies in the middle.
+    private func front(_ cover: UIImage) -> some View {
+        let shape = cover.size.width / max(cover.size.height, 1)
+        let place = ShelfInfo.booklet.width * ShelfInfo.boxPicture.width / (ShelfInfo.booklet.height * ShelfInfo.boxPicture.height)
+        let shown: CGFloat = shape > 0.62 && shape < 0.83 ? place : shape
+        return Image(uiImage: cover).resizable()
+            .aspectRatio(shown, contentMode: .fit)
+            .overlay { LinearGradient(colors: [.black.opacity(0.10), .black.opacity(0.30)], startPoint: .topLeading, endPoint: .bottomTrailing) }
+            .shadow(color: .black.opacity(0.7), radius: 2, x: 1, y: 1)
+    }
+
+    private func paper(_ cover: UIImage) -> some View {
+        ZStack {
+            // Its place, empty.
             LinearGradient(colors: [Color(white: 0.10), Color(white: 0.06)], startPoint: .top, endPoint: .bottom)
                 .overlay { Rectangle().strokeBorder(Color.black.opacity(0.5), lineWidth: 1) }
-        } else {
-            // (A manual that is wide instead of tall lies in the middle.)
-            let shape = cover.size.width / max(cover.size.height, 1)
-            Image(uiImage: cover).resizable()
-                .aspectRatio((0.62...0.83).contains(shape) ? nil : shape, contentMode: .fit)
-                .overlay { LinearGradient(colors: [.black.opacity(0.10), .black.opacity(0.30)], startPoint: .topLeading, endPoint: .bottomTrailing) }
-                .shadow(color: .black.opacity(0.7), radius: 2, x: 1, y: 1)
+            if !manualOut { front(cover) }
         }
     }
 

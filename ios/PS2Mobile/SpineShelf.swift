@@ -518,8 +518,10 @@ struct SpineShelf: View {
                 .frame(width: to.width * 1.35, height: to.height)
                 .onTapGesture { turnOver() }
                 .gesture(DragGesture(minimumDistance: 4)
-                    .onChanged { turning = $0.translation.width * 0.8 }
+                    .onChanged { if model.looking == nil { turning = $0.translation.width * 0.8 } }
                     .onEnded { value in
+                        // (Two fingers brought it up close: it stays as it is here.)
+                        guard model.looking == nil else { turning = 0; return }
                         let on = min(max((value.predictedEndTranslation.width - value.translation.width) * 0.8, -220), 220)
                         if abs(on) > 45 { MenuSounds.play(.turn) }
                         withAnimation(.spring(response: 0.8, dampingFraction: 0.95)) { turn += turning + on; turning = 0 }

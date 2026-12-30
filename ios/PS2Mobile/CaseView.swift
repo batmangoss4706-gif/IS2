@@ -249,10 +249,16 @@ struct CaseLayout {
     /// How far it can be moved while it is larger than the screen.
     func limit(_ p: CasePose) -> CGSize {
         let z = CGFloat(p.zoom)
-        let shown: CGSize = p.out > 0.5 ? CGSize(width: discWidth, height: discWidth)
-            : p.opened > 0.5 ? CGSize(width: openWidth * 2, height: openWidth * ShelfInfo.boxShape) : CGSize(width: closedWidth, height: closedWidth * ShelfInfo.boxShape)
         guard z > 1.01 else { return .zero }
-        return CGSize(width: max(0, (shown.width * z - room.width) / 2 + room.width * 0.2), height: max(0, (shown.height * z - room.height) / 2 + room.height * 0.2))
+        var shown = CGSize(width: closedWidth, height: closedWidth * ShelfInfo.boxShape)
+        if p.out > 0.5 {
+            shown = CGSize(width: discWidth, height: discWidth)
+        } else if p.opened > 0.5 {
+            shown = CGSize(width: openWidth * 2, height: openWidth * ShelfInfo.boxShape)
+        }
+        let x: CGFloat = (shown.width * z - room.width) / 2 + room.width * 0.2
+        let y: CGFloat = (shown.height * z - room.height) / 2 + room.height * 0.2
+        return CGSize(width: max(0, x), height: max(0, y))
     }
 }
 
@@ -345,7 +351,6 @@ struct CaseView: View {
     /// The manual once it is out, and whether its pages are there already.
     @State private var reading: ManualReading?
     @State private var pagesOpen = false
-    @State private var askingForManual = false
     @ObservedObject private var manuals = Manuals.shared
     @StateObject private var clock = FrameClock()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -379,8 +384,7 @@ struct CaseView: View {
                 .accessibilityAddTraits(.isImage)
                 .accessibilityAction(.escape) { back() }
             // So that the buttons can be read with print behind them.
-            LinearGradient(stops: [.init(color: .black.opacity(0.7), location: 0), .init(color: .clear, location: wide ? 0.26 : 0.17),
-                                   .init(color: .clear, location: wide ? 0.72 : 0.80), .init(color: .black.opacity(0.8), location: 0.94)], startPoint: .top, endPoint: .bottom)
+            LinearGradient(stops: shade, startPoint: .top, endPoint: .bottom)
                 .opacity(zoomed ? 1 : 0).allowsHitTesting(false)
             if pagesOpen, let reading {
                 ManualPagesView(reading: reading, two: wide, frame: layout.book)
@@ -396,12 +400,12 @@ struct CaseView: View {
             MenuSounds.play(.turn)
             move(0.5) { $0.enter = 1; $0.yaw = nearest(pose.yaw, 0, every: 360) }
         }
-        .onDisappear { clock.stop() }
+        .onDisappear { clock.stop(); manuals.asking = false }
         .onChange(of: manuals.version) { _, _ in
             // It was taken away while it was open.
             if stage == .manual, !Manuals.has(game.id) { pagesOpen = false; reading = nil; pose.read = 0; stage = .open; busy = false }
         }
-        .confirmationDialog("No manual in this case yet", isPresented: $askingForManual, titleVisibility: .visible) {
+        .confirmationDialog("No manual in this case yet", isPresented: $manuals.asking, titleVisibility: .visible) {
             ManualButtons(game: game)
         } message: { Text(Manuals.problem == nil ? "Look it up on your page with manuals, or add a PDF." : "Add a PDF. To look manuals up, put the address of a page that lists them into Settings, Covers and manuals.") }
         .onReceive(MenuPad.shared.closeUp) { pressed($0) }
@@ -412,6 +416,12 @@ struct CaseView: View {
         }
         // Turned to its other way: what was larger than the screen may be out of it.
         .onChange(of: size) { _, _ in pose.panX = 0; pose.panY = 0; pose.zoom = 1 }
+    }
+
+    private var shade: [Gradient.Stop] {
+        let top: CGFloat = wide ? 0.26 : 0.17, low: CGFloat = wide ? 0.72 : 0.80
+        return [Gradient.Stop(color: Color.black.opacity(0.7), location: 0), Gradient.Stop(color: Color.clear, location: top),
+                Gradient.Stop(color: Color.clear, location: low), Gradient.Stop(color: Color.black.opacity(0.8), location: 0.94)]
     }
 
     private var spoken: String {
@@ -620,7 +630,7 @@ struct CaseView: View {
 
     /// Goes on turning when it is let go, slower and slower. (Not an animation: a finger can catch it on the way.)
     private func coast(_ speed: Double) {
-        guard stage != .open, abs(speed) > 40, !reduceMotion else { return }
+        guard stage == .closed || stage == .disc, abs(speed) > 40, !reduceMotion else { return }
         if abs(speed) > 260 { MenuSounds.play(.turn) }
         var now = min(1500, max(-1500, speed))
         let disc = stage == .disc
@@ -652,7 +662,7 @@ struct CaseView: View {
     }
 
     private func turnOver() {
-        guard !busy, stage != .open else { return }
+        guard !busy, stage == .closed || stage == .disc else { return }
         MenuSounds.play(.turn)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let disc = stage == .disc
@@ -712,7 +722,7 @@ struct CaseView: View {
     /// The manual out of its clips and open. Without one: asks for it.
     private func takeManual() {
         guard !busy, stage == .open else { return }
-        guard Manuals.has(game.id) else { askingForManual = true; return }
+        guard Manuals.has(game.id) else { manuals.asking = true; return }
         busy = true
         let file = Manuals.file(game.id)
         Task { @MainActor in
@@ -723,7 +733,7 @@ struct CaseView: View {
                 return
             }
             reading = ManualReading(book)
-            book.load(0, width: 1100)
+            book.load(0, width: 1800)
             stage = .manual
             MenuSounds.play(.pull)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
