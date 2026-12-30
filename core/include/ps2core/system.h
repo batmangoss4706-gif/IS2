@@ -204,6 +204,8 @@ public:
     const Bus& bus() const { return bus_; }
     EE& cpu() { return cpu_; }
 
+public:
+    uint64_t sif0Held = 0;             // answers that had to wait because the one before was still being copied
 private:
     void handleSyscall(EE& ee);
     void kernelCall(EE& ee, int32_t number);
@@ -488,6 +490,7 @@ private:
     // IOP -> EE replies: SIF command packets (as 32-bit words) waiting to be DMA'd into
     // the EE's command receive buffer, one per SIF0 (DMA channel 5) interrupt.
     uint32_t eeCmdBuffer_ = 0;
+    bool sif0Ready_ = true;            // the packet in it has been taken (processIopReplies)
     std::vector<std::vector<uint32_t>> iopReplies_;
     void queueIopReply(uint32_t cid, const std::vector<uint32_t>& payload);
     void processIopReplies();

@@ -1100,7 +1100,7 @@ private struct SettingsScreen: View {
             Toggle("Separate graphics thread", isOn: $vuThread)
             Toggle("Work ahead", isOn: $vuLag)
         } header: { Text("Advanced") } footer: {
-            Text("Keep these on. Turning one off makes games slower, and is only useful for finding out why a game misbehaves.")
+            Text("Keep these on. Turning one off makes games slower, and is only useful for finding out why a game misbehaves. The last three are on again the next time the app opens.")
         }
         Section {
             Toggle("Keep my place in games", isOn: $autoSave)

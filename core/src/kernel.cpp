@@ -1148,6 +1148,7 @@ bool System::loadIopModule(const std::string& path, const std::string& args, int
     const size_t slash = path.find_last_of("\\/:");
     std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
     if (name.size() > 2 && name.substr(name.size() - 2) == ";1") name.resize(name.size() - 2);
+    iopk_->argv0 = path;
     if (!iopk_->loadModule(name, image, args, [&](int32_t i, int32_t r) { done = true; *id = i; *result = r; })) return false;
     return runIopUntil(done, "module start");
 }
@@ -1717,11 +1718,17 @@ void System::finishCdJobs() {
     }
 }
 
-// Delivers the next IOP reply once the EE has handled the previous one (its SIF0
-// interrupt bit was acknowledged). Called between CPU slices, never mid-syscall.
+// Delivers the next IOP reply once the EE has handled the previous one: its SIF0 interrupt bit was acknowledged and
+// the channel switched on again (SifSetDChain), which the game's handler does when it has copied the packet out of the
+// one buffer there is. Between those two it is still copying: a second packet written over the first then was the first
+// one's end, and whoever waited for it did so for ever (Hulk: Ultimate Destruction, in the middle of a mission).
+// (A handler that never switches it on is through when no call into the game is left.)
+// Called between CPU slices, never mid-syscall.
 void System::processIopReplies() {
     if (!cdJobs_.empty()) finishCdJobs();
     if (iopReplies_.empty() || !eeCmdBuffer_ || (dmacStat_ & (1u << 5))) return;
+    if (!sif0Ready_ && !userCalls_.empty()) { ++sif0Held; return; }
+    sif0Ready_ = false;
     const std::vector<uint32_t> pkt = iopReplies_.front();
     iopReplies_.erase(iopReplies_.begin());
     for (size_t i = 0; i < pkt.size(); ++i) bus_.write32(eeCmdBuffer_ + static_cast<uint32_t>(i) * 4, pkt[i]);
@@ -1860,7 +1867,8 @@ void System::builtinSyscall(EE& ee, int32_t n) {
         }
         ret(++sifDmaId_);
         break; }
-    case 0x78:                                          // SifSetDChain
+    case 0x78:                                          // SifSetDChain: ready for the next packet
+        sif0Ready_ = true;
         break;
     case 0x79:                                          // SifSetReg(index, value)
         setSifReg(arg(0), arg(1));

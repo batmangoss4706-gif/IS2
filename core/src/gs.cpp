@@ -2573,6 +2573,9 @@ void GS::setupPixel() {
     p.fbp = bits(c.frame, 0, 9) * 32; p.fbw = bits(c.frame, 16, 6); p.fpsm = bits(c.frame, 24, 6);
     p.fbmsk = static_cast<uint32_t>(c.frame >> 32);
     p.fb16 = p.fpsm == PSMCT16 || p.fpsm == PSMCT16S;
+    // The mask always speaks of a 32-bit colour. Of a 16-bit pixel, the bits count that are left of each part of it.
+    // (Hulk: Ultimate Destruction writes 0x3FFF there to replace just the upper byte.)
+    if (p.fb16) p.fbmsk = ((p.fbmsk >> 3) & 0x1F) | ((p.fbmsk >> 6) & 0x3E0) | ((p.fbmsk >> 9) & 0x7C00) | ((p.fbmsk >> 16) & 0x8000);
     p.zbp = bits(c.zbuf, 0, 9) * 32; p.zpsm = bits(c.zbuf, 24, 4) | 0x30; p.zmsk = (c.zbuf >> 32) & 1;
     p.A = bits(c.alpha, 0, 2); p.B = bits(c.alpha, 2, 2); p.C = bits(c.alpha, 4, 2); p.D = bits(c.alpha, 6, 2);
     p.fix = static_cast<int>(bits(c.alpha, 32, 8));
@@ -2796,7 +2799,7 @@ PS2_INLINE bool GS::drawPixelT(const DrawState& st, int x, int y, uint32_t z, ui
     if (!writeAlpha) out = (out & 0xFFFFFF) | (d & 0xFF000000u);
     if (mFb16) {
         out = pack16(out);
-        out = (out & ~p.fbmsk) | (dst & p.fbmsk & 0xFFFF);
+        out = (out & ~p.fbmsk) | (dst & p.fbmsk);
     } else {
         out = (out & ~p.fbmsk) | (dst & p.fbmsk);
     }

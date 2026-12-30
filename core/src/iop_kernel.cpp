@@ -559,8 +559,9 @@ bool IopKernel::loadModule(const std::string& name, const std::vector<uint8_t>& 
         log(buf);
     }
 
-    // argv: "name", then args split on NULs
-    std::vector<std::string> argv{name};
+    // argv: what it was asked for by, then args split on NULs. The name's length counts: they all lie one behind the
+    // other, and a module that finds numbers among them (Ratchet & Clank's) needs them where the console has them.
+    std::vector<std::string> argv{argv0.empty() ? name : std::exchange(argv0, std::string())};
     for (size_t p = 0; p < args.size();) {
         size_t e = args.find('\0', p);
         if (e == std::string::npos) e = args.size();
@@ -595,6 +596,12 @@ bool IopKernel::loadModule(const std::string& name, const std::vector<uint8_t>& 
 
 // Runs a module's entry point on a thread of its own at high priority; kModuleReturn
 // reports the result.
+// The console's kernel makes every new stack all ones. Code that reads a variable before it has written it gets that
+// (Ratchet & Clank: Up Your Arsenal does, and with 0 instead it had no memory for its menus).
+void IopKernel::fillStack(uint32_t at, uint32_t size) {
+    if (uint8_t* p = at ? cpu.hostPointer(at, size) : nullptr) std::memset(p, 0xFF, size);
+}
+
 void IopKernel::runModuleThread(const std::string& label, uint32_t entry, uint32_t gp, uint32_t argc, uint32_t argv, uint32_t record,
                                 int moduleId, std::function<void(int32_t, int32_t)> done) {
     Thread t;
@@ -604,6 +611,7 @@ void IopKernel::runModuleThread(const std::string& label, uint32_t entry, uint32
     t.gp = gp;
     t.stackSize = 0x4000;
     t.stack = alloc(t.stackSize, 1);
+    fillStack(t.stack, t.stackSize);
     t.initPrio = 8;
     threads_[t.id] = t;
     Thread& th = threads_[t.id];
@@ -638,6 +646,7 @@ bool IopKernel::loadModuleAt(uint32_t addr, const std::string& args, std::functi
     std::vector<uint8_t> copy(img, img + size);
     char name[32];
     std::snprintf(name, sizeof name, "module@%05X", addr);
+    argv0 = "LBbyEE";                                       // the loader's word for "from memory, by the EE"
     return loadModule(name, copy, args, std::move(done));
 }
 
@@ -672,8 +681,19 @@ bool IopKernel::unloadModule(int id) {
     return false;
 }
 
+// The names and versions as the 3.x kernels have them.
+const IopKernel::Resident IopKernel::kResidents[kNumResidents] = {
+    {"System_Memory_Manager", 0x318}, {"Module_Manager", 0x310}, {"Exception_Manager", 0x310}, {"Interrupt_Manager", 0x310},
+    {"ssbus_service", 0x310}, {"dmacman", 0x310}, {"Timer_Manager", 0x310}, {"System_C_lib", 0x310}, {"Heap_lib", 0x310},
+    {"Multi_Thread_Manager", 0x318}, {"Vblank_service", 0x310}, {"IO/File_Manager", 0x310}, {"Moldule_File_loader", 0x314},
+    {"ROM_file_driver", 0x310}, {"Stdio", 0x308}, {"IOP_SIF_manager", 0x310}, {"IOP_SIF_rpc_interface", 0x318},
+    {"LoadModuleByEE", 0x310}, {"cdvd_driver", 0x30C}, {"cdvd_ee_driver", 0x310}, {"FILEIO_service", 0x310},
+    {"secrman_for_cex", 0x310}, {"SyncEE", 0x308},
+};
+
 int IopKernel::findModule(const std::string& name) const {
     for (const Module& m : modules_) if (m.internalName == name || m.name == name) return m.id;
+    for (int i = 0; i < kNumResidents; ++i) if (name == kResidents[i].name) return kFirstResident + i;
     return -1;
 }
 

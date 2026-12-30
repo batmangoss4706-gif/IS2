@@ -536,6 +536,26 @@ one each; same result for 240 million pairs), Crash 1.08 -> 0.96.
 A game that goes astray (seen with an incomplete disc) piled up calls until the memory was gone. It is stopped now.
 Vibration: seen working in a Tenkaichi fight, both motors, the big one with changing strength.
 
+## Hulk's squares, Ratchet's pause menu (29 Dec, evening)
+
+- **FRAME's mask speaks of 32 bits**, also for a 16-bit buffer: of each part of the colour the upper bits count
+  (`setupPixel` turns it into the pixel's own bits). It was laid over the pixel as it is. Hulk makes its glow in a 160x112
+  copy and replaces its upper byte with 0x3FFF there: six bits of old textures stayed, and lit up as squares of 32 pixels.
+  Crash's shadow was missing for the same reason. `mask_unit`.
+- **The console's own IOP modules are in the module list** (`kResidents`), a module from memory is called "LBbyEE", and new
+  stacks are all ones (`fillStack`). Ratchet & Clank: Up Your Arsenal's first driver counts the modules that begin with
+  "cdvd", shifts a number by that and learns from it whether it may take 563 KB for packed menus. It never did, and Start
+  stopped the game (TEQ at 0x4341B8: what it unpacks doesn't begin with "WAD"). **A state saved before this still has
+  no menus in it**: such a game has to be started again from its memory card.
+- **An answer from the IOP waits until the last one has been copied** (`sif0Ready_`, SifSetDChain). It used to be enough
+  that the interrupt had been acknowledged. Seldom (once in 300 pictures with very short slices) one was written over the
+  other, and whoever waited for it did so for ever. Most likely why Hulk stood still in the middle of a mission.
+- "Fast processor engine", "Separate graphics thread" and "Work ahead" are on again whenever the app opens: one had been
+  left off by accident, and every game ran at half its speed.
+
+A state can play on without its disc if the disc in the drive claims to be big enough (`Disc::sectors_`): missing
+sectors read as the end of a film.
+
 ## Shared faults from the user's game reports (28 Dec)
 
 - **Mipmaps** (`GS::mipLevel`): the smaller copies of a texture were never used, so games that stream textures in small

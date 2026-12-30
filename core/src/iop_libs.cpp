@@ -136,6 +136,7 @@ void IopKernel::libThbase(int fn) {
         t.gp = cpu.gpr[28];
         t.stack = alloc(t.stackSize, 1);
         if (!t.stack) { ret(static_cast<uint32_t>(KE_NO_MEMORY)); break; }
+        if (!(t.attr & 0x100000u)) fillStack(t.stack, t.stackSize);
         char buf[96];
         std::snprintf(buf, sizeof buf, "thread %d entry %05X", t.id, t.entry & 0x1FFFFF);
         t.name = buf;
@@ -1494,6 +1495,7 @@ void IopKernel::libModload(int fn) {
         const uint32_t result = arg(3);
         if (path.rfind("rom", 0) == 0) { if (result) cpu.write32(result, 0); ret(static_cast<uint32_t>(nextModuleId_++)); break; }
         if (!cur() || !moduleImage(path, name, image)) { ret(static_cast<uint32_t>(-203)); break; }
+        argv0 = path;
         startModuleFor(name, image, args, result);
         break; }
     case 8: {                                                   // StartModule(id, name, argument bytes, arguments, result*)
@@ -1506,23 +1508,30 @@ void IopKernel::libModload(int fn) {
         loadedModules_.erase(it);
         if (m.image.empty()) { if (result) cpu.write32(result, 0); ret(static_cast<uint32_t>(id)); break; }   // the console's own: built in
         forcedModuleId_ = id;
+        if (arg(1)) argv0 = readString(arg(1), 252);
         startModuleFor(m.name, m.image, args, result);
-        forcedModuleId_ = 0;
+        forcedModuleId_ = 0; argv0.clear();
         break; }
     case 15: ret(0); break;                                     // IsIllegalBootDevice
     case 16: case 18: {                                         // GetModuleIdList(ids, room, count*), GetModuleIdListByName(name, ids, room, count*)
         const std::string wanted = fn == 18 && arg(0) ? readString(arg(0), 64) : std::string();
         const uint32_t list = arg(fn == 18 ? 1 : 0), room = arg(fn == 18 ? 2 : 1), count = arg(fn == 18 ? 3 : 2);
         uint32_t n = 0, all = 0;
-        for (const Module& m : modules_) {
-            if (!wanted.empty() && m.internalName != wanted) continue;
+        auto add = [&](const std::string& named, int id) {
+            if (!wanted.empty() && named != wanted) return;
             ++all;
-            if (list && n < room) cpu.write32(list + 4 * n++, static_cast<uint32_t>(m.id));
-        }
+            if (list && n < room) cpu.write32(list + 4 * n++, static_cast<uint32_t>(id));
+        };
+        for (int i = 0; i < kNumResidents; ++i) add(kResidents[i].name, kFirstResident + i);
+        for (const Module& m : modules_) add(m.internalName, m.id);
         if (count) cpu.write32(count, all);
         ret(n); break; }
     case 17: {                                                  // ReferModuleStatus(id, status*)
         const Module* m = nullptr;
+        Module own{};
+        if (const int k = static_cast<int>(arg(0)) - kFirstResident; k >= 0 && k < kNumResidents) {
+            own.id = kFirstResident + k; own.internalName = kResidents[k].name; own.version = kResidents[k].version; m = &own;
+        }
         for (const Module& x : modules_) if (x.id == static_cast<int>(arg(0))) m = &x;
         if (!m) { ret(static_cast<uint32_t>(-202)); break; }
         const uint32_t p = arg(1);

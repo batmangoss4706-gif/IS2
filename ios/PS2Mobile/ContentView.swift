@@ -77,7 +77,11 @@ struct ContentView: View {
         } message: { _ in
             Text("Go on where you left off, or start the game over? The moment you left it at stays in its save states.")
         }
-        .onAppear { model.setVuThread(vuThread); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.applySettings() }
+        .onAppear {
+            // These three are for finding out why a game misbehaves. Left off by accident, every game is slow from then on.
+            eeBlocks = true; vuThread = true; vuLag = true
+            model.setVuThread(vuThread); model.setGpuRenderer(gpuRenderer); model.setGpuRaster(gpuRaster); model.setEeBlocks(eeBlocks); model.setVuLag(vuLag); model.applySettings()
+        }
         .onChange(of: retroLook) { _, _ in model.applySettings() }
         .onChange(of: retroAmount) { _, _ in model.applySettings() }
         // (A moment later: the menu has to be there first when this is what opened the app.)

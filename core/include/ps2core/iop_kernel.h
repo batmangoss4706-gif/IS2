@@ -76,6 +76,12 @@ public:
     bool unloadModule(int id);
     // Module id by its internal name (e.g. "Sound_Device_Library"), or -1.
     int findModule(const std::string& name) const;
+    std::string argv0;                 // the first argument of the next module started, if it isn't its name
+    // What the console itself has running. Nothing of it is loaded here, but games go through the list: Ratchet & Clank:
+    // Up Your Arsenal counts the disc drivers to find out how much memory it may take for its menus.
+    struct Resident { const char* name; uint32_t version; };
+    static constexpr int kNumResidents = 23, kFirstResident = 0x1000;
+    static const Resident kResidents[kNumResidents];
     int moduleCount() const { return static_cast<int>(modules_.size()); }
 
     // ---- SIF RPC (EE side asks)
@@ -265,6 +271,7 @@ private:
     struct LoadedModule { std::string name; std::vector<uint8_t> image; template <class S> void fields(S& s) { s.io(name, image); } };
     std::map<int, LoadedModule> loadedModules_;                 // LoadModule done, StartModule still to come
     bool moduleImage(const std::string& path, std::string& name, std::vector<uint8_t>& image);
+    void fillStack(uint32_t at, uint32_t size);
     void startModuleFor(const std::string& name, const std::vector<uint8_t>& image, const std::string& args, uint32_t result);
     std::map<int, std::function<void(int32_t, int32_t)>> pendingModuleDone_;   // start thread -> callback
 

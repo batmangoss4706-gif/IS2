@@ -115,7 +115,11 @@ int _start(int argc, char** argv) {
     padCommand(1, 5, 0x43, 1, 0, 0); padCommand(1, 9, 0x45, 0, 0, 0); CHECK(back[1] == 0xF3 && back[3] == 3 && back[5] == 0);
     padCommand(1, 9, 0x44, 1, 3, 0); padCommand(1, 9, 0x4F, 0xFF, 0xFF, 3); padCommand(1, 9, 0x43, 0, 0, 0);
     CHECK(padCommand(1, 21, 0x42, 0, 0, 0) == 1 && back[1] == 0x79 && back[5] == 0x11 && back[8] == 0x44 && back[15] == 0xFF && back[16] == 0);
-    { int ids[4], n = 0; CHECK(GetModuleIdList(ids, 4, &n) == 1 && n == 1 && ReferModuleStatus(ids[0], &status) == 0 && status.id == ids[0]);
+    { int ids[64], n = 0, i, drivers = 0;                                  /* the console's own modules are in the list, this one is the last */
+      CHECK(GetModuleIdList(ids, 64, &n) == n && n == 24 && ReferModuleStatus(ids[n - 1], &status) == 0 && status.id == ids[n - 1] && status.name[0] == 't');
+      for (i = 0; i < n; ++i) if (ReferModuleStatus(ids[i], &status) == 0 && status.name[0] == 'c' && status.name[1] == 'd' && status.name[2] == 'v' && status.name[3] == 'd') ++drivers;
+      CHECK(drivers == 2);
+      CHECK(GetModuleIdList(ids, 2, &n) == 2 && n == 24);
       CHECK(status.name[0] == 't' && (unsigned)_start >= status.text && (unsigned)_start < status.text + status.textSize && ReferModuleStatus(99, &status) == -202); }
     // What Sony's streaming driver does with the drive: its own callback, its own kind of read, the event flag.
     { int err = 9, bits = 0, flag = sceCdSC(-11, &err); static unsigned char toc[2064]; cdDone = 0;
