@@ -9,6 +9,7 @@ struct ArtFitter: View {
     let size: CGSize
     let insets: EdgeInsets
     @State private var placement: ArtPlacement
+    @State private var kind: ArtKind
     @State private var working = false
     // While fingers are on it: how it was, what they have done by now, and how much of that was before `was`.
     private struct Touch { var moved = CGSize.zero, grown: CGFloat = 1, turned: CGFloat = 0 }
@@ -19,9 +20,9 @@ struct ArtFitter: View {
     init(model: EmulatorModel, fitting: EmulatorModel.Fitting, size: CGSize, insets: EdgeInsets) {
         self.model = model; self.fitting = fitting; self.size = size; self.insets = insets
         _placement = State(initialValue: fitting.draft.placement)
+        _kind = State(initialValue: fitting.draft.kind)
     }
 
-    private var kind: ArtKind { fitting.draft.kind }
     private var picture: UIImage { fitting.draft.picture }
     private var wide: Bool { size.width > size.height }
 
@@ -60,7 +61,7 @@ struct ArtFitter: View {
     private func image(_ f: CGRect) -> some View {
         let w = placement.width * f.width
         return Image(uiImage: picture).resizable()
-            .frame(width: w, height: w * picture.size.height / max(picture.size.width, 1))
+            .frame(width: w, height: w * placement.high * picture.size.height / max(picture.size.width, 1))
             .rotationEffect(.degrees(Double(placement.angle)))
             .position(x: f.midX + placement.x * f.width, y: f.midY + placement.y * f.width)
             .accessibilityHidden(true)
@@ -153,7 +154,7 @@ struct ArtFitter: View {
     private var advice: String {
         switch kind {
         case .disc: return "Drag, pinch and turn the picture until the disc's edge and hole are on the lines."
-        case .front: return "Drag and pinch the picture. What is inside the lines is on the front."
+        case .front: return "Drag and pinch the picture. What is inside the lines is on the front. If it shows the back and the spine too, tap Whole wrap."
         case .sleeve: return "Fill the frame with the paper. Slide the two dots onto the folds beside the spine."
         }
     }
@@ -181,6 +182,7 @@ struct ArtFitter: View {
                 small("Automatic", "wand.and.stars") { automatic() }
                 small("Turn", "rotate.right") { placement = placement.turned(by: 90) }
                 if kind == .disc { small(placement.hub ? "Printed middle" : "Clear middle", "circle.circle") { placement.hub.toggle() } }
+                else { small(kind == .sleeve ? "Front only" : "Whole wrap", kind == .sleeve ? "rectangle.portrait" : "rectangle.split.2x1") { other() } }
             }
             .disabled(working)
             .padding(.bottom, insets.bottom + (wide ? 8 : 18))
@@ -203,6 +205,13 @@ struct ArtFitter: View {
 
     private func cancel() { MenuSounds.play(.put); model.fitting = nil }
 
+    /// A box's picture is only its front, or goes all the way round: for when the app has taken it for the wrong one.
+    private func other() {
+        guard !working, kind != .disc else { return }
+        kind = kind == .sleeve ? .front : .sleeve
+        automatic()
+    }
+
     private func automatic() {
         guard !working else { return }
         working = true
@@ -219,6 +228,7 @@ struct ArtFitter: View {
         working = true
         var draft = fitting.draft
         draft.placement = placement
+        draft.kind = kind
         let id = fitting.game.id
         Task { [draft] in
             let saved = await Task.detached(priority: .userInitiated) { GameArt.save(draft, for: id) }.value
@@ -257,7 +267,7 @@ struct ArtFitter: View {
         case .select: if first, press.take() { use() }
         case .back: if first, press.take() { cancel() }
         case .turn: if first, press.take() { automatic() }
-        case .star: if first, kind == .disc, press.take() { placement.hub.toggle() }
+        case .star: if first, press.take() { if kind == .disc { placement.hub.toggle() } else { other() } }
         case .left: if press.take() { placement.x -= 0.002 }
         case .right: if press.take() { placement.x += 0.002 }
         case .up: if press.take() { placement.y -= 0.002 }

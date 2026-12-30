@@ -170,42 +170,23 @@ enum GameArt {
 
     /// A box's paper laid flat is 273 mm wide and 184 mm high: the back, 14 mm of spine, the front.
     static let spineFrom: CGFloat = 0.4737, spineTo: CGFloat = 0.5263
-    private static func isSleeve(_ size: CGSize) -> Bool { size.height > 0 && (1.38...1.62).contains(size.width / size.height) }
 
-    /// A photo made small enough for a cover, and cut into its sides if it goes all the way round.
-    static func coverParts(from data: Data) -> Cover? {
-        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
-        guard isSleeve(image.size) else { return part(of: image, from: 0, to: 1, limit: 900).map { Cover(front: $0) } }
-        guard let front = part(of: image, from: spineTo, to: 1, limit: 1140), let spine = part(of: image, from: spineFrom, to: spineTo, limit: 1140),
-              let back = part(of: image, from: 0, to: spineFrom, limit: 1140) else { return nil }
-        return Cover(front: front, spine: spine, back: back)
-    }
-
-    /// An upright strip of a picture, `from` and `to` being parts of its width.
-    private static func part(of image: UIImage, from: CGFloat, to: CGFloat, limit: CGFloat) -> Data? {
-        let wide = image.size.width * (to - from)
-        let scale = min(1, limit / max(wide, image.size.height))
-        let size = CGSize(width: max(1, (wide * scale).rounded()), height: max(1, (image.size.height * scale).rounded()))
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let whole = size.width / (to - from)
-        let made = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            image.draw(in: CGRect(x: -from * whole, y: 0, width: whole, height: size.height))
-        }
-        return made.jpegData(compressionQuality: 0.88)
-    }
-
-    /// Covers from before sleeves were cut up. True if there were any.
+    /// Sleeves that an older version took for a front: the ones it kept whole are cut up now. True if there were any.
+    /// Slow: not on the main thread.
     static func cutOldSleeves(_ games: [UUID]) -> Bool {
+        // Only once: afterwards it is the player's choice that a sleeve shows nothing but its front.
+        let key = "sleevesLookedAt"
+        guard !UserDefaults.standard.bool(forKey: key) else { return false }
         var any = false
-        for id in games where !FileManager.default.fileExists(atPath: folder.appendingPathComponent(spineName(id)).path) {
-            let file = folder.appendingPathComponent(coverName(id))
-            guard let image = UIImage(contentsOfFile: file.path), isSleeve(image.size),
-                  let data = try? Data(contentsOf: file), let cover = coverParts(from: data) else { continue }
-            saveCover(cover, for: id)
-            any = true
+        for id in games where has(coverName(id)) && !has(spineName(id)) {
+            autoreleasepool {
+                let kept = sourceNames(id, disc: false)[0], name = has(kept) ? kept : coverName(id)
+                guard let data = try? Data(contentsOf: folder.appendingPathComponent(name)), let size = UIImage(data: data)?.size, size.width > size.height,
+                      let draft = ArtDraft(data: data, disc: false), draft.kind == .sleeve, save(draft, for: id) else { return }
+                any = true
+            }
         }
+        UserDefaults.standard.set(true, forKey: key)
         return any
     }
 

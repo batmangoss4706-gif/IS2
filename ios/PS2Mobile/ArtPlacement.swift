@@ -31,6 +31,9 @@ struct ArtPlacement: Codable, Equatable {
     var from: CGFloat = GameArt.spineFrom, to: CGFloat = GameArt.spineTo
     /// Print the disc's clear middle over the picture.
     var hub = false
+    /// How much higher the picture is than it was made, for a sleeve that isn't quite the paper's shape. (Not in what older versions kept.)
+    var stretch: CGFloat?
+    var high: CGFloat { stretch ?? 1 }
 
     /// Larger or smaller, and round, about the middle of the print.
     func scaled(by k: CGFloat) -> ArtPlacement {
@@ -63,12 +66,22 @@ struct ArtPlacement: Codable, Equatable {
             return p
         }
         let paper = DiscPainter.paper(in: image)
-        let left = CGFloat(paper.left), top = CGFloat(paper.top), w = max(CGFloat(paper.right) - left, 0.1), h = max(CGFloat(paper.bottom) - top, 0.1)
+        var left = CGFloat(paper.left), w = max(CGFloat(paper.right) - left, 0.1)
+        let top = CGFloat(paper.top), h = max(CGFloat(paper.bottom) - top, 0.1)
+        // Only the front of a sleeve: what is to the right of its spine.
+        if kind == .front, paper.folded, isWrap(w / (h * tall)) { left += CGFloat(paper.to) * w; w *= 1 - CGFloat(paper.to) }
         // As wide as the print, or wider if it would not reach its top and bottom.
         let paperShape = h * tall / w
-        p.width = max(1, kind.shape / paperShape) / w
+        let off = kind.shape / paperShape
+        if kind == .sleeve, (0.86...1.16).contains(off) {
+            // Not quite the paper's shape (cut close, or drawn without measuring): all of it, rather than one without its edges.
+            p.width = 1 / w
+            p.stretch = off
+        } else {
+            p.width = max(1, off) / w
+        }
         p.x = (0.5 - left - w / 2) * p.width
-        p.y = (0.5 - top - h / 2) * tall * p.width
+        p.y = (0.5 - top - h / 2) * tall * p.width * p.high
         if kind == .front {
             // What is too much goes at the top: there the box has its own strip.
             let over = (h * tall * p.width - kind.shape) / 2
@@ -82,22 +95,23 @@ struct ArtPlacement: Codable, Equatable {
         return p
     }
 
-    /// A box picture that shows the back too, by its shape.
+    /// A box picture that shows the back too: one with a spine in the middle, or of the shape of the whole paper.
     static func kind(ofCover image: UIImage) -> ArtKind {
         let size = image.size
         guard size.width > 0, size.height > 0 else { return .front }
-        if isSleeve(size.width / size.height) { return .sleeve }
         guard size.width > size.height else { return .front }
         let paper = DiscPainter.paper(in: image)
         let w = size.width * CGFloat(paper.right - paper.left), h = size.height * CGFloat(paper.bottom - paper.top)
-        return h > 0 && isSleeve(w / h) ? .sleeve : .front
+        guard h > 0 else { return .front }
+        // (A 4:3 screenshot is 1.33 wide: without a spine to be seen it isn't a sleeve.)
+        return paper.folded && isWrap(w / h) || (1.36...1.64).contains(w / h) ? .sleeve : .front
     }
-    private static func isSleeve(_ shape: CGFloat) -> Bool { (1.38...1.62).contains(shape) }
+    private static func isWrap(_ shape: CGFloat) -> Bool { (1.15...1.95).contains(shape) }
 }
 
 /// A picture on its way to a box or a disc, with everything needed to line it up again later.
 struct ArtDraft {
-    let kind: ArtKind
+    var kind: ArtKind
     let picture: UIImage
     var placement: ArtPlacement
 
@@ -150,8 +164,8 @@ struct ArtDraft {
             c.interpolationQuality = .high
             c.translateBy(x: (0.5 + placement.x - from) * wide, y: (kind.shape / 2 + placement.y) * wide)
             c.rotate(by: placement.angle * .pi / 180)
-            let w = placement.width * wide
-            picture.draw(in: CGRect(x: -w / 2, y: -w * tall / 2, width: w, height: w * tall))
+            let w = placement.width * wide, h = w * tall * placement.high
+            picture.draw(in: CGRect(x: -w / 2, y: -h / 2, width: w, height: h))
             c.restoreGState()
             if kind == .disc && placement.hub { Self.drawHub(c, size: size.width) }
         }
